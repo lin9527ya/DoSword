@@ -247,6 +247,15 @@ impl SessionManager {
         items
     }
 
+    /// 按 Shell profile_id 查找当前活跃会话（同一 Shell 只保留一个会话）。
+    pub fn find_by_profile(&mut self, profile_id: &str) -> Option<String> {
+        self.purge_expired();
+        self.sessions
+            .values()
+            .find(|session| session.profile_id == profile_id)
+            .map(|session| session.id.clone())
+    }
+
     /// 心跳目标：`(session_id, protocol_id, 连接状态)`。
     /// 锁内只做克隆，探活在锁外执行。
     pub fn heartbeat_targets(&mut self) -> Vec<(String, String, Arc<dyn SessionState>)> {

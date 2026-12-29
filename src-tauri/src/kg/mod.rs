@@ -455,6 +455,39 @@ pub fn promote_hypothesis(
     Ok(node)
 }
 
+/// 显式拒绝一个假设（必须填写理由；被拒绝的假设不再进入模型上下文）。
+pub fn reject_hypothesis(
+    state: &AppState,
+    hypothesis_id: &str,
+    reason: &str,
+) -> Result<KgNode, String> {
+    if reason.trim().is_empty() {
+        return Err("拒绝假设必须填写理由".to_string());
+    }
+    let database = state
+        .database
+        .lock()
+        .map_err(|_| "数据库锁异常".to_string())?;
+    let Some(mut node) = database
+        .kg_node(hypothesis_id)
+        .map_err(|error| error.to_string())?
+    else {
+        return Err(format!("节点不存在：{hypothesis_id}"));
+    };
+    if node.track != TRACK_HYPOTHESIS {
+        return Err("只有假设节点可以拒绝".to_string());
+    }
+    node.status = "rejected".to_string();
+    if let Some(object) = node.attrs.as_object_mut() {
+        object.insert("rejectReason".to_string(), json!(reason.trim()));
+    }
+    node.updated_at = now_rfc3339();
+    database
+        .kg_upsert_node(&node)
+        .map_err(|error| error.to_string())?;
+    Ok(node)
+}
+
 /// 标记不可信原始节点可进入模型上下文（需显式批准）。
 pub fn approve_node_for_context(state: &AppState, node_id: &str) -> Result<KgNode, String> {
     let database = state
@@ -560,6 +593,69 @@ pub fn query_graph(state: &AppState, query: &KgQuery) -> Result<KgGraph, String>
     Ok(KgGraph { nodes, edges })
 }
 
+/// 以某节点为起点的 k-hop 子图（无向遍历边，深度 1–4，节点上限 200）。
+/// 供黑板编排按子目标投影局部子图，而不是把整张图谱塞进上下文。
+pub fn subgraph_from(state: &AppState, node_id: &str, max_depth: u32) -> Result<KgGraph, String> {
+    let depth = max_depth.clamp(1, 4) as usize;
+    let database = state
+        .database
+        .lock()
+        .map_err(|_| "数据库锁异常".to_string())?;
+    refresh_stale_nodes(&database, Utc::now())?;
+    let all_nodes = database.kg_nodes_all().map_err(|error| error.to_string())?;
+    let all_edges = database.kg_edges_all().map_err(|error| error.to_string())?;
+    let node_map: std::collections::HashMap<&str, &KgNode> = all_nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    if !node_map.contains_key(node_id) {
+        return Err(format!("节点不存在：{node_id}"));
+    }
+    let mut included: HashSet<String> = HashSet::new();
+    included.insert(node_id.to_string());
+    // 逐层 BFS 扩展，限制 200 节点。
+    let mut frontier: Vec<String> = vec![node_id.to_string()];
+    for _ in 0..depth {
+        let mut next: Vec<String> = Vec::new();
+        for current in &frontier {
+            for edge in &all_edges {
+                let neighbor = if &edge.src_id == current {
+                    Some(edge.dst_id.clone())
+                } else if &edge.dst_id == current {
+                    Some(edge.src_id.clone())
+                } else {
+                    None
+                };
+                if let Some(neighbor) = neighbor
+                    && node_map.contains_key(neighbor.as_str())
+                    && included.insert(neighbor.clone())
+                {
+                    next.push(neighbor);
+                    if included.len() >= 200 {
+                        break;
+                    }
+                }
+            }
+            if included.len() >= 200 {
+                break;
+            }
+        }
+        if next.is_empty() || included.len() >= 200 {
+            break;
+        }
+        frontier = next;
+    }
+    let nodes: Vec<KgNode> = all_nodes
+        .into_iter()
+        .filter(|node| included.contains(&node.id))
+        .collect();
+    let edges: Vec<KgEdge> = all_edges
+        .into_iter()
+        .filter(|edge| included.contains(&edge.src_id) && included.contains(&edge.dst_id))
+        .collect();
+    Ok(KgGraph { nodes, edges })
+}
+
 pub fn graph_stats(state: &AppState) -> Result<KgStats, String> {
     let database = state
         .database
@@ -631,6 +727,76 @@ pub fn upsert_edge(
         .kg_upsert_edge(&edge)
         .map_err(|error| error.to_string())?;
     Ok(edge)
+}
+
+fn replace_embedded_placeholders(
+    database: &Database,
+    text: &str,
+    count: &mut usize,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{VAULT_CRED_") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let Some(relative_end) = after.find("}}") else {
+            out.push_str(after);
+            return Ok(out);
+        };
+        let end = start + relative_end + 2;
+        let handle = &rest[start..end];
+        match database
+            .vault_get(handle)
+            .map_err(|error| error.to_string())?
+        {
+            Some(secret) => {
+                out.push_str(&secret);
+                *count += 1;
+            }
+            None => out.push_str(handle),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn resolve_value_placeholders(
+    database: &Database,
+    value: &mut Value,
+    count: &mut usize,
+) -> Result<(), String> {
+    match value {
+        Value::String(text) => {
+            if text.contains("{{VAULT_CRED_") {
+                *text = replace_embedded_placeholders(database, text, count)?;
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                resolve_value_placeholders(database, item, count)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                resolve_value_placeholders(database, item, count)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 在**策略已放行、即将下发原语**前，把 JSON 中的 `{{VAULT_CRED_xxxx}}` 占位符
+/// 还原为本地凭据库里的真实值；返回替换次数。不得在未过策略网关时调用。
+pub fn resolve_placeholders(state: &AppState, value: &mut Value) -> Result<usize, String> {
+    let database = state
+        .database
+        .lock()
+        .map_err(|_| "数据库锁异常".to_string())?;
+    let mut count = 0usize;
+    resolve_value_placeholders(&database, value, &mut count)?;
+    Ok(count)
 }
 
 /// 构造可供模型消费的上下文：只含确定性事实与假设（标注未核验），
@@ -956,5 +1122,94 @@ mod tests {
         assert_eq!(stats.nodes, 2);
         assert_eq!(stats.facts, 2);
         assert_eq!(stats.edges, 1);
+    }
+
+    #[test]
+    fn reject_hypothesis_requires_reason_and_blocks_promotion() {
+        let state = crate::test_app_state();
+        add_hypothesis(
+            &state,
+            &HypothesisInput {
+                id: Some("hyp-reject".into()),
+                node_type: "service".into(),
+                name: "redis".into(),
+                instance_scope: "pod-a".into(),
+                claim: "6379 未授权".into(),
+                confidence: Some(30),
+                verify_plan: None,
+                attrs: json!({}),
+                evidence: evidence("model:1"),
+                ttl_sec: None,
+            },
+        )
+        .unwrap();
+        assert!(reject_hypothesis(&state, "hyp-reject", "   ").is_err());
+        let rejected = reject_hypothesis(&state, "hyp-reject", "目标端口不可达").unwrap();
+        assert_eq!(rejected.status, "rejected");
+        assert_eq!(rejected.attrs["rejectReason"], "目标端口不可达");
+        let error = promote_hypothesis(&state, "hyp-reject", &evidence("probe:1")).unwrap_err();
+        assert!(error.contains("拒绝"), "{error}");
+        let context = build_model_context(&state, &KgQuery::default()).unwrap();
+        assert!(context.hypotheses.is_empty());
+    }
+
+    #[test]
+    fn subgraph_from_walks_k_hops_and_caps_depth() {
+        let state = crate::test_app_state();
+        for id in ["host-a", "svc-b", "db-c"] {
+            upsert_fact(
+                &state,
+                &FactInput {
+                    id: Some(id.into()),
+                    node_type: "host".into(),
+                    name: id.into(),
+                    instance_scope: "pod-a".into(),
+                    attrs: json!({}),
+                    evidence: evidence("probe:1"),
+                    ttl_sec: None,
+                    trust_level: None,
+                },
+            )
+            .unwrap();
+        }
+        upsert_edge(&state, "svc-b", "runs_on", "host-a", &evidence("probe:1")).unwrap();
+        upsert_edge(&state, "db-c", "connects_to", "svc-b", &evidence("probe:1")).unwrap();
+        let one_hop = subgraph_from(&state, "host-a", 1).unwrap();
+        assert_eq!(one_hop.nodes.len(), 2);
+        assert_eq!(one_hop.edges.len(), 1);
+        let two_hop = subgraph_from(&state, "host-a", 2).unwrap();
+        assert_eq!(two_hop.nodes.len(), 3);
+        assert_eq!(two_hop.edges.len(), 2);
+        assert!(subgraph_from(&state, "missing", 1).is_err());
+    }
+
+    #[test]
+    fn resolve_placeholders_restores_embedded_secrets_from_vault() {
+        let state = crate::test_app_state();
+        let node = upsert_fact(
+            &state,
+            &FactInput {
+                id: Some("cred-1".into()),
+                node_type: "config_source".into(),
+                name: "db.yml".into(),
+                instance_scope: "pod-a".into(),
+                attrs: json!({ "password": "P@ssw0rd!" }),
+                evidence: evidence("fs.read:req_1"),
+                ttl_sec: None,
+                trust_level: None,
+            },
+        )
+        .unwrap();
+        let placeholder = node.attrs["password"].as_str().unwrap().to_string();
+        let mut value = json!({
+            "connection": { "password": placeholder },
+            "header": format!("Bearer {placeholder}"),
+            "missing": "{{VAULT_CRED_nope}}",
+        });
+        let resolved = resolve_placeholders(&state, &mut value).unwrap();
+        assert_eq!(resolved, 2);
+        assert_eq!(value["connection"]["password"], "P@ssw0rd!");
+        assert_eq!(value["header"], "Bearer P@ssw0rd!");
+        assert_eq!(value["missing"], "{{VAULT_CRED_nope}}");
     }
 }

@@ -322,6 +322,107 @@ impl TunnelSession {
     }
 }
 
+/// 活跃隧道摘要（`tunnel_list` / `tunnel_open` 返回体）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelSummary {
+    pub tunnel_id: String,
+    pub carrier_mode: CarrierMode,
+    pub ttl_secs: u64,
+    pub max_streams: usize,
+    pub max_bandwidth_bytes_per_sec: u64,
+    pub active_streams: usize,
+    pub stats: TunnelStats,
+    pub expired: bool,
+}
+
+impl TunnelSession {
+    pub fn summary(&self, now: Instant) -> TunnelSummary {
+        TunnelSummary {
+            tunnel_id: self.tunnel_id.clone(),
+            carrier_mode: self.carrier_mode,
+            ttl_secs: self.limits.ttl_secs,
+            max_streams: self.limits.max_streams,
+            max_bandwidth_bytes_per_sec: self.limits.max_bandwidth_bytes_per_sec,
+            active_streams: self.engine.stream_count(),
+            stats: self.stats.clone(),
+            expired: self.is_expired(now),
+        }
+    }
+}
+
+/// 回收 TTL 到期隧道并写 `tunnel.close` 账本。
+pub fn purge_expired_tunnels(state: &AppState, now: Instant) -> Result<usize, String> {
+    let expired: Vec<TunnelSession> = {
+        let mut registry = state
+            .tunnels
+            .lock()
+            .map_err(|_| "隧道注册表锁异常".to_string())?;
+        let expired_ids: Vec<String> = registry
+            .iter()
+            .filter(|(_, session)| session.is_expired(now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        expired_ids
+            .into_iter()
+            .filter_map(|id| registry.remove(&id))
+            .collect()
+    };
+    let mut reaped = 0usize;
+    for session in expired {
+        session.close(state)?;
+        reaped += 1;
+    }
+    Ok(reaped)
+}
+
+/// 打开隧道并登记进 AppState 活跃注册表。
+pub fn registry_open(
+    state: &AppState,
+    request: &TunnelOpenRequest,
+) -> Result<TunnelSummary, String> {
+    let now = Instant::now();
+    let _ = purge_expired_tunnels(state, now)?;
+    let session = open_tunnel(state, request)?;
+    let summary = session.summary(now);
+    let mut registry = state
+        .tunnels
+        .lock()
+        .map_err(|_| "隧道注册表锁异常".to_string())?;
+    registry.insert(summary.tunnel_id.clone(), session);
+    Ok(summary)
+}
+
+/// 列出活跃隧道（先回收 TTL 到期会话）。
+pub fn registry_list(state: &AppState) -> Result<Vec<TunnelSummary>, String> {
+    let now = Instant::now();
+    let _ = purge_expired_tunnels(state, now)?;
+    let registry = state
+        .tunnels
+        .lock()
+        .map_err(|_| "隧道注册表锁异常".to_string())?;
+    let mut items: Vec<TunnelSummary> = registry
+        .values()
+        .map(|session| session.summary(now))
+        .collect();
+    items.sort_by(|a, b| a.tunnel_id.cmp(&b.tunnel_id));
+    Ok(items)
+}
+
+/// 关闭活跃隧道并写 `tunnel.close` 账本。
+pub fn registry_close(state: &AppState, tunnel_id: &str) -> Result<TunnelStats, String> {
+    let session = {
+        let mut registry = state
+            .tunnels
+            .lock()
+            .map_err(|_| "隧道注册表锁异常".to_string())?;
+        registry
+            .remove(tunnel_id)
+            .ok_or_else(|| format!("隧道不存在或已关闭：{tunnel_id}"))?
+    };
+    session.close(state)
+}
+
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     let mut chars = value.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -544,5 +645,53 @@ mod tests {
         assert_eq!(session.limits.ttl_secs, MIN_TTL_SECS);
         assert_eq!(session.limits.max_streams, 1);
         assert_eq!(session.limits.max_bandwidth_bytes_per_sec, 0);
+    }
+
+    #[test]
+    fn registry_tracks_lists_closes_and_reaps_expired_tunnels() {
+        let state = crate::test_app_state();
+        let request = TunnelOpenRequest {
+            peer: "example.com:443".into(),
+            carrier_mode: Some(CarrierMode::ShortPoll),
+            ttl_secs: Some(60),
+            max_streams: Some(8),
+            max_bandwidth_bytes_per_sec: None,
+        };
+        let opened = registry_open(&state, &request).expect("登记隧道");
+        let listed = registry_list(&state).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].tunnel_id, opened.tunnel_id);
+        assert_eq!(listed[0].carrier_mode, CarrierMode::ShortPoll);
+        assert_eq!(listed[0].ttl_secs, 60);
+
+        let stats = registry_close(&state, &opened.tunnel_id).expect("关闭隧道");
+        assert_eq!(stats.bytes_sent, 0);
+        assert!(registry_list(&state).unwrap().is_empty());
+        assert!(registry_close(&state, &opened.tunnel_id).is_err());
+
+        // 注入一条已过期隧道，registry_list 应自动回收并写 tunnel.close。
+        let expired = TunnelSession::new(
+            "tun_expired".into(),
+            CarrierMode::ShortPoll,
+            TunnelLimits {
+                ttl_secs: 5,
+                ..TunnelLimits::default()
+            },
+            Instant::now() - Duration::from_secs(30),
+        );
+        state
+            .tunnels
+            .lock()
+            .unwrap()
+            .insert("tun_expired".into(), expired);
+        assert!(registry_list(&state).unwrap().is_empty());
+        assert!(state.tunnels.lock().unwrap().is_empty());
+        let database = state.database.lock().unwrap();
+        let entries = database.ledger_entries_ascending().unwrap();
+        let close_count = entries
+            .iter()
+            .filter(|entry| entry.op == "tunnel.close")
+            .count();
+        assert_eq!(close_count, 2, "手动关闭 + 过期回收各写一条 tunnel.close");
     }
 }

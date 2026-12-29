@@ -71,6 +71,8 @@ pub struct AppState {
     policy: policy::PolicyEngine,
     /// P3 异步任务取消旗标注册表（进程内）。
     jobs: ops::jobs::JobRegistry,
+    /// P5 活跃隧道注册表（tunnel_id → 会话；TTL 到期由 registry_* 回收并写账本）。
+    tunnels: Mutex<std::collections::HashMap<String, crate::tunnel::TunnelSession>>,
 }
 
 /// W4 断点续传：上传检查点。
@@ -306,6 +308,7 @@ pub fn build_app_state(
         settings_override: Mutex::new(None),
         policy: policy::PolicyEngine::new(),
         jobs: ops::jobs::JobRegistry::new(),
+        tunnels: Mutex::new(std::collections::HashMap::new()),
     };
     // 启动对账：上次进程中断遗留的 PENDING 记录追加 IN_DOUBT 标记；
     // queued/running 任务标记为 interrupted。
@@ -458,6 +461,7 @@ pub fn run() {
             commands::profile_list,
             commands::profile_probe,
             commands::op_invoke,
+            commands::op_job_list,
             commands::mimicry_import_har,
             commands::mimicry_import_openapi,
             commands::mimicry_get,
@@ -466,9 +470,14 @@ pub fn run() {
             commands::mimicry_plan,
             commands::mimicry_fingerprint_status,
             commands::tunnel_select_carrier,
+            commands::tunnel_open,
+            commands::tunnel_list,
+            commands::tunnel_close,
             commands::kg_upsert_fact,
             commands::kg_add_hypothesis,
             commands::kg_promote_hypothesis,
+            commands::kg_reject_hypothesis,
+            commands::kg_subgraph,
             commands::kg_query,
             commands::kg_approve_node,
             commands::kg_stats,

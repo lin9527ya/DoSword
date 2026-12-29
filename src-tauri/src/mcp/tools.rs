@@ -1318,6 +1318,56 @@ impl super::DoswordMcp {
         .await;
         Ok(guard.run(async { result }).await)
     }
+
+    #[rmcp::tool(
+        description = "显式拒绝一个假设（必须填写理由；拒绝后不可晋升、不进入模型上下文）"
+    )]
+    async fn dosword_kg_reject_hypothesis(
+        &self,
+        Parameters(args): Parameters<KgRejectArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let summary = format!("hypothesis={}", args.hypothesis_id);
+        let guard = match Guard::begin(
+            &self.app,
+            "dosword_kg_reject_hypothesis",
+            Tier::Write,
+            summary,
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(denied) => return Ok(denied),
+        };
+        let hypothesis_id = args.hypothesis_id;
+        let reason = args.reason;
+        let result = with_state(&self.app, move |state| {
+            crate::kg::reject_hypothesis(state, &hypothesis_id, &reason)
+        })
+        .await;
+        Ok(guard.run(async { result }).await)
+    }
+
+    #[rmcp::tool(
+        description = "从某个知识图谱节点出发做 k-hop 子图切片（深度 1-4，最多 200 节点），用于按子目标投影上下文"
+    )]
+    async fn dosword_kg_subgraph(
+        &self,
+        Parameters(args): Parameters<KgSubgraphArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let summary = format!("node={} depth={:?}", args.node_id, args.max_depth);
+        let guard = match Guard::begin(&self.app, "dosword_kg_subgraph", Tier::Read, summary).await
+        {
+            Ok(guard) => guard,
+            Err(denied) => return Ok(denied),
+        };
+        let node_id = args.node_id;
+        let max_depth = args.max_depth.unwrap_or(2);
+        let result = with_state(&self.app, move |state| {
+            crate::kg::subgraph_from(state, &node_id, max_depth)
+        })
+        .await;
+        Ok(guard.run(async { result }).await)
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1422,6 +1472,21 @@ pub struct KgPromoteArgs {
     pub verification: serde_json::Value,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KgRejectArgs {
+    pub hypothesis_id: String,
+    /// 拒绝理由（必填）
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KgSubgraphArgs {
+    /// 起点节点 id
+    pub node_id: String,
+    /// 遍历深度 1-4（默认 2）
+    pub max_depth: Option<u32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1471,6 +1536,12 @@ mod tests {
             "dosword_proxy_chain_stop",
             "dosword_heartbeat_sessions",
             "dosword_run_playbook",
+            "dosword_kg_query",
+            "dosword_kg_context",
+            "dosword_kg_add_hypothesis",
+            "dosword_kg_promote_hypothesis",
+            "dosword_kg_reject_hypothesis",
+            "dosword_kg_subgraph",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),

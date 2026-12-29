@@ -878,9 +878,15 @@ fn op_db_query(state: &AppState, request: &OpRequest) -> OpEnvelope {
     )
     .session(&ctx.shell.id, &ctx.workspace_id, &ctx.shell.endpoint);
     let result = match policy::run(state, gate, || {
+        let mut connection_value = serde_json::to_value(&params.connection)
+            .map_err(|error| format!("连接参数序列化失败：{error}"))?;
+        crate::kg::resolve_placeholders(state, &mut connection_value)?;
+        let connection: dosword_sdk::domain::DbConnection =
+            serde_json::from_value(connection_value)
+                .map_err(|error| format!("连接参数解析失败：{error}"))?;
         crate::commands::with_session(state, session_id, |session| {
             ctx.protocol
-                .db_query(session, &params.connection, &params.sql, &ctx.settings)
+                .db_query(session, &connection, &params.sql, &ctx.settings)
         })
     }) {
         Ok(result) => result,
@@ -1222,6 +1228,33 @@ fn op_net_http_req(state: &AppState, request: &OpRequest) -> OpEnvelope {
         Err(message) => return error_from_message(message, tier),
     };
     let envelope = (|| -> OpEnvelope {
+        // 策略已放行：在真正发包前还原凭据占位符。占位符形式进入策略摘要与账本，
+        // 真实凭据只留在本次请求内，不落盘。
+        let mut parts = json!({
+            "url": params.url,
+            "headers": headers,
+            "body": body,
+        });
+        if let Err(message) = crate::kg::resolve_placeholders(state, &mut parts) {
+            return OpEnvelope::error(
+                ErrorCode::PermissionDenied,
+                format!("凭据占位符解析失败：{message}"),
+                tier,
+            );
+        }
+        let request_url = parts["url"].as_str().unwrap_or_default().to_string();
+        let resolved_headers: Vec<(String, String)> =
+            match serde_json::from_value(parts["headers"].clone()) {
+                Ok(headers) => headers,
+                Err(error) => {
+                    return OpEnvelope::error(
+                        ErrorCode::InvalidParams,
+                        format!("请求头解析失败：{error}"),
+                        tier,
+                    );
+                }
+            };
+        let request_body = parts["body"].as_str().unwrap_or_default().to_string();
         let client = crate::protocol::transport::build_client(&settings);
         let request_method = match reqwest::Method::from_bytes(method.as_bytes()) {
             Ok(method) => method,
@@ -1233,20 +1266,20 @@ fn op_net_http_req(state: &AppState, request: &OpRequest) -> OpEnvelope {
                 );
             }
         };
-        let mut builder = client.request(request_method, &params.url);
-        for (name, value) in &headers {
+        let mut builder = client.request(request_method, &request_url);
+        for (name, value) in &resolved_headers {
             if !name.trim().is_empty() {
                 builder = builder.header(name.trim(), value);
             }
         }
-        if !body.is_empty()
-            && !headers
+        if !request_body.is_empty()
+            && !resolved_headers
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("Content-Type"))
         {
             builder = builder.header("Content-Type", "application/x-www-form-urlencoded");
         }
-        let response = match builder.body(body).send() {
+        let response = match builder.body(request_body).send() {
             Ok(response) => response,
             Err(error) => {
                 return OpEnvelope::error(
@@ -1912,6 +1945,10 @@ mod tests {
         let after = jobs::get_job(&state, &job.id).unwrap().unwrap();
         assert_eq!(after.status, "cancelled");
         assert!(after.finished_at.is_some());
+        let listed = jobs::list_jobs(&state, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, job.id);
+        assert_eq!(listed[0].status, "cancelled");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api } from "./api";
+import { api, errorText } from "./api";
+import type { PolicyCircuitState } from "./api";
 import { Layout } from "./components/Layout";
 import { DashboardView } from "./views/DashboardView";
 import { HomeView } from "./views/HomeView";
@@ -13,7 +14,7 @@ import { PlaybookView } from "./views/PlaybookView";
 import { SettingsView } from "./views/SettingsView";
 import { AuditView } from "./views/AuditView";
 import { ShellDetailView } from "./shells/ShellDetailView";
-import { ToastProvider } from "./components/Toast";
+import { ToastProvider, useToast } from "./components/Toast";
 import { AiDrawer } from "./components/AiDrawer";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/common";
@@ -27,7 +28,8 @@ import "./styles/workbench.css";
 
 let tabSeq = 1;
 
-function App() {
+function AppContent() {
+  const toast = useToast();
   const [mainView, setMainView] = useState<View>({ kind: "home" });
   const [shellTabs, setShellTabs] = useState<ShellTab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
@@ -119,9 +121,67 @@ function App() {
     return () => window.removeEventListener("keydown", handler);
   }, []);
 
+  const refreshShells = useCallback(() => {
+    void api
+      .refreshShellStatus()
+      .then((shells) => toast.success(`已刷新 ${shells.length} 个 Shell 状态`, "状态刷新"))
+      .catch((cause) => toast.error(errorText(cause), "刷新失败"));
+  }, [toast]);
+
+  const setCircuit = useCallback(
+    (circuit: PolicyCircuitState) => {
+      void api
+        .policySetCircuit(circuit)
+        .then(() => {
+          toast.success(`策略档位已切换为 ${circuit}`, "策略网关");
+          window.dispatchEvent(
+            new CustomEvent("dsw:policy-changed", { detail: circuit }),
+          );
+        })
+        .catch((cause) => toast.error(errorText(cause), "策略档位切换失败"));
+    },
+    [toast],
+  );
+
   const paletteActions = useMemo<PaletteAction[]>(
     () => [
       { id: "nav-home", label: "前往资产首页", run: () => navigate({ kind: "home" }) },
+      {
+        id: "action-refresh-shells",
+        label: "动作：刷新 Shell 状态",
+        hint: "ACTION",
+        run: refreshShells,
+      },
+      {
+        id: "action-open-ledger",
+        label: "动作：打开策略记录账本",
+        hint: "ACTION",
+        run: () => window.dispatchEvent(new CustomEvent("dsw:open-ledger")),
+      },
+      {
+        id: "action-open-jobs",
+        label: "动作：打开异步任务票据",
+        hint: "ACTION",
+        run: () => window.dispatchEvent(new CustomEvent("dsw:open-jobs")),
+      },
+      {
+        id: "action-policy-normal",
+        label: "策略档位：NORMAL（正常）",
+        hint: "POLICY",
+        run: () => setCircuit("NORMAL"),
+      },
+      {
+        id: "action-policy-degraded",
+        label: "策略档位：DEGRADED（降级）",
+        hint: "POLICY",
+        run: () => setCircuit("DEGRADED"),
+      },
+      {
+        id: "action-policy-frozen",
+        label: "策略档位：FROZEN（熔断）",
+        hint: "POLICY",
+        run: () => setCircuit("FROZEN"),
+      },
       { id: "nav-dashboard", label: "工作区总览 / 新建连接", hint: "Ctrl+N", run: () => navigate({ kind: "dashboard" }) },
       { id: "nav-sessions", label: "终端会话", hint: "Ctrl+T", run: () => navigate({ kind: "sessions" }) },
       { id: "nav-debug", label: "请求调试", hint: "Ctrl+R", run: () => navigate({ kind: "debug" }) },
@@ -134,11 +194,10 @@ function App() {
       { id: "nav-settings", label: "系统设置", run: () => navigate({ kind: "settings" }) },
       { id: "ai-drawer", label: "AI 协同 / 待审批", hint: "Ctrl+J", run: () => setAiOpen(true) },
     ],
-    [navigate],
+    [navigate, refreshShells, setCircuit],
   );
 
   return (
-    <ToastProvider>
       <ErrorBoundary>
         <Layout
           view={activeShell ? { kind: "shell", shellId: activeShell.shellId, sessionId: activeShell.sessionId } : mainView}
@@ -210,6 +269,13 @@ function App() {
           actions={paletteActions}
         />
       </ErrorBoundary>
+  );
+}
+
+function App() {
+  return (
+    <ToastProvider>
+      <AppContent />
     </ToastProvider>
   );
 }

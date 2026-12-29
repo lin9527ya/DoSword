@@ -109,6 +109,88 @@ export type LedgerEntry = {
   defenseProfileHash: string;
 };
 
+export type OpEnvelope = {
+  status: "ok" | "error";
+  errorCode: string | null;
+  executionMode: string;
+  riskTier: string;
+  trustLevel: string;
+  data: unknown;
+  meta: {
+    truncated: boolean;
+    nextCursor: string | null;
+    spillArtifactId: string | null;
+    durationMs: number;
+    totalEstimated: number | null;
+    scannedFiles: number | null;
+    scannedBytes: number | null;
+    budgetExhausted: boolean;
+    jobId: string | null;
+  };
+};
+
+export type OpJob = {
+  id: string;
+  op: string;
+  paramsDigest: string;
+  /** queued / running / succeeded / failed / cancelled / interrupted */
+  status: string;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  result: OpEnvelope | null;
+  error: string | null;
+};
+
+export type KgNode = {
+  id: string;
+  nodeType: string;
+  name: string;
+  instanceScope: string;
+  track: "fact" | "hypothesis" | string;
+  status: string;
+  trustLevel: string;
+  confidence: number;
+  attrs: unknown;
+  evidence: unknown;
+  observedAt: string;
+  ttlSec: number | null;
+  updatedAt: string;
+  contextApproved: boolean;
+};
+
+export type KgEdge = {
+  id: string;
+  srcId: string;
+  edgeType: string;
+  dstId: string;
+  evidence: unknown;
+  observedAt: string;
+};
+
+export type KgGraph = {
+  nodes: KgNode[];
+  edges: KgEdge[];
+};
+
+export type KgStats = {
+  nodes: number;
+  facts: number;
+  hypotheses: number;
+  edges: number;
+  stale: number;
+  untrustedWithheld: number;
+};
+
+export type KgQuery = {
+  nodeType?: string | null;
+  track?: string | null;
+  instanceScope?: string | null;
+  status?: string | null;
+  text?: string | null;
+  limit?: number | null;
+};
+
 export type LedgerVerification = {
   ok: boolean;
   entries: number;
@@ -413,8 +495,12 @@ export const api = {
   // --- P1 策略网关 / 账本 ---
   policyStatus: () => invoke<PolicyStatus>("policy_status"),
   policyPendingApprovals: () => invoke<PolicyApproval[]>("policy_pending_approvals"),
-  policyResolveApproval: (id: string, approve: boolean) =>
-    invoke<PolicyApproval>("policy_resolve_approval", { id, approve }),
+  policyResolveApproval: (id: string, approve: boolean, reason?: string) =>
+    invoke<PolicyApproval>("policy_resolve_approval", {
+      id,
+      approve,
+      reason: reason ?? null,
+    }),
   policySetCircuit: (circuit: PolicyCircuitState) =>
     invoke<{ circuitState: PolicyCircuitState }>("policy_set_circuit", { circuit }),
   ledgerList: (limit?: number) =>
@@ -426,6 +512,27 @@ export const api = {
     invoke<DefenseProfileView | null>("profile_get", { shellId }),
   profileProbe: (sessionId: string, tier?: string) =>
     invoke<DefenseProfileView>("profile_probe", { sessionId, tier: tier ?? null }),
+
+  // --- P3 强类型原语 / 异步任务 ---
+  opInvoke: (request: {
+    op: string;
+    sessionId?: string | null;
+    params?: unknown;
+    idempotencyKey?: string | null;
+    asyncExec?: boolean;
+  }) => invoke<OpEnvelope>("op_invoke", { request }),
+  opJobList: (limit?: number) =>
+    invoke<OpJob[]>("op_job_list", { limit: limit ?? null }),
+
+  // --- P7 目标知识图谱 ---
+  kgQuery: (query: KgQuery) => invoke<KgGraph>("kg_query", { query }),
+  kgStats: () => invoke<KgStats>("kg_stats"),
+  kgApproveNode: (nodeId: string) =>
+    invoke<KgNode>("kg_approve_node", { nodeId }),
+  kgRejectHypothesis: (hypothesisId: string, reason: string) =>
+    invoke<KgNode>("kg_reject_hypothesis", { hypothesisId, reason }),
+  kgSubgraph: (nodeId: string, maxDepth?: number) =>
+    invoke<KgGraph>("kg_subgraph", { nodeId, maxDepth: maxDepth ?? null }),
 };
 
 // --- Base64 工具（编辑器/上传下载用） ---

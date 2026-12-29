@@ -7,6 +7,39 @@
 
 ## [未发布]
 
+### 新增（P4–P8 缺口收尾，2026-12-29）
+
+- **P5 活跃隧道注册表**：`AppState.tunnels` + `tunnel::registry_open/registry_list/
+  registry_close` + Tauri 命令 `tunnel_open` / `tunnel_list` / `tunnel_close`；
+  TTL 到期在列表/打开时惰性回收并写 `tunnel.close` 账本，测试覆盖登记/关闭/过期回收。
+- **P6 `.user.ini` 备份还原**：新增 `php::restore_ini_from_backup` 与
+  `commands::restore_php_user_ini_backup`；卸载成功且有活跃会话时按句柄备份完整回写
+  （只还原 `.user.ini`，不立即删除载荷以免 TTL 内 500）；载荷自毁失败时走同一还原兜底
+  并重新只读核验后才标 `VERIFIED_REMOVED`。
+- **P7 图谱收尾**：
+  - `kg::reject_hypothesis`（必须带理由，拒绝后不可晋升、不进入模型上下文）；
+  - `kg::subgraph_from`（无向 BFS k-hop 子图，深度 1–4、最多 200 节点）；
+  - `kg::resolve_placeholders` 接入 P3 原语：`db.query` 连接参数与 `net.http_req`
+    的 URL/Header/Body 在策略放行后自动还原 `{{VAULT_CRED_xxxx}}`（真实凭据不落账本）；
+  - 新增 Tauri 命令 `kg_reject_hypothesis` / `kg_subgraph` 与 MCP 工具
+    `dosword_kg_reject_hypothesis` / `dosword_kg_subgraph`；
+  - 前端新增 `KgPanel`（「更多 → 知识图谱」：统计、事实/假设/边、批准不可信节点、
+    填写理由拒绝假设）及对应 API 封装。
+- **P8 工作台收尾**：
+  - 底栏新增「异步任务」触发器和 `JobsDrawer`（轮询任务列表、取消运行中任务）；
+  - 命令面板新增动作型命令：刷新 Shell 状态、打开策略账本/异步任务、切换策略档位
+    NORMAL / DEGRADED / FROZEN；
+  - 审批收件箱新增 300ms 冷静期、按 op 风险徽标与批量聚合、可选理由随审批写入审计
+    （后端 `policy_resolve_approval` 增加 `reason: Option<String>`）；
+  - 新增 `opInvoke` / `opJobList` 等 API 封装与对应测试。
+- **顺带修复**：`NativeFeaturePlugin::execute_json` 将插件返回的
+  `{"ok": false, "error": "..."}` 还原为 `Err(error)`，修复示例插件已构建时的单测失败。
+- **文档**：更新 `docs/13`、`docs/15`–`docs/18` 的缺口状态。
+- 测试：后端 `dosword` 单测 296 项通过，前端 vitest 13 文件 72 项通过；
+  `cargo clippy --all-targets -D warnings`、`cargo fmt --check`、`pnpm check/lint/build`
+  与 IPC 契约检查通过。
+
+
 ### 新增（P8 双模工作台，2026-12-29）
 
 - **两段式布局**：

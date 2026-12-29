@@ -3,6 +3,7 @@ import { TerminalSquare, Layers, Wifi, WifiOff } from "lucide-react";
 import { api } from "../api";
 import type { AppSettings, SessionInfo } from "../api";
 import { LedgerDrawer } from "./LedgerDrawer";
+import { JobsDrawer } from "./JobsDrawer";
 
 export function StatusBar({
   activeSessionCount = 0,
@@ -14,6 +15,7 @@ export function StatusBar({
   onToggleAi?: () => void;
 }) {
   const [ledgerOpen, setLedgerOpen] = useState(false);
+  const [jobsOpen, setJobsOpen] = useState(false);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [sessionCount, setSessionCount] = useState(activeSessionCount);
 
@@ -23,7 +25,21 @@ export function StatusBar({
     const interval = setInterval(() => {
       void api.listSessions().then((s: SessionInfo[]) => setSessionCount(s.length)).catch(() => {});
     }, 15000);
-    return () => clearInterval(interval);
+    const openLedger = () => {
+      setJobsOpen(false);
+      setLedgerOpen(true);
+    };
+    const openJobs = () => {
+      setLedgerOpen(false);
+      setJobsOpen(true);
+    };
+    window.addEventListener("dsw:open-ledger", openLedger);
+    window.addEventListener("dsw:open-jobs", openJobs);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("dsw:open-ledger", openLedger);
+      window.removeEventListener("dsw:open-jobs", openJobs);
+    };
   }, []);
 
   return (
@@ -59,10 +75,24 @@ export function StatusBar({
       <div className="status-bar-right">
         <button
           className="status-trigger"
-          onClick={() => setLedgerOpen((open) => !open)}
+          onClick={() => {
+            setJobsOpen(false);
+            setLedgerOpen((open) => !open);
+          }}
           title="策略记录与审计账本"
         >
           策略记录
+        </button>
+        <button
+          className={`status-trigger ${jobsOpen ? "active" : ""}`}
+          onClick={() => {
+            setLedgerOpen(false);
+            setJobsOpen((open) => !open);
+          }}
+          title="异步任务票据"
+          aria-pressed={jobsOpen}
+        >
+          异步任务
         </button>
         {onToggleAi && (
           <button
@@ -85,6 +115,7 @@ export function StatusBar({
       </div>
     </footer>
     <LedgerDrawer open={ledgerOpen} onClose={() => setLedgerOpen(false)} />
+    <JobsDrawer open={jobsOpen} onClose={() => setJobsOpen(false)} />
     </>
   );
 }

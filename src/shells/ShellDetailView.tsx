@@ -25,6 +25,7 @@ import { NativePtyTerminal } from "../widgets/NativePtyTerminal";
 import { useToast } from "../components/Toast";
 import { OpsecCapsule } from "../components/OpsecCapsule";
 import { ProfileSummary } from "./ProfileSummary";
+import { KgPanel } from "../components/KgPanel";
 import { SESSION_TABS, type SessionTabKey } from "./sessionTabs";
 import type { View } from "../views/types";
 
@@ -52,7 +53,7 @@ export function ShellDetailView({
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState("");
   const [tab, setTab] = useState<SessionTabKey>("overview");
-  const [moreTab, setMoreTab] = useState<"notes" | "plugins">("notes");
+  const [moreTab, setMoreTab] = useState<"notes" | "plugins" | "graph">("notes");
   const [terminals, setTerminals] = useState<TerminalTab[]>([]);
   const [activeTerminal, setActiveTerminal] = useState<number | null>(null);
   const terminalSeq = useRef(0);
@@ -244,6 +245,12 @@ export function ShellDetailView({
           >
             功能插件
           </button>
+          <button
+            className={`button compact ${moreTab === "graph" ? "primary" : "secondary"}`}
+            onClick={() => setMoreTab("graph")}
+          >
+            知识图谱
+          </button>
         </div>
       )}
 
@@ -266,6 +273,12 @@ export function ShellDetailView({
           shellId={shell.id}
           shellName={shell.name}
         />
+      </div>
+
+      <div
+        className={`detail-tabpane ${tab === "more" && moreTab === "graph" ? "" : "hidden"}`}
+      >
+        <KgPanel active={active && tab === "more" && moreTab === "graph"} />
       </div>
 
       <div className={`detail-tabpane ${tab === "persistence" ? "" : "hidden"}`}>

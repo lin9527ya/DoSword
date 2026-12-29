@@ -4256,6 +4256,32 @@ pub async fn kg_promote_hypothesis(
     .await
 }
 
+/// 显式拒绝假设（必须填写理由；拒绝后不可晋升、不进入模型上下文）。
+#[tauri::command]
+pub async fn kg_reject_hypothesis(
+    hypothesis_id: String,
+    reason: String,
+    app: AppHandle,
+) -> Result<crate::kg::KgNode, String> {
+    blocking(app, move |state| {
+        crate::kg::reject_hypothesis(state, &hypothesis_id, &reason)
+    })
+    .await
+}
+
+/// 以某节点为起点的 k-hop 子图（深度 1–4，最多 200 节点）。
+#[tauri::command]
+pub async fn kg_subgraph(
+    node_id: String,
+    max_depth: Option<u32>,
+    app: AppHandle,
+) -> Result<crate::kg::KgGraph, String> {
+    blocking(app, move |state| {
+        crate::kg::subgraph_from(state, &node_id, max_depth.unwrap_or(2))
+    })
+    .await
+}
+
 /// 子图查询（可按节点类型 / 轨道 / 实例 / 状态 / 文本过滤）。
 #[tauri::command]
 pub async fn kg_query(
@@ -4416,12 +4442,54 @@ pub fn tunnel_select_carrier(
     crate::tunnel::negotiate_carrier(&probe)
 }
 
+/// 打开隧道并登记到活跃隧道注册表（TTL 到期自动回收并写 `tunnel.close`）。
+#[tauri::command]
+pub async fn tunnel_open(
+    request: crate::tunnel::TunnelOpenRequest,
+    app: AppHandle,
+) -> Result<crate::tunnel::TunnelSummary, String> {
+    blocking(app, move |state| {
+        crate::tunnel::registry_open(state, &request)
+    })
+    .await
+}
+
+/// 列出活跃隧道（顺带回收 TTL 到期会话）。
+#[tauri::command]
+pub async fn tunnel_list(app: AppHandle) -> Result<Vec<crate::tunnel::TunnelSummary>, String> {
+    blocking(app, crate::tunnel::registry_list).await
+}
+
+/// 关闭指定隧道并写 `tunnel.close` 账本。
+#[tauri::command]
+pub async fn tunnel_close(
+    tunnel_id: String,
+    app: AppHandle,
+) -> Result<crate::tunnel::TunnelStats, String> {
+    blocking(app, move |state| {
+        crate::tunnel::registry_close(state, &tunnel_id)
+    })
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // P3 强类型原语统一入口（ops::invoke / 异步任务票据）
 // ---------------------------------------------------------------------------
 
 /// P3 强类型原语统一入口：同步返回 `OpEnvelope`；`asyncExec=true` 时入队并返回
 /// `job_id`（用 `opInvoke` 调 `job.status` / `job.cancel` 轮询与取消）。
+/// 最近异步任务列表（底栏「异步任务」抽屉用）。
+#[tauri::command]
+pub async fn op_job_list(
+    limit: Option<u32>,
+    app: AppHandle,
+) -> Result<Vec<crate::ops::jobs::OpJob>, String> {
+    blocking(app, move |state| {
+        crate::ops::jobs::list_jobs(state, limit.unwrap_or(50))
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn op_invoke(
     request: crate::ops::OpRequest,
@@ -4702,10 +4770,20 @@ pub async fn policy_pending_approvals(
 pub async fn policy_resolve_approval(
     id: String,
     approve: bool,
+    reason: Option<String>,
     app: AppHandle,
 ) -> Result<policy::PolicyApproval, String> {
     let state = app.state::<AppState>();
     let (record, approved) = state.policy.resolve_approval(&id, approve)?;
+    let reason = reason.unwrap_or_default();
+    let reason: String = reason.trim().chars().take(500).collect();
+    let reason_note = if reason.is_empty() {
+        String::new()
+    } else if approved {
+        format!("｜Break-Glass 理由：{reason}")
+    } else {
+        format!("｜拒绝理由：{reason}")
+    };
     audit(
         &state,
         "system",
@@ -4713,10 +4791,11 @@ pub async fn policy_resolve_approval(
         "policy.approval",
         if approved { "success" } else { "denied" },
         &format!(
-            "策略操作{}：{}｜{}",
+            "策略操作{}：{}｜{}{}",
             if approved { "已批准" } else { "已拒绝" },
             record.op,
-            record.summary
+            record.summary,
+            reason_note
         ),
     );
     Ok(record)
@@ -5162,6 +5241,38 @@ pub async fn memshell_uninstall(handle_id: String, app: AppHandle) -> Result<Str
     memshell_uninstall_with_caller(policy::Caller::Human, handle_id, app).await
 }
 
+/// 尝试用活跃会话把 PHP `.user.ini` 从句柄备份还原。
+/// 返回 `Ok(true)` 表示已还原，`Ok(false)` 表示不适用或没有活跃会话。
+fn restore_php_user_ini_backup(state: &AppState, handle: &MemoryShell) -> Result<bool, String> {
+    if handle.kind != crate::memshell::KIND_PHP_USER_INI {
+        return Ok(false);
+    }
+    let Some(shell_id) = handle.shell_id.as_deref() else {
+        return Ok(false);
+    };
+    let artifact: crate::memshell::php::PhpArtifact =
+        serde_json::from_str(&handle.artifact).map_err(|error| error.to_string())?;
+    let Some(session_id) = ({
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "会话锁异常".to_string())?;
+        sessions.find_by_profile(shell_id)
+    }) else {
+        return Ok(false);
+    };
+    let ctx = session_ctx(state, &session_id)?;
+    with_session(state, &session_id, |session| {
+        crate::memshell::php::restore_ini_from_backup(
+            ctx.protocol,
+            session,
+            &ctx.settings,
+            &artifact,
+        )
+    })?;
+    Ok(true)
+}
+
 pub async fn memshell_uninstall_with_caller(
     caller: policy::Caller,
     handle_id: String,
@@ -5224,6 +5335,12 @@ pub async fn memshell_uninstall_with_caller(
                 crate::memshell::uninstall_via_payload(&settings, &handle.endpoint, &handle.token);
             match outcome {
                 Ok(()) => {
+                    // 有活跃会话时优先用句柄备份完整还原 `.user.ini`（不只摘行）。
+                    let restore_note = match restore_php_user_ini_backup(state, &handle) {
+                        Ok(true) => "；已从句柄备份还原 .user.ini".to_string(),
+                        Ok(false) => String::new(),
+                        Err(error) => format!("；.user.ini 备份还原失败：{error}"),
+                    };
                     // P6：卸载后必须用只读探针（ping）核验，不静默标绿。
                     let verify = crate::memshell::verify_absent(&settings, &handle);
                     let (status, verified, audit_outcome, message, success) = match verify {
@@ -5231,7 +5348,9 @@ pub async fn memshell_uninstall_with_caller(
                             let detail = if handle.kind == crate::memshell::KIND_ASPNET_GLOBAL {
                                 "Global.asax 已自删，只读探针确认不再响应（VERIFIED_REMOVED）".to_string()
                             } else {
-                                "载荷已中和，只读探针确认不再响应（VERIFIED_REMOVED）；占位文件待 TTL 后清理".to_string()
+                                format!(
+                                    "载荷已中和，只读探针确认不再响应（VERIFIED_REMOVED）；占位文件待 TTL 后清理{restore_note}"
+                                )
                             };
                             (
                                 crate::memshell::STATUS_VERIFIED_REMOVED,
@@ -5280,6 +5399,46 @@ pub async fn memshell_uninstall_with_caller(
                     if success { Ok(message) } else { Err(message) }
                 }
                 Err(error) => {
+                    // 兜底：载荷自毁失败时，用活跃会话从句柄备份还原 `.user.ini`，
+                    // 并重新做只读核验；确认载荷已不再被 prepend 才标 VERIFIED_REMOVED。
+                    if restore_php_user_ini_backup(state, &handle).unwrap_or(false)
+                        && matches!(
+                            crate::memshell::verify_absent(&settings, &handle),
+                            crate::memshell::VerifyOutcome::Absent
+                        )
+                    {
+                        let message = format!(
+                            "载荷自毁失败（{error}），但已从句柄备份还原 .user.ini，只读探针确认不再响应（VERIFIED_REMOVED）"
+                        );
+                        {
+                            let database = state
+                                .database
+                                .lock()
+                                .map_err(|_| "数据库锁异常".to_string())?;
+                            database
+                                .update_memory_shell_lifecycle(
+                                    &handle.id,
+                                    crate::memshell::STATUS_VERIFIED_REMOVED,
+                                    &message,
+                                    true,
+                                )
+                                .map_err(|inner| inner.to_string())?;
+                            database
+                                .record_audit(
+                                    Some(&handle.workspace_id),
+                                    handle.shell_id.as_deref(),
+                                    "memshell.uninstall",
+                                    "success",
+                                    &format!(
+                                        "句柄：{}；状态：{}；{message}",
+                                        handle.id,
+                                        crate::memshell::STATUS_VERIFIED_REMOVED
+                                    ),
+                                )
+                                .map_err(|inner| inner.to_string())?;
+                        }
+                        return Ok(message);
+                    }
                     let status = crate::memshell::classify_cleanup_failure(&error);
                     let audit_outcome = if status
                         == crate::memshell::STATUS_INSTANCE_TERMINATED_UNVERIFIED
@@ -5936,6 +6095,7 @@ mod tests {
             settings_override: Mutex::new(None),
             policy: crate::policy::PolicyEngine::new(),
             jobs: crate::ops::jobs::JobRegistry::new(),
+            tunnels: Mutex::new(std::collections::HashMap::new()),
         }
     }
 

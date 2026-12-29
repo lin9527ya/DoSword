@@ -101,6 +101,28 @@ pub fn install(
     })
 }
 
+/// 只还原 `.user.ini`（写回备份原文；原本不存在则删除）。
+///
+/// 与 [`uninstall_via_files`] 的区别：不删除载荷文件 —— 目标 PHP 会缓存
+/// `.user.ini` 的 prepend 路径，立即删文件会让站点在 TTL 内 500。载荷本身已由
+/// 自毁逻辑改写为 `<?php return;` 占位，TTL 过后再清理即可。
+pub fn restore_ini_from_backup(
+    protocol: &dyn Protocol,
+    session: &dyn SessionState,
+    settings: &AppSettings,
+    artifact: &PhpArtifact,
+) -> Result<(), ProtocolError> {
+    match restore_user_ini(artifact.previous_ini.as_deref()) {
+        Some(content) => {
+            protocol.write_file(session, &artifact.ini_path, content.as_bytes(), settings)?;
+        }
+        None => {
+            let _ = protocol.delete_path(session, &artifact.ini_path, settings);
+        }
+    }
+    Ok(())
+}
+
 /// 用句柄里的产物清单做客户端侧还原（载荷自毁失败时的兜底）。
 ///
 /// 待接：`memshell_uninstall` 在载荷通道失败且仍有活跃会话时改走本路径。

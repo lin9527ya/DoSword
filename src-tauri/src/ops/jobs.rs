@@ -150,6 +150,17 @@ pub fn get_job(state: &AppState, job_id: &str) -> Result<Option<OpJob>, String> 
         .map_err(|error| error.to_string())
 }
 
+/// 最近任务列表（按创建时间倒序，最多 200 条）。
+pub fn list_jobs(state: &AppState, limit: u32) -> Result<Vec<OpJob>, String> {
+    let database = state
+        .database
+        .lock()
+        .map_err(|_| "数据库锁异常".to_string())?;
+    database
+        .list_op_jobs(limit)
+        .map_err(|error| error.to_string())
+}
+
 /// 请求取消：置位进程内取消旗标；返回 (任务记录, 是否仍在运行)。
 pub fn request_cancel(state: &AppState, job_id: &str) -> Result<Option<(OpJob, bool)>, String> {
     let Some(job) = get_job(state, job_id)? else {

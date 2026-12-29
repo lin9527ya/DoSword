@@ -1668,6 +1668,31 @@ impl Database {
             .optional()
     }
 
+    pub fn list_op_jobs(&self, limit: u32) -> rusqlite::Result<Vec<crate::ops::jobs::OpJob>> {
+        let limit = limit.clamp(1, 200);
+        let mut statement = self.connection.prepare(
+            "SELECT id, op, params_digest, status, created_at, started_at, finished_at,
+                    result_json, error
+             FROM op_jobs ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], |row| {
+            let result_json: Option<String> = row.get(7)?;
+            let result = result_json.and_then(|text| serde_json::from_str(&text).ok());
+            Ok(crate::ops::jobs::OpJob {
+                id: row.get(0)?,
+                op: row.get(1)?,
+                params_digest: row.get(2)?,
+                status: row.get(3)?,
+                created_at: row.get(4)?,
+                started_at: row.get(5)?,
+                finished_at: row.get(6)?,
+                result,
+                error: row.get(8)?,
+            })
+        })?;
+        rows.collect()
+    }
+
     /// 启动对账：把上次进程中断遗留的 queued / running 任务标记为 interrupted。
     pub fn reconcile_op_jobs(&self, now: &str) -> rusqlite::Result<usize> {
         self.connection.execute(

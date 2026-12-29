@@ -93,7 +93,15 @@ impl NativeFeaturePlugin {
             .map(|s| s.to_string())
             .unwrap_or_default();
         (self.abi.free_json)(out);
-        serde_json::from_str(&result).map_err(|error| format!("插件结果非 JSON：{error}"))
+        let value: serde_json::Value =
+            serde_json::from_str(&result).map_err(|error| format!("插件结果非 JSON：{error}"))?;
+        // 导出宏把插件 Err 序列化为 `{"ok": false, "error": "..."}`，宿主侧还原为 Err。
+        if value.get("ok") == Some(&serde_json::Value::Bool(false))
+            && let Some(error) = value.get("error").and_then(serde_json::Value::as_str)
+        {
+            return Err(error.to_string());
+        }
+        Ok(value)
     }
 }
 
