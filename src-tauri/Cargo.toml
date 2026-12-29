@@ -41,6 +41,7 @@ thiserror.workspace = true
 url = "2"
 uuid.workspace = true
 base64.workspace = true
+sha2.workspace = true
 aes-gcm.workspace = true
 # 密钥保管：优先系统钥匙串（Linux Secret Service / Windows Credential Manager /
 # macOS Keychain）；不可用时回落到数据目录内的 0600 密钥文件（见 secrets.rs）

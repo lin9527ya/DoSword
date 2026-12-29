@@ -1,11 +1,13 @@
 mod auth;
 pub mod commands;
 mod instance_lock;
+mod ledger;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod memshell;
 mod native_plugin;
 pub mod playbook;
+pub mod policy;
 mod protocol;
 mod proxy_chain;
 mod pty;
@@ -59,6 +61,8 @@ pub struct AppState {
     /// 运行期设置覆盖（CLI 的 --proxy / --timeout / --tls-verify）。
     /// 只影响本次进程，不写回数据库。
     settings_override: Mutex<Option<dosword_sdk::domain::AppSettings>>,
+    /// P1 确定性策略网关（规则 + 审批队列 + 噪声预算 + 熔断状态）。
+    policy: policy::PolicyEngine,
 }
 
 /// W4 断点续传：上传检查点。
@@ -281,7 +285,7 @@ pub fn build_app_state(
     database: Database,
     feature_plugins: dosword_sdk::FeaturePluginRegistry,
 ) -> AppState {
-    AppState {
+    let state = AppState {
         database: Mutex::new(database),
         sessions: Mutex::new(SessionManager::new()),
         protocols: ProtocolRegistry::builtin(),
@@ -292,7 +296,11 @@ pub fn build_app_state(
         upload_checkpoints: Mutex::new(std::collections::HashMap::new()),
         download_checkpoints: Mutex::new(std::collections::HashMap::new()),
         settings_override: Mutex::new(None),
-    }
+        policy: policy::PolicyEngine::new(),
+    };
+    // 启动对账：上次进程中断遗留的 PENDING 记录追加 IN_DOUBT 标记。
+    let _ = ledger::reconcile_in_doubt(&state);
+    state
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -428,6 +436,11 @@ pub fn run() {
             commands::mcp_clear_log,
             commands::mcp_pending_approvals,
             commands::mcp_resolve_approval,
+            commands::policy_status,
+            commands::policy_pending_approvals,
+            commands::policy_resolve_approval,
+            commands::ledger_list,
+            commands::ledger_verify,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start DoSword");

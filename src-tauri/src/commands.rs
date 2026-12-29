@@ -17,6 +17,7 @@ use dosword_sdk::plugin::FeaturePlugin;
 use dosword_sdk::{PluginManifest, Protocol, ProtocolError, SessionState};
 
 use crate::auth;
+use crate::policy;
 use crate::{AppState, DownloadCheckpoint, UploadCheckpoint};
 
 /// 读取当前生效设置（含 CLI `--proxy` 等运行期覆盖）。
@@ -1348,86 +1349,107 @@ pub async fn run_feature_plugin(
     params: serde_json::Value,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
+    run_feature_plugin_with_caller(policy::Caller::Human, session_id, plugin_id, params, app).await
+}
+
+pub async fn run_feature_plugin_with_caller(
+    caller: policy::Caller,
+    session_id: String,
+    plugin_id: String,
+    params: serde_json::Value,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
     blocking(app, move |state| {
         // 先过禁用门禁（不依赖会话是否存活），再解析会话上下文
         ensure_plugin_enabled(&current_settings(state)?, &plugin_id)?;
         let ctx = session_ctx(state, &session_id)?;
-        let session = {
-            let mut sessions = state
-                .sessions
-                .lock()
-                .map_err(|_| "会话锁异常".to_string())?;
-            sessions
-                .get_mut(&session_id)
-                .map_err(|error| error.to_string())?
-                .state
-                .clone()
-        };
-        let plugin = {
-            let registry_guard = state
-                .feature_plugins
-                .lock()
-                .map_err(|_| "插件注册表锁异常".to_string())?;
-            registry_guard
-                .get(&plugin_id)
-                .ok_or_else(|| format!("未知功能插件：{plugin_id}"))?
-                .clone()
-        };
-        let runtime = if ctx.shell.runtime.is_empty() {
-            "php"
-        } else {
-            ctx.shell.runtime.as_str()
-        };
-        let output = plugin
-            .execute(
-                ctx.protocol,
-                session.as_ref(),
-                runtime,
-                &params,
-                &ctx.settings,
-            )
-            .map_err(|error| format!("插件执行失败：{error}"))?;
-        // S9：插件执行审计（含参数摘要，不含代码体）
-        let summary: String = params
-            .as_object()
-            .map(|obj| {
-                obj.iter()
-                    .map(|(key, value)| {
-                        let text = match value {
-                            serde_json::Value::String(s) => truncate_chars(s, 64),
-                            other => other.to_string(),
-                        };
-                        format!("{key}={text}")
+        policy::run(
+            state,
+            session_gate(
+                "plugin.run",
+                caller,
+                &ctx,
+                serde_json::json!({ "plugin_id": plugin_id, "params": params }),
+            ),
+            || {
+                let session = {
+                    let mut sessions = state
+                        .sessions
+                        .lock()
+                        .map_err(|_| "会话锁异常".to_string())?;
+                    sessions
+                        .get_mut(&session_id)
+                        .map_err(|error| error.to_string())?
+                        .state
+                        .clone()
+                };
+                let plugin = {
+                    let registry_guard = state
+                        .feature_plugins
+                        .lock()
+                        .map_err(|_| "插件注册表锁异常".to_string())?;
+                    registry_guard
+                        .get(&plugin_id)
+                        .ok_or_else(|| format!("未知功能插件：{plugin_id}"))?
+                        .clone()
+                };
+                let runtime = if ctx.shell.runtime.is_empty() {
+                    "php"
+                } else {
+                    ctx.shell.runtime.as_str()
+                };
+                let output = plugin
+                    .execute(
+                        ctx.protocol,
+                        session.as_ref(),
+                        runtime,
+                        &params,
+                        &ctx.settings,
+                    )
+                    .map_err(|error| format!("插件执行失败：{error}"))?;
+                // S9：插件执行审计（含参数摘要，不含代码体）
+                let summary: String = params
+                    .as_object()
+                    .map(|obj| {
+                        obj.iter()
+                            .map(|(key, value)| {
+                                let text = match value {
+                                    serde_json::Value::String(s) => truncate_chars(s, 64),
+                                    other => other.to_string(),
+                                };
+                                format!("{key}={text}")
+                            })
+                            .collect::<Vec<_>>()
+                            .join("&")
                     })
-                    .collect::<Vec<_>>()
-                    .join("&")
-            })
-            .unwrap_or_default();
-        // 审计：短锁取出目标标识后**释放会话锁**再写库（锁序约定见 AppState 文档）
-        let audit_target = state.sessions.lock().ok().and_then(|mut sessions| {
-            sessions
-                .get_mut(&session_id)
-                .ok()
-                .map(|session| (session.workspace_id.clone(), session.profile_id.clone()))
-        });
-        if let Some((workspace_id, profile_id)) = audit_target {
-            let _ = state
-                .database
-                .lock()
-                .map_err(|_| "数据库锁异常".to_string())
-                .and_then(|database| {
-                    database
-                        .record_audit(
-                            Some(&workspace_id),
-                            Some(&profile_id),
-                            "plugin.run",
-                            "success",
-                            &format!("插件：{plugin_id}（{summary}）"),
-                        )
-                        .map_err(|error| error.to_string())
+                    .unwrap_or_default();
+                // 审计：短锁取出目标标识后**释放会话锁**再写库（锁序约定见 AppState 文档）
+                let audit_target = state.sessions.lock().ok().and_then(|mut sessions| {
+                    sessions
+                        .get_mut(&session_id)
+                        .ok()
+                        .map(|session| (session.workspace_id.clone(), session.profile_id.clone()))
                 });
-        }
-        Ok(output)
+                if let Some((workspace_id, profile_id)) = audit_target {
+                    let _ = state
+                        .database
+                        .lock()
+                        .map_err(|_| "数据库锁异常".to_string())
+                        .and_then(|database| {
+                            database
+                                .record_audit(
+                                    Some(&workspace_id),
+                                    Some(&profile_id),
+                                    "plugin.run",
+                                    "success",
+                                    &format!("插件：{plugin_id}（{summary}）"),
+                                )
+                                .map_err(|error| error.to_string())
+                        });
+                }
+                Ok(output)
+            },
+        )
     })
     .await
 }
@@ -1632,82 +1654,103 @@ pub async fn http_send(
                 ));
             }
         }
-        let client = crate::protocol::transport::build_client(&settings);
-        let method_str = method;
-        let method = reqwest::Method::from_bytes(method_str.as_bytes())
-            .map_err(|_| format!("不支持的请求方法：{method_str}"))?;
-        let mut request = client.request(method, &url);
-        for (name, value) in &headers {
-            if !name.trim().is_empty() {
-                request = request.header(name.trim(), value);
-            }
-        }
-        if !body.is_empty()
-            && !headers
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("Content-Type"))
-        {
-            request = request.header("Content-Type", "application/x-www-form-urlencoded");
-        }
-        let start = std::time::Instant::now();
-        let response = request.body(body).send().map_err(|error| {
-            audit(
-                state,
-                "system",
-                None,
-                "http.send",
-                "error",
-                &format!("{method_str} {}：{error}", redact_url(&url)),
-            );
-            format!("请求失败：{error}")
-        })?;
-        let status = response.status();
-        let status_text = status.canonical_reason().unwrap_or("").to_string();
-        let resp_headers: Vec<(String, String)> = response
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_string(),
-                    value.to_str().unwrap_or("?").to_string(),
-                )
-            })
-            .collect();
-        // S1：响应体受 max_file_size_mb 上限约束（避免超大响应撑爆内存）
-        let bytes = response
-            .bytes()
-            .map_err(|error| format!("读取响应失败：{error}"))?;
-        let max_bytes = settings.max_file_size_mb.saturating_mul(1024 * 1024) as usize;
-        if bytes.len() > max_bytes {
-            let detail = format!(
-                "{method_str} {}：响应超过大小上限（{}MB）",
-                redact_url(&url),
-                settings.max_file_size_mb
-            );
-            audit(state, "system", None, "http.send", "error", &detail);
-            return Err(detail);
-        }
-        let resp_body = String::from_utf8_lossy(&bytes).into_owned();
-        let duration_ms = start.elapsed().as_millis() as u64;
-        audit(
+        let target_host = Url::parse(&url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_string))
+            .unwrap_or_default();
+        policy::run(
             state,
-            "system",
-            None,
-            "http.send",
-            "success",
-            &format!(
-                "{method_str} {} → HTTP {status}（{} 字节，{duration_ms}ms）",
-                redact_url(&url),
-                bytes.len()
-            ),
-        );
-        Ok(HttpSendResult {
-            status: status.as_u16(),
-            status_text,
-            headers: resp_headers,
-            body: resp_body,
-            duration_ms,
-        })
+            policy::GateRequest::new(
+                "net.http_req",
+                policy::Caller::Human,
+                serde_json::json!({
+                    "method": method,
+                    "url": url,
+                    "headers": headers.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
+                    "body_len": body.len(),
+                    "body_sha256": policy::sha256_hex(&body),
+                }),
+            )
+            .target(&target_host),
+            || {
+                let client = crate::protocol::transport::build_client(&settings);
+                let method_str = method;
+                let method = reqwest::Method::from_bytes(method_str.as_bytes())
+                    .map_err(|_| format!("不支持的请求方法：{method_str}"))?;
+                let mut request = client.request(method, &url);
+                for (name, value) in &headers {
+                    if !name.trim().is_empty() {
+                        request = request.header(name.trim(), value);
+                    }
+                }
+                if !body.is_empty()
+                    && !headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("Content-Type"))
+                {
+                    request = request.header("Content-Type", "application/x-www-form-urlencoded");
+                }
+                let start = std::time::Instant::now();
+                let response = request.body(body).send().map_err(|error| {
+                    audit(
+                        state,
+                        "system",
+                        None,
+                        "http.send",
+                        "error",
+                        &format!("{method_str} {}：{error}", redact_url(&url)),
+                    );
+                    format!("请求失败：{error}")
+                })?;
+                let status = response.status();
+                let status_text = status.canonical_reason().unwrap_or("").to_string();
+                let resp_headers: Vec<(String, String)> = response
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_string(),
+                            value.to_str().unwrap_or("?").to_string(),
+                        )
+                    })
+                    .collect();
+                // S1：响应体受 max_file_size_mb 上限约束（避免超大响应撑爆内存）
+                let bytes = response
+                    .bytes()
+                    .map_err(|error| format!("读取响应失败：{error}"))?;
+                let max_bytes = settings.max_file_size_mb.saturating_mul(1024 * 1024) as usize;
+                if bytes.len() > max_bytes {
+                    let detail = format!(
+                        "{method_str} {}：响应超过大小上限（{}MB）",
+                        redact_url(&url),
+                        settings.max_file_size_mb
+                    );
+                    audit(state, "system", None, "http.send", "error", &detail);
+                    return Err(detail);
+                }
+                let resp_body = String::from_utf8_lossy(&bytes).into_owned();
+                let duration_ms = start.elapsed().as_millis() as u64;
+                audit(
+                    state,
+                    "system",
+                    None,
+                    "http.send",
+                    "success",
+                    &format!(
+                        "{method_str} {} → HTTP {status}（{} 字节，{duration_ms}ms）",
+                        redact_url(&url),
+                        bytes.len()
+                    ),
+                );
+                Ok(HttpSendResult {
+                    status: status.as_u16(),
+                    status_text,
+                    headers: resp_headers,
+                    body: resp_body,
+                    duration_ms,
+                })
+            },
+        )
     })
     .await
 }
@@ -2166,57 +2209,71 @@ pub async fn start_pty_session(
             .map_err(|error| format!("回调地址无效：{error}"))?;
         let loopback = matches!(callback.as_str(), "127.0.0.1" | "localhost" | "::1");
         let bind_addr = if loopback { "127.0.0.1:0" } else { "0.0.0.0:0" };
-        // 1) 本地监听随机端口
-        let listener = std::net::TcpListener::bind(bind_addr)
-            .map_err(|error| format!("PTY 监听绑定失败（{bind_addr}）：{error}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("PTY 监听设置失败：{error}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|error| format!("PTY 监听地址获取失败：{error}"))?
-            .port();
-        // 2) 目标执行 PTY 反弹载荷（后台模式）
-        let protocol = state
-            .protocols
-            .get(&ctx.shell.protocol_id)
-            .ok_or_else(|| format!("未知协议：{}", ctx.shell.protocol_id))?;
-        // A2：运行时取自会话上下文（PHP 会话走 PHP 载荷，JSP 等协议按自身 run_code 通道）
-        let runtime = if ctx.shell.runtime.is_empty() {
-            "php"
-        } else {
-            &ctx.shell.runtime
-        };
-        let out = <dosword_sdk::feature_plugins::SuperTerminalPlugin as FeaturePlugin>::execute(
-            &dosword_sdk::feature_plugins::SuperTerminalPlugin,
-            protocol,
-            session.as_ref(),
-            runtime,
-            &serde_json::json!({"host": callback, "port": port, "background": true}),
-            &ctx.settings,
-        )
-        .map_err(|error| format!("PTY 反弹载荷执行失败：{error}"))?;
-        if out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(format!(
-                "PTY 反弹未启动：{}",
-                out.get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("未知错误")
-            ));
-        }
-        // 3) 等待目标回连（最长 12 秒）
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-        loop {
-            match listener.accept() {
-                Ok((stream, peer)) => {
-                    let pty_id = state.ptys.insert(&session_id, stream);
-                    // S9：PTY 会话建立审计
-                    let _ = state
-                        .database
-                        .lock()
-                        .map_err(|_| "数据库锁异常".to_string())
-                        .and_then(|database| {
-                            database
+        policy::run(
+            state,
+            session_gate(
+                "os.exec",
+                policy::Caller::Human,
+                &ctx,
+                serde_json::json!({
+                    "command": "super_terminal",
+                    "mode": "pty",
+                    "callback_host": callback,
+                }),
+            ),
+            || {
+                // 1) 本地监听随机端口
+                let listener = std::net::TcpListener::bind(bind_addr)
+                    .map_err(|error| format!("PTY 监听绑定失败（{bind_addr}）：{error}"))?;
+                listener
+                    .set_nonblocking(true)
+                    .map_err(|error| format!("PTY 监听设置失败：{error}"))?;
+                let port = listener
+                    .local_addr()
+                    .map_err(|error| format!("PTY 监听地址获取失败：{error}"))?
+                    .port();
+                // 2) 目标执行 PTY 反弹载荷（后台模式）
+                let protocol = state
+                    .protocols
+                    .get(&ctx.shell.protocol_id)
+                    .ok_or_else(|| format!("未知协议：{}", ctx.shell.protocol_id))?;
+                // A2：运行时取自会话上下文（PHP 会话走 PHP 载荷，JSP 等协议按自身 run_code 通道）
+                let runtime = if ctx.shell.runtime.is_empty() {
+                    "php"
+                } else {
+                    &ctx.shell.runtime
+                };
+                let out =
+                    <dosword_sdk::feature_plugins::SuperTerminalPlugin as FeaturePlugin>::execute(
+                        &dosword_sdk::feature_plugins::SuperTerminalPlugin,
+                        protocol,
+                        session.as_ref(),
+                        runtime,
+                        &serde_json::json!({"host": callback, "port": port, "background": true}),
+                        &ctx.settings,
+                    )
+                    .map_err(|error| format!("PTY 反弹载荷执行失败：{error}"))?;
+                if out.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                    return Err(format!(
+                        "PTY 反弹未启动：{}",
+                        out.get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("未知错误")
+                    ));
+                }
+                // 3) 等待目标回连（最长 12 秒）
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+                loop {
+                    match listener.accept() {
+                        Ok((stream, peer)) => {
+                            let pty_id = state.ptys.insert(&session_id, stream);
+                            // S9：PTY 会话建立审计
+                            let _ = state
+                                .database
+                                .lock()
+                                .map_err(|_| "数据库锁异常".to_string())
+                                .and_then(|database| {
+                                    database
                                 .record_audit(
                                     None,
                                     Some(&session_id),
@@ -2227,25 +2284,27 @@ pub async fn start_pty_session(
                                     ),
                                 )
                                 .map_err(|error| error.to_string())
-                        });
-                    return Ok(serde_json::json!({
-                        "ptyId": pty_id,
-                        "port": port,
-                        "callbackHost": callback,
-                    }));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if std::time::Instant::now() > deadline {
-                        return Err(format!(
-                            "PTY 会话建立超时（目标未回连 {callback}:{port}）：\
+                                });
+                            return Ok(serde_json::json!({
+                                "ptyId": pty_id,
+                                "port": port,
+                                "callbackHost": callback,
+                            }));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() > deadline {
+                                return Err(format!(
+                                    "PTY 会话建立超时（目标未回连 {callback}:{port}）：\
                              请确认回调地址是目标可达的本机地址（跨网段/NAT 场景需端口转发）"
-                        ));
+                                ));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(120));
+                        }
+                        Err(error) => return Err(format!("PTY 接受连接失败：{error}")),
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(120));
                 }
-                Err(error) => return Err(format!("PTY 接受连接失败：{error}")),
-            }
-        }
+            },
+        )
     })
     .await
 }
@@ -2390,21 +2449,32 @@ pub fn disconnect_shell_impl(state: &AppState, session_id: &str) -> Result<(), S
 #[tauri::command]
 pub async fn run_playbook(yaml: String, app: AppHandle) -> Result<PlaybookReport, String> {
     blocking(app, move |state| {
-        let report = crate::playbook::run(state, &yaml)?;
-        audit(
-            state,
-            "system",
-            None,
+        let gate = policy::GateRequest::new(
             "playbook.run",
-            if report.ok { "success" } else { "error" },
-            &format!(
-                "Playbook「{}」：{} 步，{}",
-                report.name,
-                report.steps.len(),
-                if report.ok { "通过" } else { "失败" }
-            ),
-        );
-        Ok(report)
+            policy::Caller::Human,
+            serde_json::json!({
+                "sha256": policy::sha256_hex(&yaml),
+                "bytes": yaml.len(),
+            }),
+        )
+        .target("playbook");
+        policy::run(state, gate, || {
+            let report = crate::playbook::run(state, &yaml)?;
+            audit(
+                state,
+                "system",
+                None,
+                "playbook.run",
+                if report.ok { "success" } else { "error" },
+                &format!(
+                    "Playbook「{}」：{} 步，{}",
+                    report.name,
+                    report.steps.len(),
+                    if report.ok { "通过" } else { "失败" }
+                ),
+            );
+            Ok(report)
+        })
     })
     .await
 }
@@ -2479,6 +2549,20 @@ pub struct SessionCtx<'a> {
     pub shell: ShellProfile,
     pub settings: AppSettings,
     pub protocol: &'a dyn Protocol,
+}
+
+/// 构造与会话上下文绑定的策略网关请求（target = Shell endpoint）。
+pub fn session_gate(
+    op: &str,
+    caller: policy::Caller,
+    ctx: &SessionCtx<'_>,
+    params: serde_json::Value,
+) -> policy::GateRequest {
+    policy::GateRequest::new(op, caller, params).session(
+        &ctx.shell.id,
+        &ctx.workspace_id,
+        &ctx.shell.endpoint,
+    )
 }
 
 /// 从会话 ID 解析出会话命令上下文。
@@ -2656,31 +2740,52 @@ pub async fn execute_command(
     command: String,
     app: AppHandle,
 ) -> Result<CommandOutput, String> {
+    execute_command_with_caller(policy::Caller::Human, session_id, command, app).await
+}
+
+/// 带调用方身份的实现（MCP 传 [`policy::Caller::Mcp`]）。
+pub async fn execute_command_with_caller(
+    caller: policy::Caller,
+    session_id: String,
+    command: String,
+    app: AppHandle,
+) -> Result<CommandOutput, String> {
     blocking(app, move |state| {
         let ctx = session_ctx(state, &session_id)?;
-        let output = with_session(state, &session_id, |session| {
-            ctx.protocol
-                .execute_command(session, &command, &ctx.settings)
-        })
-        .inspect_err(|error| {
-            audit(
-                state,
-                &ctx.workspace_id,
-                Some(&ctx.shell.id),
-                "shell.exec",
-                "error",
-                error,
-            )
-        })?;
-        audit(
+        policy::run(
             state,
-            &ctx.workspace_id,
-            Some(&ctx.shell.id),
-            "shell.exec",
-            "success",
-            &format!("执行命令：{command}"),
-        );
-        Ok(output)
+            session_gate(
+                "os.exec",
+                caller,
+                &ctx,
+                serde_json::json!({ "command": command, "mode": "command" }),
+            ),
+            || {
+                let output = with_session(state, &session_id, |session| {
+                    ctx.protocol
+                        .execute_command(session, &command, &ctx.settings)
+                })
+                .inspect_err(|error| {
+                    audit(
+                        state,
+                        &ctx.workspace_id,
+                        Some(&ctx.shell.id),
+                        "shell.exec",
+                        "error",
+                        error,
+                    )
+                })?;
+                audit(
+                    state,
+                    &ctx.workspace_id,
+                    Some(&ctx.shell.id),
+                    "shell.exec",
+                    "success",
+                    &format!("执行命令：{command}"),
+                );
+                Ok(output)
+            },
+        )
     })
     .await
 }
@@ -2964,30 +3069,45 @@ pub async fn write_file(
             .decode(&content_b64)
             .map_err(|_| "文件内容不是合法 Base64".to_string())?;
         let ctx = session_ctx(state, &session_id)?;
-        with_session(state, &session_id, |session| {
-            ctx.protocol
-                .write_file(session, &path, &bytes, &ctx.settings)
-        })
-        .inspect_err(|error| {
-            audit(
-                state,
-                &ctx.workspace_id,
-                Some(&ctx.shell.id),
-                "file.write",
-                "error",
-                error,
-            )
-        })?;
-        invalidate_dir_cache(state, &session_id);
-        audit(
+        policy::run(
             state,
-            &ctx.workspace_id,
-            Some(&ctx.shell.id),
-            "file.write",
-            "success",
-            &format!("写入文件：{path}（{} 字节）", bytes.len()),
-        );
-        Ok(())
+            session_gate(
+                "fs.write",
+                policy::Caller::Human,
+                &ctx,
+                serde_json::json!({
+                    "path": path,
+                    "size": bytes.len(),
+                    "content_sha256": policy::sha256_hex_bytes(&bytes),
+                }),
+            ),
+            || {
+                with_session(state, &session_id, |session| {
+                    ctx.protocol
+                        .write_file(session, &path, &bytes, &ctx.settings)
+                })
+                .inspect_err(|error| {
+                    audit(
+                        state,
+                        &ctx.workspace_id,
+                        Some(&ctx.shell.id),
+                        "file.write",
+                        "error",
+                        error,
+                    )
+                })?;
+                invalidate_dir_cache(state, &session_id);
+                audit(
+                    state,
+                    &ctx.workspace_id,
+                    Some(&ctx.shell.id),
+                    "file.write",
+                    "success",
+                    &format!("写入文件：{path}（{} 字节）", bytes.len()),
+                );
+                Ok(())
+            },
+        )
     })
     .await
 }
@@ -3002,80 +3122,95 @@ pub async fn upload_file(
     blocking(app, move |state| {
         // 上传复用写入通道，审计动作修正为 file.upload
         let ctx = session_ctx(state, &session_id)?;
-        // P7：流式 base64 解码分块（每块解码 chunk_size_mb 对应长度后立即发送，
-        // 内存峰值从「整文件×2」降到单块；base64 按 4 字符对齐切片）
-        let chunk_bytes = ctx.settings.chunk_size_mb.max(1) * 1024 * 1024;
-        let b64_per_chunk = (chunk_bytes / 3 * 4) as usize;
-        let total = content_b64.len();
-        let mut b64_offset = 0usize;
-        let mut byte_offset = 0u64;
-        while b64_offset < total {
-            let mut end = (b64_offset + b64_per_chunk).min(total);
-            end -= (end - b64_offset) % 4;
-            if end <= b64_offset {
-                break;
-            }
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(base64_slice(&content_b64, b64_offset, end)?)
-                .map_err(|_| "文件内容不是合法 Base64".to_string())?;
-            acquire_token(state, &session_id, 1.0, std::time::Duration::from_secs(2))?;
-            with_session(state, &session_id, |session| {
-                ctx.protocol.write_chunk(
-                    session,
-                    &remote_path,
-                    &decoded,
-                    byte_offset,
-                    &ctx.settings,
-                )
-            })
-            .inspect_err(|error| {
-                audit(
-                    state,
-                    &ctx.workspace_id,
-                    Some(&ctx.shell.id),
-                    "file.upload",
-                    "error",
-                    error,
-                )
-            })?;
-            byte_offset += decoded.len() as u64;
-            b64_offset = end;
-        }
-        // 尾部不足 4 字符的残余
-        if b64_offset < total {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(base64_slice(&content_b64, b64_offset, total)?)
-                .map_err(|_| "文件内容不是合法 Base64".to_string())?;
-            with_session(state, &session_id, |session| {
-                ctx.protocol.write_chunk(
-                    session,
-                    &remote_path,
-                    &decoded,
-                    byte_offset,
-                    &ctx.settings,
-                )
-            })
-            .inspect_err(|error| {
-                audit(
-                    state,
-                    &ctx.workspace_id,
-                    Some(&ctx.shell.id),
-                    "file.upload",
-                    "error",
-                    error,
-                )
-            })?;
-        }
-        invalidate_dir_cache(state, &session_id);
-        audit(
+        policy::run(
             state,
-            &ctx.workspace_id,
-            Some(&ctx.shell.id),
-            "file.upload",
-            "success",
-            &format!("上传文件：{remote_path}（{} 字节）", byte_offset),
-        );
-        Ok(())
+            session_gate(
+                "fs.write",
+                policy::Caller::Human,
+                &ctx,
+                serde_json::json!({
+                    "path": remote_path,
+                    "encoded_size": content_b64.len(),
+                    "encoded_sha256": policy::sha256_hex(&content_b64),
+                }),
+            ),
+            || {
+                // P7：流式 base64 解码分块（每块解码 chunk_size_mb 对应长度后立即发送，
+                // 内存峰值从「整文件×2」降到单块；base64 按 4 字符对齐切片）
+                let chunk_bytes = ctx.settings.chunk_size_mb.max(1) * 1024 * 1024;
+                let b64_per_chunk = (chunk_bytes / 3 * 4) as usize;
+                let total = content_b64.len();
+                let mut b64_offset = 0usize;
+                let mut byte_offset = 0u64;
+                while b64_offset < total {
+                    let mut end = (b64_offset + b64_per_chunk).min(total);
+                    end -= (end - b64_offset) % 4;
+                    if end <= b64_offset {
+                        break;
+                    }
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(base64_slice(&content_b64, b64_offset, end)?)
+                        .map_err(|_| "文件内容不是合法 Base64".to_string())?;
+                    acquire_token(state, &session_id, 1.0, std::time::Duration::from_secs(2))?;
+                    with_session(state, &session_id, |session| {
+                        ctx.protocol.write_chunk(
+                            session,
+                            &remote_path,
+                            &decoded,
+                            byte_offset,
+                            &ctx.settings,
+                        )
+                    })
+                    .inspect_err(|error| {
+                        audit(
+                            state,
+                            &ctx.workspace_id,
+                            Some(&ctx.shell.id),
+                            "file.upload",
+                            "error",
+                            error,
+                        )
+                    })?;
+                    byte_offset += decoded.len() as u64;
+                    b64_offset = end;
+                }
+                // 尾部不足 4 字符的残余
+                if b64_offset < total {
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(base64_slice(&content_b64, b64_offset, total)?)
+                        .map_err(|_| "文件内容不是合法 Base64".to_string())?;
+                    with_session(state, &session_id, |session| {
+                        ctx.protocol.write_chunk(
+                            session,
+                            &remote_path,
+                            &decoded,
+                            byte_offset,
+                            &ctx.settings,
+                        )
+                    })
+                    .inspect_err(|error| {
+                        audit(
+                            state,
+                            &ctx.workspace_id,
+                            Some(&ctx.shell.id),
+                            "file.upload",
+                            "error",
+                            error,
+                        )
+                    })?;
+                }
+                invalidate_dir_cache(state, &session_id);
+                audit(
+                    state,
+                    &ctx.workspace_id,
+                    Some(&ctx.shell.id),
+                    "file.upload",
+                    "success",
+                    &format!("上传文件：{remote_path}（{} 字节）", byte_offset),
+                );
+                Ok(())
+            },
+        )
     })
     .await
 }
@@ -3088,42 +3223,78 @@ pub async fn write_chunk(
     offset: u64,
     app: AppHandle,
 ) -> Result<(), String> {
+    write_chunk_with_caller(
+        policy::Caller::Human,
+        session_id,
+        path,
+        content_b64,
+        offset,
+        app,
+    )
+    .await
+}
+
+pub async fn write_chunk_with_caller(
+    caller: policy::Caller,
+    session_id: String,
+    path: String,
+    content_b64: String,
+    offset: u64,
+    app: AppHandle,
+) -> Result<(), String> {
     blocking(app, move |state| {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&content_b64)
             .map_err(|_| "文件内容不是合法 Base64".to_string())?;
         let ctx = session_ctx(state, &session_id)?;
-        acquire_token(state, &session_id, 1.0, std::time::Duration::from_secs(2))?;
-        with_session(state, &session_id, |session| {
-            ctx.protocol
-                .write_chunk(session, &path, &bytes, offset, &ctx.settings)
-        })
-        .inspect_err(|error| {
-            audit(
-                state,
-                &ctx.workspace_id,
-                Some(&ctx.shell.id),
-                "file.write",
-                "error",
-                error,
-            )
-        })?;
-        invalidate_dir_cache(state, &session_id);
-        // W4：若本次上传由 `upload_begin` 建立了检查点，记录已写入偏移
-        if let Ok(mut checkpoints) = state.upload_checkpoints.lock()
-            && let Some(checkpoint) = checkpoints.get_mut(&(session_id.clone(), path.clone()))
-        {
-            checkpoint.written = checkpoint.written.max(offset + bytes.len() as u64);
-        }
-        audit(
+        policy::run(
             state,
-            &ctx.workspace_id,
-            Some(&ctx.shell.id),
-            "file.write",
-            "success",
-            &format!("写入文件：{path}（偏移 {offset}，{} 字节）", bytes.len()),
-        );
-        Ok(())
+            session_gate(
+                "fs.write",
+                caller,
+                &ctx,
+                serde_json::json!({
+                    "path": path,
+                    "offset": offset,
+                    "size": bytes.len(),
+                    "content_sha256": policy::sha256_hex_bytes(&bytes),
+                }),
+            ),
+            || {
+                acquire_token(state, &session_id, 1.0, std::time::Duration::from_secs(2))?;
+                with_session(state, &session_id, |session| {
+                    ctx.protocol
+                        .write_chunk(session, &path, &bytes, offset, &ctx.settings)
+                })
+                .inspect_err(|error| {
+                    audit(
+                        state,
+                        &ctx.workspace_id,
+                        Some(&ctx.shell.id),
+                        "file.write",
+                        "error",
+                        error,
+                    )
+                })?;
+                invalidate_dir_cache(state, &session_id);
+                // W4：若本次上传由 `upload_begin` 建立了检查点，记录已写入偏移
+                if let Ok(mut checkpoints) = state.upload_checkpoints.lock()
+                    && let Some(checkpoint) =
+                        checkpoints.get_mut(&(session_id.clone(), path.clone()))
+                {
+                    checkpoint.written = checkpoint.written.max(offset + bytes.len() as u64);
+                }
+                audit(
+                    state,
+                    &ctx.workspace_id,
+                    Some(&ctx.shell.id),
+                    "file.write",
+                    "success",
+                    &format!("写入文件：{path}（偏移 {offset}，{} 字节）", bytes.len()),
+                );
+                Ok(())
+            },
+        )
     })
     .await
 }
@@ -3419,31 +3590,52 @@ pub async fn download_file(
 
 #[tauri::command]
 pub async fn delete_path(session_id: String, path: String, app: AppHandle) -> Result<(), String> {
+    delete_path_with_caller(policy::Caller::Human, session_id, path, app).await
+}
+
+/// 带调用方身份的实现（MCP 传 [`policy::Caller::Mcp`]）。
+pub async fn delete_path_with_caller(
+    caller: policy::Caller,
+    session_id: String,
+    path: String,
+    app: AppHandle,
+) -> Result<(), String> {
     blocking(app, move |state| {
         let ctx = session_ctx(state, &session_id)?;
-        with_session(state, &session_id, |session| {
-            ctx.protocol.delete_path(session, &path, &ctx.settings)
-        })
-        .inspect_err(|error| {
-            audit(
-                state,
-                &ctx.workspace_id,
-                Some(&ctx.shell.id),
-                "file.delete",
-                "error",
-                error,
-            )
-        })?;
-        audit(
+        policy::run(
             state,
-            &ctx.workspace_id,
-            Some(&ctx.shell.id),
-            "file.delete",
-            "success",
-            &format!("删除：{path}"),
-        );
-        invalidate_dir_cache(state, &session_id);
-        Ok(())
+            session_gate(
+                "fs.delete",
+                caller,
+                &ctx,
+                serde_json::json!({ "path": path }),
+            ),
+            || {
+                with_session(state, &session_id, |session| {
+                    ctx.protocol.delete_path(session, &path, &ctx.settings)
+                })
+                .inspect_err(|error| {
+                    audit(
+                        state,
+                        &ctx.workspace_id,
+                        Some(&ctx.shell.id),
+                        "file.delete",
+                        "error",
+                        error,
+                    )
+                })?;
+                audit(
+                    state,
+                    &ctx.workspace_id,
+                    Some(&ctx.shell.id),
+                    "file.delete",
+                    "success",
+                    &format!("删除：{path}"),
+                );
+                invalidate_dir_cache(state, &session_id);
+                Ok(())
+            },
+        )
     })
     .await
 }
@@ -3455,31 +3647,52 @@ pub async fn rename_path(
     to: String,
     app: AppHandle,
 ) -> Result<(), String> {
+    rename_path_with_caller(policy::Caller::Human, session_id, from, to, app).await
+}
+
+pub async fn rename_path_with_caller(
+    caller: policy::Caller,
+    session_id: String,
+    from: String,
+    to: String,
+    app: AppHandle,
+) -> Result<(), String> {
     blocking(app, move |state| {
         let ctx = session_ctx(state, &session_id)?;
-        with_session(state, &session_id, |session| {
-            ctx.protocol.rename_path(session, &from, &to, &ctx.settings)
-        })
-        .inspect_err(|error| {
-            audit(
-                state,
-                &ctx.workspace_id,
-                Some(&ctx.shell.id),
-                "file.rename",
-                "error",
-                error,
-            )
-        })?;
-        audit(
+        policy::run(
             state,
-            &ctx.workspace_id,
-            Some(&ctx.shell.id),
-            "file.rename",
-            "success",
-            &format!("重命名：{from} → {to}"),
-        );
-        invalidate_dir_cache(state, &session_id);
-        Ok(())
+            session_gate(
+                "fs.rename",
+                caller,
+                &ctx,
+                serde_json::json!({ "from": from, "to": to }),
+            ),
+            || {
+                with_session(state, &session_id, |session| {
+                    ctx.protocol.rename_path(session, &from, &to, &ctx.settings)
+                })
+                .inspect_err(|error| {
+                    audit(
+                        state,
+                        &ctx.workspace_id,
+                        Some(&ctx.shell.id),
+                        "file.rename",
+                        "error",
+                        error,
+                    )
+                })?;
+                audit(
+                    state,
+                    &ctx.workspace_id,
+                    Some(&ctx.shell.id),
+                    "file.rename",
+                    "success",
+                    &format!("重命名：{from} → {to}"),
+                );
+                invalidate_dir_cache(state, &session_id);
+                Ok(())
+            },
+        )
     })
     .await
 }
@@ -3491,63 +3704,104 @@ pub async fn touch_path(
     timestamp: u64,
     app: AppHandle,
 ) -> Result<(), String> {
+    touch_path_with_caller(policy::Caller::Human, session_id, path, timestamp, app).await
+}
+
+pub async fn touch_path_with_caller(
+    caller: policy::Caller,
+    session_id: String,
+    path: String,
+    timestamp: u64,
+    app: AppHandle,
+) -> Result<(), String> {
     blocking(app, move |state| {
         let ctx = session_ctx(state, &session_id)?;
-        with_session(state, &session_id, |session| {
-            ctx.protocol
-                .touch_path(session, &path, timestamp, &ctx.settings)
-        })
-        .inspect_err(|error| {
-            audit(
-                state,
-                &ctx.workspace_id,
-                Some(&ctx.shell.id),
-                "file.touch",
-                "error",
-                error,
-            )
-        })?;
-        audit(
+        policy::run(
             state,
-            &ctx.workspace_id,
-            Some(&ctx.shell.id),
-            "file.touch",
-            "success",
-            &format!("touch：{path}"),
-        );
-        invalidate_dir_cache(state, &session_id);
-        Ok(())
+            session_gate(
+                "fs.touch",
+                caller,
+                &ctx,
+                serde_json::json!({ "path": path, "timestamp": timestamp }),
+            ),
+            || {
+                with_session(state, &session_id, |session| {
+                    ctx.protocol
+                        .touch_path(session, &path, timestamp, &ctx.settings)
+                })
+                .inspect_err(|error| {
+                    audit(
+                        state,
+                        &ctx.workspace_id,
+                        Some(&ctx.shell.id),
+                        "file.touch",
+                        "error",
+                        error,
+                    )
+                })?;
+                audit(
+                    state,
+                    &ctx.workspace_id,
+                    Some(&ctx.shell.id),
+                    "file.touch",
+                    "success",
+                    &format!("touch：{path}"),
+                );
+                invalidate_dir_cache(state, &session_id);
+                Ok(())
+            },
+        )
     })
     .await
 }
 
 #[tauri::command]
 pub async fn create_dir(session_id: String, path: String, app: AppHandle) -> Result<(), String> {
+    create_dir_with_caller(policy::Caller::Human, session_id, path, app).await
+}
+
+pub async fn create_dir_with_caller(
+    caller: policy::Caller,
+    session_id: String,
+    path: String,
+    app: AppHandle,
+) -> Result<(), String> {
     blocking(app, move |state| {
         let ctx = session_ctx(state, &session_id)?;
-        with_session(state, &session_id, |session| {
-            ctx.protocol.create_dir(session, &path, &ctx.settings)
-        })
-        .inspect_err(|error| {
-            audit(
-                state,
-                &ctx.workspace_id,
-                Some(&ctx.shell.id),
-                "file.mkdir",
-                "error",
-                error,
-            )
-        })?;
-        audit(
+        policy::run(
             state,
-            &ctx.workspace_id,
-            Some(&ctx.shell.id),
-            "file.mkdir",
-            "success",
-            &format!("新建目录：{path}"),
-        );
-        invalidate_dir_cache(state, &session_id);
-        Ok(())
+            session_gate(
+                "fs.mkdir",
+                caller,
+                &ctx,
+                serde_json::json!({ "path": path }),
+            ),
+            || {
+                with_session(state, &session_id, |session| {
+                    ctx.protocol.create_dir(session, &path, &ctx.settings)
+                })
+                .inspect_err(|error| {
+                    audit(
+                        state,
+                        &ctx.workspace_id,
+                        Some(&ctx.shell.id),
+                        "file.mkdir",
+                        "error",
+                        error,
+                    )
+                })?;
+                audit(
+                    state,
+                    &ctx.workspace_id,
+                    Some(&ctx.shell.id),
+                    "file.mkdir",
+                    "success",
+                    &format!("新建目录：{path}"),
+                );
+                invalidate_dir_cache(state, &session_id);
+                Ok(())
+            },
+        )
     })
     .await
 }
@@ -3623,32 +3877,57 @@ pub async fn db_query(
     sql: String,
     app: AppHandle,
 ) -> Result<DbQueryResult, String> {
+    db_query_with_caller(policy::Caller::Human, session_id, connection, sql, app).await
+}
+
+pub async fn db_query_with_caller(
+    caller: policy::Caller,
+    session_id: String,
+    connection: DbConnection,
+    sql: String,
+    app: AppHandle,
+) -> Result<DbQueryResult, String> {
     blocking(app, move |state| {
         let ctx = session_ctx(state, &session_id)?;
-        let result = with_session(state, &session_id, |session| {
-            ctx.protocol
-                .db_query(session, &connection, &sql, &ctx.settings)
-        })
-        .inspect_err(|error| {
-            audit(
-                state,
-                &ctx.workspace_id,
-                Some(&ctx.shell.id),
-                "db.query",
-                "error",
-                error,
-            )
-        })?;
-        let sql_preview: String = sql.chars().take(120).collect();
-        audit(
+        policy::run(
             state,
-            &ctx.workspace_id,
-            Some(&ctx.shell.id),
-            "db.query",
-            "success",
-            &format!("数据库查询（{}）：{}", connection.driver, sql_preview),
-        );
-        Ok(result)
+            session_gate(
+                "db.query",
+                caller,
+                &ctx,
+                serde_json::json!({
+                    "driver": connection.driver,
+                    "host": connection.host,
+                    "sql": sql,
+                }),
+            ),
+            || {
+                let result = with_session(state, &session_id, |session| {
+                    ctx.protocol
+                        .db_query(session, &connection, &sql, &ctx.settings)
+                })
+                .inspect_err(|error| {
+                    audit(
+                        state,
+                        &ctx.workspace_id,
+                        Some(&ctx.shell.id),
+                        "db.query",
+                        "error",
+                        error,
+                    )
+                })?;
+                let sql_preview: String = sql.chars().take(120).collect();
+                audit(
+                    state,
+                    &ctx.workspace_id,
+                    Some(&ctx.shell.id),
+                    "db.query",
+                    "success",
+                    &format!("数据库查询（{}）：{}", connection.driver, sql_preview),
+                );
+                Ok(result)
+            },
+        )
     })
     .await
 }
@@ -3851,20 +4130,23 @@ pub async fn mcp_clear_log(app: AppHandle) -> Result<(), String> {
     }
 }
 
-/// 待人工确认的执行级操作。
+/// 待人工确认的执行级 / 策略审批操作（与策略网关共用同一队列）。
 #[tauri::command]
 pub async fn mcp_pending_approvals(
     app: AppHandle,
 ) -> Result<Vec<dosword_sdk::domain::McpPendingApproval>, String> {
-    #[cfg(feature = "mcp")]
-    {
-        Ok(app.state::<crate::mcp::McpState>().pending_approvals())
-    }
-    #[cfg(not(feature = "mcp"))]
-    {
-        let _ = app;
-        Err("本构建未启用 MCP 支持（cargo feature `mcp`）".to_string())
-    }
+    let state = app.state::<AppState>();
+    Ok(state
+        .policy
+        .pending_approvals()
+        .into_iter()
+        .map(|item| dosword_sdk::domain::McpPendingApproval {
+            id: item.id,
+            tool: item.op,
+            summary: item.summary,
+            requested_at: item.requested_at,
+        })
+        .collect())
 }
 
 /// 批准或拒绝一个执行级操作。批准后 120 秒内、参数完全一致的重试才会生效（一次性）。
@@ -3874,34 +4156,103 @@ pub async fn mcp_resolve_approval(
     approve: bool,
     app: AppHandle,
 ) -> Result<dosword_sdk::domain::McpPendingApproval, String> {
-    #[cfg(feature = "mcp")]
-    {
-        let (record, approved) = app
-            .state::<crate::mcp::McpState>()
-            .resolve_approval(&id, approve)?;
-        {
-            let state = app.state::<AppState>();
-            audit(
-                &state,
-                "system",
-                None,
-                "mcp.approval",
-                if approved { "success" } else { "denied" },
-                &format!(
-                    "执行级操作{}：{}｜{}",
-                    if approved { "已批准" } else { "已拒绝" },
-                    record.tool,
-                    record.summary
-                ),
-            );
-        }
-        Ok(record)
-    }
-    #[cfg(not(feature = "mcp"))]
-    {
-        let _ = (id, approve, app);
-        Err("本构建未启用 MCP 支持（cargo feature `mcp`）".to_string())
-    }
+    let state = app.state::<AppState>();
+    let (record, approved) = state.policy.resolve_approval(&id, approve)?;
+    audit(
+        &state,
+        "system",
+        None,
+        "mcp.approval",
+        if approved { "success" } else { "denied" },
+        &format!(
+            "执行级/策略操作{}：{}｜{}",
+            if approved { "已批准" } else { "已拒绝" },
+            record.op,
+            record.summary
+        ),
+    );
+    Ok(dosword_sdk::domain::McpPendingApproval {
+        id: record.id,
+        tool: record.op,
+        summary: record.summary,
+        requested_at: record.requested_at,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// P1 策略网关与哈希链账本（只读查询 / 统一审批队列）
+// ---------------------------------------------------------------------------
+
+/// 策略网关状态（策略包 / 版本 / 熔断状态 / 待审批数）。
+#[tauri::command]
+pub async fn policy_status(app: AppHandle) -> Result<serde_json::Value, String> {
+    let state = app.state::<AppState>();
+    Ok(serde_json::json!({
+        "bundle": state.policy.bundle_name(),
+        "version": state.policy.version(),
+        "circuitState": state.policy.circuit_state(),
+        "pendingApprovals": state.policy.pending_approvals().len(),
+    }))
+}
+
+/// 统一审批队列（GUI / MCP / Playbook 共用）。
+#[tauri::command]
+pub async fn policy_pending_approvals(
+    app: AppHandle,
+) -> Result<Vec<policy::PolicyApproval>, String> {
+    let state = app.state::<AppState>();
+    Ok(state.policy.pending_approvals())
+}
+
+/// 批准或拒绝一个策略审批票据（批准后绑定 op + target + 参数摘要，一次性消费）。
+#[tauri::command]
+pub async fn policy_resolve_approval(
+    id: String,
+    approve: bool,
+    app: AppHandle,
+) -> Result<policy::PolicyApproval, String> {
+    let state = app.state::<AppState>();
+    let (record, approved) = state.policy.resolve_approval(&id, approve)?;
+    audit(
+        &state,
+        "system",
+        None,
+        "policy.approval",
+        if approved { "success" } else { "denied" },
+        &format!(
+            "策略操作{}：{}｜{}",
+            if approved { "已批准" } else { "已拒绝" },
+            record.op,
+            record.summary
+        ),
+    );
+    Ok(record)
+}
+
+/// 最近 N 条账本记录（默认 100，按 seq 降序）。
+#[tauri::command]
+pub async fn ledger_list(limit: Option<u32>, app: AppHandle) -> Result<serde_json::Value, String> {
+    let state = app.state::<AppState>();
+    let database = state
+        .database
+        .lock()
+        .map_err(|_| "数据库锁异常".to_string())?;
+    let entries = database
+        .ledger_entries_desc(limit.unwrap_or(100))
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(entries).map_err(|error| error.to_string())
+}
+
+/// 校验哈希链完整性（序号连续 + prev_hash 衔接 + entry_hash 可重算）。
+#[tauri::command]
+pub async fn ledger_verify(app: AppHandle) -> Result<serde_json::Value, String> {
+    let state = app.state::<AppState>();
+    let database = state
+        .database
+        .lock()
+        .map_err(|_| "数据库锁异常".to_string())?;
+    let result = crate::ledger::verify(&database)?;
+    serde_json::to_value(result).map_err(|error| error.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -3972,11 +4323,50 @@ pub async fn memshell_install(
     script_filename: Option<String>,
     app: AppHandle,
 ) -> Result<MemoryShell, String> {
+    memshell_install_with_caller(
+        policy::Caller::Human,
+        session_id,
+        kind,
+        install_dir,
+        trigger_url,
+        fpm_target,
+        script_filename,
+        app,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn memshell_install_with_caller(
+    caller: policy::Caller,
+    session_id: String,
+    kind: String,
+    install_dir: Option<String>,
+    trigger_url: Option<String>,
+    fpm_target: Option<String>,
+    script_filename: Option<String>,
+    app: AppHandle,
+) -> Result<MemoryShell, String> {
     blocking(app, move |state| {
         let ctx = session_ctx(state, &session_id)?;
         if !ctx.settings.http_enabled {
             return Err("真实网络协议未开启，禁止注入内存马".to_string());
         }
+        policy::run(
+            state,
+            session_gate(
+                "memshell.inject",
+                caller,
+                &ctx,
+                serde_json::json!({
+                    "kind": kind,
+                    "install_dir": install_dir,
+                    "trigger_url": trigger_url,
+                    "fpm_target": fpm_target,
+                    "script_filename": script_filename,
+                }),
+            ),
+            || {
         let (session, info) = {
             let mut sessions = state
                 .sessions
@@ -4171,6 +4561,8 @@ pub async fn memshell_install(
                 .map_err(|error| error.to_string())?;
         }
         Ok(handle)
+            },
+        )
     })
     .await
 }
@@ -4244,6 +4636,14 @@ pub async fn memshell_check(handle_id: String, app: AppHandle) -> Result<bool, S
 ///   请求 500（已实测）。
 #[tauri::command]
 pub async fn memshell_uninstall(handle_id: String, app: AppHandle) -> Result<String, String> {
+    memshell_uninstall_with_caller(policy::Caller::Human, handle_id, app).await
+}
+
+pub async fn memshell_uninstall_with_caller(
+    caller: policy::Caller,
+    handle_id: String,
+    app: AppHandle,
+) -> Result<String, String> {
     blocking(app, move |state| {
         let (handle, settings) = {
             let database = state
@@ -4257,49 +4657,25 @@ pub async fn memshell_uninstall(handle_id: String, app: AppHandle) -> Result<Str
             let settings = database.get_settings().map_err(|error| error.to_string())?;
             (handle, settings)
         };
+        let gate = policy::GateRequest::new(
+            "memshell.uninject",
+            caller,
+            serde_json::json!({ "handle_id": handle.id, "kind": handle.kind }),
+        )
+        .session(
+            handle.shell_id.as_deref().unwrap_or(""),
+            &handle.workspace_id,
+            &handle.endpoint,
+        );
+        policy::run(state, gate, || {
+            let database = state
+                .database
+                .lock()
+                .map_err(|_| "数据库锁异常".to_string())?;
 
-        let database = state
-            .database
-            .lock()
-            .map_err(|_| "数据库锁异常".to_string())?;
-
-        if handle.kind == crate::memshell::KIND_PHP_FCGI {
-            database
-                .update_memory_shell_check(&handle.id, "uninstalled", false)
-                .map_err(|error| error.to_string())?;
-            database
-                .record_audit(
-                    Some(&handle.workspace_id),
-                    handle.shell_id.as_deref(),
-                    "memshell.uninstall",
-                    "success",
-                    &format!("句柄：{}；FPM 直连形态零落盘，无残留", handle.id),
-                )
-                .map_err(|error| error.to_string())?;
-            return Ok("FPM 直连形态不落盘，已直接关闭记录（目标上无残留）".to_string());
-        }
-
-        let outcome =
-            crate::memshell::uninstall_via_payload(&settings, &handle.endpoint, &handle.token);
-        match outcome {
-            Ok(()) => {
-                // ASP.NET 形态的载荷会**删除自身**（应用域随即重启），目标上无残留；
-                // PHP 形态只是中和（缓存窗口内不能删文件）。两者状态不同。
-                let (status, message) = if handle.kind == crate::memshell::KIND_ASPNET_GLOBAL {
-                    (
-                        "uninstalled",
-                        "Global.asax 已自删（ASP.NET 检测到文件变化会重启应用域），目标上无残留"
-                            .to_string(),
-                    )
-                } else {
-                    (
-                        "neutered",
-                        "载荷已中和；为免目标站点在缓存窗口内 500，文件暂留，请在 TTL 后清理"
-                            .to_string(),
-                    )
-                };
+            if handle.kind == crate::memshell::KIND_PHP_FCGI {
                 database
-                    .update_memory_shell_check(&handle.id, status, false)
+                    .update_memory_shell_check(&handle.id, "uninstalled", false)
                     .map_err(|error| error.to_string())?;
                 database
                     .record_audit(
@@ -4307,27 +4683,62 @@ pub async fn memshell_uninstall(handle_id: String, app: AppHandle) -> Result<Str
                         handle.shell_id.as_deref(),
                         "memshell.uninstall",
                         "success",
-                        &format!("句柄：{}；{message}", handle.id),
+                        &format!("句柄：{}；FPM 直连形态零落盘，无残留", handle.id),
                     )
                     .map_err(|error| error.to_string())?;
-                Ok(message)
+                return Ok("FPM 直连形态不落盘，已直接关闭记录（目标上无残留）".to_string());
             }
-            Err(error) => {
-                database
-                    .mark_memory_shell_uninstall_failed(&handle.id, "orphaned", &error)
-                    .map_err(|inner| inner.to_string())?;
-                database
-                    .record_audit(
-                        Some(&handle.workspace_id),
-                        handle.shell_id.as_deref(),
-                        "memshell.uninstall",
-                        "failed",
-                        &format!("句柄：{}；{error}", handle.id),
+
+            let outcome =
+                crate::memshell::uninstall_via_payload(&settings, &handle.endpoint, &handle.token);
+            match outcome {
+                Ok(()) => {
+                    // ASP.NET 形态的载荷会**删除自身**（应用域随即重启），目标上无残留；
+                    // PHP 形态只是中和（缓存窗口内不能删文件）。两者状态不同。
+                    let (status, message) = if handle.kind == crate::memshell::KIND_ASPNET_GLOBAL {
+                        (
+                        "uninstalled",
+                        "Global.asax 已自删（ASP.NET 检测到文件变化会重启应用域），目标上无残留"
+                            .to_string(),
                     )
-                    .map_err(|inner| inner.to_string())?;
-                Err(format!("中和失败，句柄已标记为 orphaned：{error}"))
+                    } else {
+                        (
+                            "neutered",
+                            "载荷已中和；为免目标站点在缓存窗口内 500，文件暂留，请在 TTL 后清理"
+                                .to_string(),
+                        )
+                    };
+                    database
+                        .update_memory_shell_check(&handle.id, status, false)
+                        .map_err(|error| error.to_string())?;
+                    database
+                        .record_audit(
+                            Some(&handle.workspace_id),
+                            handle.shell_id.as_deref(),
+                            "memshell.uninstall",
+                            "success",
+                            &format!("句柄：{}；{message}", handle.id),
+                        )
+                        .map_err(|error| error.to_string())?;
+                    Ok(message)
+                }
+                Err(error) => {
+                    database
+                        .mark_memory_shell_uninstall_failed(&handle.id, "orphaned", &error)
+                        .map_err(|inner| inner.to_string())?;
+                    database
+                        .record_audit(
+                            Some(&handle.workspace_id),
+                            handle.shell_id.as_deref(),
+                            "memshell.uninstall",
+                            "failed",
+                            &format!("句柄：{}；{error}", handle.id),
+                        )
+                        .map_err(|inner| inner.to_string())?;
+                    Err(format!("中和失败，句柄已标记为 orphaned：{error}"))
+                }
             }
-        }
+        })
     })
     .await
 }
@@ -4373,36 +4784,48 @@ pub async fn memshell_exec(
         if !settings.http_enabled {
             return Err("真实网络协议未开启".to_string());
         }
-        let output = if handle.kind == crate::memshell::KIND_PHP_FCGI {
-            let target = crate::memshell::fcgi::FcgiTarget::parse(&handle.endpoint)?;
-            crate::memshell::fcgi::exec(
-                &settings,
-                &target,
-                &handle.install_path,
-                &handle.token,
-                &handle.name,
-                &command,
-            )?
-        } else {
-            crate::memshell::exec(&settings, &handle.endpoint, &handle.token, &command)?
-        };
-        state
-            .database
-            .lock()
-            .map_err(|_| "数据库锁异常".to_string())?
-            .record_audit(
-                Some(&handle.workspace_id),
-                handle.shell_id.as_deref(),
-                "memshell.exec",
-                "success",
-                &format!(
-                    "句柄：{}；命令：{}",
-                    handle.id,
-                    truncate_chars(&command, 200)
-                ),
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(output)
+        let gate = policy::GateRequest::new(
+            "memshell.exec",
+            policy::Caller::Human,
+            serde_json::json!({ "handle_id": handle.id, "command": command }),
+        )
+        .session(
+            handle.shell_id.as_deref().unwrap_or(""),
+            &handle.workspace_id,
+            &handle.endpoint,
+        );
+        policy::run(state, gate, || {
+            let output = if handle.kind == crate::memshell::KIND_PHP_FCGI {
+                let target = crate::memshell::fcgi::FcgiTarget::parse(&handle.endpoint)?;
+                crate::memshell::fcgi::exec(
+                    &settings,
+                    &target,
+                    &handle.install_path,
+                    &handle.token,
+                    &handle.name,
+                    &command,
+                )?
+            } else {
+                crate::memshell::exec(&settings, &handle.endpoint, &handle.token, &command)?
+            };
+            state
+                .database
+                .lock()
+                .map_err(|_| "数据库锁异常".to_string())?
+                .record_audit(
+                    Some(&handle.workspace_id),
+                    handle.shell_id.as_deref(),
+                    "memshell.exec",
+                    "success",
+                    &format!(
+                        "句柄：{}；命令：{}",
+                        handle.id,
+                        truncate_chars(&command, 200)
+                    ),
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(output)
+        })
     })
     .await
 }
@@ -4485,34 +4908,52 @@ fn execute_orchestration_op(
         .get(&protocol_id)
         .ok_or_else(|| format!("未知协议：{protocol_id}"))?;
     match op {
-        OrchestrationOp::Command { command } => protocol
-            .execute_command(session_state.as_ref(), command, settings)
-            .map(|output| output.stdout)
-            .map_err(|error| error.to_string()),
+        OrchestrationOp::Command { command } => {
+            let gate = policy::GateRequest::new(
+                "os.exec",
+                policy::Caller::Playbook,
+                serde_json::json!({ "command": command, "mode": "orchestrate" }),
+            )
+            .session(&shell.id, &shell.workspace_id, &shell.endpoint);
+            policy::run(state, gate, || {
+                protocol
+                    .execute_command(session_state.as_ref(), command, settings)
+                    .map(|output| output.stdout)
+                    .map_err(|error| error.to_string())
+            })
+        }
         OrchestrationOp::ListDir { path } => protocol
             .list_dir(session_state.as_ref(), path, settings)
             .map(|listing| serde_json::to_string(&listing).unwrap_or_default())
             .map_err(|error| error.to_string()),
         OrchestrationOp::Plugin { plugin_id, params } => {
-            let plugin = {
-                let registry = state
-                    .feature_plugins
-                    .lock()
-                    .map_err(|_| "插件注册表锁异常".to_string())?;
-                registry
-                    .get(plugin_id)
-                    .ok_or_else(|| format!("未知功能插件：{plugin_id}"))?
-                    .clone()
-            };
-            let runtime = if shell.runtime.is_empty() {
-                "php"
-            } else {
-                shell.runtime.as_str()
-            };
-            plugin
-                .execute(protocol, session_state.as_ref(), runtime, params, settings)
-                .map(|value| value.to_string())
-                .map_err(|error| error.to_string())
+            let gate = policy::GateRequest::new(
+                "plugin.run",
+                policy::Caller::Playbook,
+                serde_json::json!({ "plugin_id": plugin_id, "params": params }),
+            )
+            .session(&shell.id, &shell.workspace_id, &shell.endpoint);
+            policy::run(state, gate, || {
+                let plugin = {
+                    let registry = state
+                        .feature_plugins
+                        .lock()
+                        .map_err(|_| "插件注册表锁异常".to_string())?;
+                    registry
+                        .get(plugin_id)
+                        .ok_or_else(|| format!("未知功能插件：{plugin_id}"))?
+                        .clone()
+                };
+                let runtime = if shell.runtime.is_empty() {
+                    "php"
+                } else {
+                    shell.runtime.as_str()
+                };
+                plugin
+                    .execute(protocol, session_state.as_ref(), runtime, params, settings)
+                    .map(|value| value.to_string())
+                    .map_err(|error| error.to_string())
+            })
         }
     }
 }
@@ -4720,6 +5161,14 @@ pub async fn proxy_chain_start(
     spec: ProxyChainSpec,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
+    proxy_chain_start_with_caller(policy::Caller::Human, spec, app).await
+}
+
+pub async fn proxy_chain_start_with_caller(
+    caller: policy::Caller,
+    spec: ProxyChainSpec,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
     blocking(app, move |state| {
         if spec.hops.is_empty() {
             return Err("请至少配置一跳".to_string());
@@ -4761,30 +5210,59 @@ pub async fn proxy_chain_start(
             _ => None,
         };
         let timeout = std::time::Duration::from_secs(settings.default_timeout_secs.clamp(1, 300));
-        let chain =
-            crate::proxy_chain::start_local_listener(hops, fixed, spec.local_port, timeout)?;
-        let chain_id = uuid::Uuid::new_v4().to_string();
-        let local_addr = chain.addr();
-        state
-            .proxy_chains
-            .lock()
-            .map_err(|_| "代理链注册表锁异常".to_string())?
-            .insert(chain_id.clone(), chain);
+        let target_host = spec
+            .target_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("dynamic-socks");
+        policy::run(
+            state,
+            policy::GateRequest::new(
+                "tunnel.open",
+                caller,
+                serde_json::json!({
+                    "hops": spec.hops.iter().map(|hop| serde_json::json!({
+                        "host": hop.host,
+                        "port": hop.port,
+                    })).collect::<Vec<_>>(),
+                    "target_host": spec.target_host,
+                    "target_port": spec.target_port,
+                    "local_port": spec.local_port,
+                }),
+            )
+            .target(target_host),
+            || {
+                let chain = crate::proxy_chain::start_local_listener(
+                    hops,
+                    fixed,
+                    spec.local_port,
+                    timeout,
+                )?;
+                let chain_id = uuid::Uuid::new_v4().to_string();
+                let local_addr = chain.addr();
+                state
+                    .proxy_chains
+                    .lock()
+                    .map_err(|_| "代理链注册表锁异常".to_string())?
+                    .insert(chain_id.clone(), chain);
 
-        if let Ok(database) = state.database.lock() {
-            let _ = database.record_audit(
-                None,
-                None,
-                "proxy.chain.start",
-                "success",
-                &format!("链路：{chain_id}；{local_addr}；{} 跳", spec.hops.len()),
-            );
-        }
-        Ok(serde_json::json!({
-            "chainId": chain_id,
-            "localAddr": local_addr,
-            "hops": spec.hops.len(),
-        }))
+                if let Ok(database) = state.database.lock() {
+                    let _ = database.record_audit(
+                        None,
+                        None,
+                        "proxy.chain.start",
+                        "success",
+                        &format!("链路：{chain_id}；{local_addr}；{} 跳", spec.hops.len()),
+                    );
+                }
+                Ok(serde_json::json!({
+                    "chainId": chain_id,
+                    "localAddr": local_addr,
+                    "hops": spec.hops.len(),
+                }))
+            },
+        )
     })
     .await
 }
@@ -4849,6 +5327,7 @@ mod tests {
             upload_checkpoints: Mutex::new(std::collections::HashMap::new()),
             download_checkpoints: Mutex::new(std::collections::HashMap::new()),
             settings_override: Mutex::new(None),
+            policy: crate::policy::PolicyEngine::new(),
         }
     }
 

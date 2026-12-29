@@ -1,0 +1,51 @@
+# P1 默认策略包（受限声明式规则）。
+# 求值顺序：按 priority 从高到低，第一条匹配的规则生效；无匹配走 default_action。
+# 规则冲突时高优先级胜出（DENY 规则应给更高 priority）。
+# 说明：P1 只实现 DENY / HITL_REQUIRE / ALLOW 的强制语义；CLAMP 仅记录裁决，
+# 参数改写留给 P3 原语层（届时对 db.query 行数、fs.grep 预算做真实钳制）。
+bundle: dosword-default
+version: 1
+default_action: ALLOW
+default_reason: DEFAULT_ALLOW
+
+noise:
+  window_secs: 60
+  per_target_limit: 5000
+  weight_l1: 1
+  weight_l2: 5
+  weight_l3: 20
+
+rules:
+  - id: deny_cloud_metadata
+    priority: 100
+    when:
+      op: ["net.http_req", "tunnel.open"]
+      any_target_host:
+        - "metadata.google.internal"
+        - "metadata"
+        - "instance-data"
+      any_target_cidr:
+        - "169.254.0.0/16"
+        - "fd00:ec2::254/128"
+    action: DENY
+    reason_code: CLOUD_METADATA_BLOCKED
+    safe_alternatives: ["fs.read", "fs.list"]
+    message: "目标属于云元数据地址：策略网关禁止访问（SSRF 高危）"
+
+  - id: hitl_sensitive_paths
+    priority: 90
+    when:
+      op: ["fs.write", "fs.delete", "fs.rename", "fs.mkdir", "fs.touch"]
+      any_path_prefix:
+        - "/etc/shadow"
+        - "/etc/gshadow"
+        - "/etc/sudoers"
+        - "/root/.ssh"
+        - "/var/run/secrets/kubernetes.io"
+        - "/run/secrets/kubernetes.io"
+        - "/proc/sysrq-trigger"
+    action: HITL_REQUIRE
+    risk_tier: L3
+    reason_code: SENSITIVE_TRIPWIRE_PATH
+    safe_alternatives: ["fs.read", "app.config_read"]
+    message: "目标路径属于敏感 Tripwire 路径：需要人工审批后执行"

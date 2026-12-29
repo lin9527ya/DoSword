@@ -7,6 +7,35 @@
 
 ## [未发布]
 
+### 新增（P1 策略网关与哈希链账本，2026-12-29）
+
+- **确定性 OPSEC 策略网关**（`src-tauri/src/policy/`，默认包 `policy/default.yaml`）：
+  - 未注册操作一律拒绝（Fail-Closed）；规则按 `priority` 从高到低匹配受限声明式谓词
+    （op / caller / 路径前缀 / SQL 读写 / 目标主机 / CIDR），无匹配走 `default_action`；
+  - 参数规范化：路径（百分号解码、反斜杠归一、消解 `.`/`..`）、SQL 读写分类（多语句按写）、
+    目标主机 CIDR（`ipnet`）；canonical JSON 后 SHA-256 作为参数摘要；
+  - 裁决信封含 `decision / policy_id / reason_code / safe_alternatives / circuit_state`；
+  - 审批票据绑定 `(op, target, params_digest)`，120 秒 TTL、一次性消费；
+    GUI / MCP / Playbook / CLI 共用同一队列（MCP 原有的执行级确认已迁入该队列）；
+  - 熔断三态（NORMAL / DEGRADED / FROZEN）与每目标噪声预算（滑动窗口，L1/L2/L3 加权）；
+  - 默认包：拦截云元数据地址（169.254.0.0/16、`metadata.google.internal` 等，用于
+    `net.http_req` / `tunnel.open`）；对 `/etc/shadow`、`/etc/sudoers`、K8s ServiceAccount
+    目录等敏感 Tripwire 路径写入要求人工审批。
+  - 首期覆盖：命令执行、文件写/上传/分块写/删除/重命名/建目录/改时间、`db_query`、
+    内存马注入/执行/卸载、`http_send`、代理链、功能插件、剧本（含逐步）、批量编排、
+    CLI 的 exec/fs write/db/playbook、交互式 PTY；审批参数含文件内容 / 请求体摘要。
+- **哈希链审计账本**（`src-tauri/src/ledger.rs`，`storage.rs` 迁移 v9 `ledger_entries`）：
+  - 追加式存储，每行带 `prev_hash` / `entry_hash`（SHA-256，含序号与时间戳）；
+  - 意图先行：执行前写 `PENDING`，执行后追加 `COMMITTED` / `FAILED`（同 `op_id`）；
+    拒绝与待审批分别写 `DENIED` / `HITL_REQUIRED`；启动时对遗留 `PENDING` 追加 `IN_DOUBT`；
+  - 账本只落操作名、目标、路径提示与参数摘要，不落命令/SQL/凭据原文；
+  - 新增命令 `policy_status`、`policy_pending_approvals`、`policy_resolve_approval`、
+    `ledger_list`、`ledger_verify`。
+- 测试：策略优先级、规范化绕过、审批摘要绑定与一次性、熔断/噪声、篡改检出、
+  Playbook 路径的 HITL 拦截与 PENDING→COMMITTED 链校验；后端 212 项单测通过。
+- 说明：`CLAMP` 目前只记录裁决不做参数改写（真实钳制随 P3 原语层落地）。
+
+
 ### 新增（AEAD 多语言，2026-10-20）
 
 - **JSP / ASP.NET / Python / Node 的 AEAD stub**（编码器 `native_aead` 不再只有 PHP）。

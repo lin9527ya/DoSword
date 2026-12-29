@@ -32,6 +32,30 @@ fn memory_shell_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryShel
     })
 }
 
+fn map_ledger_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::ledger::LedgerEntry> {
+    Ok(crate::ledger::LedgerEntry {
+        seq: row.get(0)?,
+        prev_hash: row.get(1)?,
+        entry_hash: row.get(2)?,
+        timestamp: row.get(3)?,
+        engagement_id: row.get(4)?,
+        trace_id: row.get(5)?,
+        op_id: row.get(6)?,
+        actor: row.get(7)?,
+        target_instance_id: row.get(8)?,
+        op: row.get(9)?,
+        params_digest: row.get(10)?,
+        policy_bundle: row.get(11)?,
+        policy_id: row.get(12)?,
+        decision: row.get(13)?,
+        reason_code: row.get(14)?,
+        phase: row.get(15)?,
+        detail: row.get(16)?,
+        artifacts: row.get(17)?,
+        compensation: row.get(18)?,
+    })
+}
+
 /// 迁移脚本：`MIGRATIONS[i]` 把数据库从 user_version i 升级到 i+1。
 /// 新增迁移时**追加**到数组末尾，不要修改已发布的条目。
 const MIGRATIONS: &[&str] = &[
@@ -124,6 +148,33 @@ const MIGRATIONS: &[&str] = &[
     // 既有 idx_shell_workspace 只覆盖 workspace_id，翻页排序仍要临时排序。
     "CREATE INDEX IF NOT EXISTS idx_shell_workspace_created
        ON shell_profiles(workspace_id, created_at DESC);",
+    // v9：P1 哈希链审计账本（追加式）。seq 由程序在事务内分配，行内自带
+    // prev_hash / entry_hash，任何改写都会在校验时暴露。状态变更走
+    // PENDING → COMMITTED / FAILED（同 op_id），崩溃遗留由启动对账补 IN_DOUBT。
+    "CREATE TABLE ledger_entries (
+       seq INTEGER PRIMARY KEY,
+       prev_hash TEXT NOT NULL,
+       entry_hash TEXT NOT NULL,
+       timestamp TEXT NOT NULL,
+       engagement_id TEXT NOT NULL,
+       trace_id TEXT NOT NULL,
+       op_id TEXT NOT NULL,
+       actor TEXT NOT NULL,
+       target_instance_id TEXT NOT NULL,
+       op TEXT NOT NULL,
+       params_digest TEXT NOT NULL,
+       policy_bundle TEXT NOT NULL,
+       policy_id TEXT NOT NULL,
+       decision TEXT NOT NULL,
+       reason_code TEXT NOT NULL,
+       phase TEXT NOT NULL,
+       detail TEXT NOT NULL,
+       artifacts TEXT NOT NULL,
+       compensation TEXT NOT NULL
+     );
+     CREATE INDEX idx_ledger_op_id ON ledger_entries(op_id);
+     CREATE INDEX idx_ledger_phase ON ledger_entries(phase);
+     CREATE INDEX idx_ledger_created ON ledger_entries(timestamp);",
 ];
 
 const SETTINGS_KEY: &str = "app";
@@ -961,6 +1012,116 @@ impl Database {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((total, events))
+    }
+
+    // --- P1 哈希链审计账本 ---
+
+    /// 追加一条账本记录：事务内分配 seq、取上一条 entry_hash 作 prev_hash。
+    pub fn append_ledger_entry(
+        &self,
+        draft: &crate::ledger::LedgerDraft,
+    ) -> rusqlite::Result<crate::ledger::LedgerEntry> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let last: Option<(i64, String)> = transaction
+            .query_row(
+                "SELECT seq, entry_hash FROM ledger_entries ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (seq, prev_hash) = match last {
+            Some((seq, hash)) => (seq + 1, hash),
+            None => (1, crate::ledger::genesis_hash()),
+        };
+        let timestamp = Utc::now().to_rfc3339();
+        let entry_hash = crate::ledger::compute_entry_hash(&prev_hash, seq, &timestamp, draft);
+        transaction.execute(
+            "INSERT INTO ledger_entries (
+                seq, prev_hash, entry_hash, timestamp, engagement_id, trace_id, op_id, actor,
+                target_instance_id, op, params_digest, policy_bundle, policy_id, decision,
+                reason_code, phase, detail, artifacts, compensation
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                seq,
+                prev_hash,
+                entry_hash,
+                timestamp,
+                draft.engagement_id,
+                draft.trace_id,
+                draft.op_id,
+                draft.actor,
+                draft.target_instance_id,
+                draft.op,
+                draft.params_digest,
+                draft.policy_bundle,
+                draft.policy_id,
+                draft.decision,
+                draft.reason_code,
+                draft.phase,
+                draft.detail,
+                draft.artifacts,
+                draft.compensation
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(crate::ledger::LedgerEntry {
+            seq,
+            prev_hash,
+            entry_hash,
+            timestamp,
+            engagement_id: draft.engagement_id.clone(),
+            trace_id: draft.trace_id.clone(),
+            op_id: draft.op_id.clone(),
+            actor: draft.actor.clone(),
+            target_instance_id: draft.target_instance_id.clone(),
+            op: draft.op.clone(),
+            params_digest: draft.params_digest.clone(),
+            policy_bundle: draft.policy_bundle.clone(),
+            policy_id: draft.policy_id.clone(),
+            decision: draft.decision.clone(),
+            reason_code: draft.reason_code.clone(),
+            phase: draft.phase.clone(),
+            detail: draft.detail.clone(),
+            artifacts: draft.artifacts.clone(),
+            compensation: draft.compensation.clone(),
+        })
+    }
+
+    /// 按 seq 升序取全部账本记录（校验哈希链用）。
+    pub fn ledger_entries_ascending(&self) -> rusqlite::Result<Vec<crate::ledger::LedgerEntry>> {
+        let mut statement = self.connection.prepare(
+            "SELECT seq, prev_hash, entry_hash, timestamp, engagement_id, trace_id, op_id, actor,
+                    target_instance_id, op, params_digest, policy_bundle, policy_id, decision,
+                    reason_code, phase, detail, artifacts, compensation
+             FROM ledger_entries ORDER BY seq ASC",
+        )?;
+        let rows = statement
+            .query_map([], map_ledger_entry)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// 按 seq 降序取最近 `limit` 条账本记录。
+    pub fn ledger_entries_desc(
+        &self,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<crate::ledger::LedgerEntry>> {
+        let limit = limit.clamp(1, 1000);
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT seq, prev_hash, entry_hash, timestamp, engagement_id, trace_id, op_id, actor,
+                    target_instance_id, op, params_digest, policy_bundle, policy_id, decision,
+                    reason_code, phase, detail, artifacts, compensation
+             FROM ledger_entries ORDER BY seq DESC LIMIT {limit}"
+        ))?;
+        let rows = statement
+            .query_map([], map_ledger_entry)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[cfg(test)]
+    pub fn connection_for_test(&self) -> &Connection {
+        &self.connection
     }
 }
 

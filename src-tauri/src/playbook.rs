@@ -326,15 +326,26 @@ fn run_step(state: &AppState, action: &str, args: &Value) -> Result<Value, Strin
             let session_id = arg_str(args, "session_id")?;
             let command = arg_str(args, "command")?;
             let ctx = crate::commands::session_ctx(state, session_id)?;
-            let output = crate::commands::with_session(state, session_id, |session| {
-                ctx.protocol
-                    .execute_command(session, command, &ctx.settings)
-            })?;
-            Ok(serde_json::json!({
-                "stdout": output.stdout,
-                "cwd": output.cwd,
-                "durationMs": output.duration_ms,
-            }))
+            crate::policy::run(
+                state,
+                crate::commands::session_gate(
+                    "os.exec",
+                    crate::policy::Caller::Playbook,
+                    &ctx,
+                    serde_json::json!({ "command": command, "mode": "playbook" }),
+                ),
+                || {
+                    let output = crate::commands::with_session(state, session_id, |session| {
+                        ctx.protocol
+                            .execute_command(session, command, &ctx.settings)
+                    })?;
+                    Ok(serde_json::json!({
+                        "stdout": output.stdout,
+                        "cwd": output.cwd,
+                        "durationMs": output.duration_ms,
+                    }))
+                },
+            )
         }
         "list_dir" => {
             let session_id = arg_str(args, "session_id")?;
@@ -370,11 +381,22 @@ fn run_step(state: &AppState, action: &str, args: &Value) -> Result<Value, Strin
                 return Err("write_file 需要 content 或 contentB64".to_string());
             };
             let ctx = crate::commands::session_ctx(state, session_id)?;
-            crate::commands::with_session(state, session_id, |session| {
-                ctx.protocol
-                    .write_file(session, path, &content, &ctx.settings)
-            })?;
-            Ok(serde_json::json!({ "bytes": content.len() }))
+            crate::policy::run(
+                state,
+                crate::commands::session_gate(
+                    "fs.write",
+                    crate::policy::Caller::Playbook,
+                    &ctx,
+                    serde_json::json!({ "path": path, "size": content.len() }),
+                ),
+                || {
+                    crate::commands::with_session(state, session_id, |session| {
+                        ctx.protocol
+                            .write_file(session, path, &content, &ctx.settings)
+                    })?;
+                    Ok(serde_json::json!({ "bytes": content.len() }))
+                },
+            )
         }
         "db_probe" => {
             let session_id = arg_str(args, "session_id")?;
@@ -400,11 +422,26 @@ fn run_step(state: &AppState, action: &str, args: &Value) -> Result<Value, Strin
             )
             .map_err(|error| format!("connection 参数不合法：{error}"))?;
             let ctx = crate::commands::session_ctx(state, session_id)?;
-            let result = crate::commands::with_session(state, session_id, |session| {
-                ctx.protocol
-                    .db_query(session, &connection, sql, &ctx.settings)
-            })?;
-            Ok(serde_json::to_value(result).map_err(|error| error.to_string())?)
+            crate::policy::run(
+                state,
+                crate::commands::session_gate(
+                    "db.query",
+                    crate::policy::Caller::Playbook,
+                    &ctx,
+                    serde_json::json!({
+                        "driver": connection.driver,
+                        "host": connection.host,
+                        "sql": sql,
+                    }),
+                ),
+                || {
+                    let result = crate::commands::with_session(state, session_id, |session| {
+                        ctx.protocol
+                            .db_query(session, &connection, sql, &ctx.settings)
+                    })?;
+                    serde_json::to_value(result).map_err(|error| error.to_string())
+                },
+            )
         }
         "plugin" => {
             let session_id = arg_str(args, "session_id")?;
@@ -416,42 +453,53 @@ fn run_step(state: &AppState, action: &str, args: &Value) -> Result<Value, Strin
                 plugin_id,
             )?;
             let ctx = crate::commands::session_ctx(state, session_id)?;
-            // 与 run_feature_plugin 命令一致：短锁克隆会话状态后在锁外执行
-            let session = {
-                let mut sessions = state
-                    .sessions
-                    .lock()
-                    .map_err(|_| "会话锁异常".to_string())?;
-                sessions
-                    .get_mut(session_id)
-                    .map_err(|error| error.to_string())?
-                    .state
-                    .clone()
-            };
-            let plugin: std::sync::Arc<dyn FeaturePlugin> = {
-                let registry = state
-                    .feature_plugins
-                    .lock()
-                    .map_err(|_| "插件注册表锁异常".to_string())?;
-                registry
-                    .get(plugin_id)
-                    .ok_or_else(|| format!("未知功能插件：{plugin_id}"))?
-                    .clone()
-            };
-            let runtime = if ctx.shell.runtime.is_empty() {
-                "php"
-            } else {
-                ctx.shell.runtime.as_str()
-            };
-            plugin
-                .execute(
-                    ctx.protocol,
-                    session.as_ref(),
-                    runtime,
-                    &params,
-                    &ctx.settings,
-                )
-                .map_err(|error| error.to_string())
+            crate::policy::run(
+                state,
+                crate::commands::session_gate(
+                    "plugin.run",
+                    crate::policy::Caller::Playbook,
+                    &ctx,
+                    serde_json::json!({ "plugin_id": plugin_id, "params": params }),
+                ),
+                || {
+                    // 与 run_feature_plugin 命令一致：短锁克隆会话状态后在锁外执行
+                    let session = {
+                        let mut sessions = state
+                            .sessions
+                            .lock()
+                            .map_err(|_| "会话锁异常".to_string())?;
+                        sessions
+                            .get_mut(session_id)
+                            .map_err(|error| error.to_string())?
+                            .state
+                            .clone()
+                    };
+                    let plugin: std::sync::Arc<dyn FeaturePlugin> = {
+                        let registry = state
+                            .feature_plugins
+                            .lock()
+                            .map_err(|_| "插件注册表锁异常".to_string())?;
+                        registry
+                            .get(plugin_id)
+                            .ok_or_else(|| format!("未知功能插件：{plugin_id}"))?
+                            .clone()
+                    };
+                    let runtime = if ctx.shell.runtime.is_empty() {
+                        "php"
+                    } else {
+                        ctx.shell.runtime.as_str()
+                    };
+                    plugin
+                        .execute(
+                            ctx.protocol,
+                            session.as_ref(),
+                            runtime,
+                            &params,
+                            &ctx.settings,
+                        )
+                        .map_err(|error| error.to_string())
+                },
+            )
         }
         other => Err(format!("未知动作：{other}")),
     }
@@ -861,5 +909,68 @@ steps:
                 .unwrap_or_default()
                 .contains("必须是数组")
         );
+    }
+
+    /// P1：策略网关在 Playbook 路径同样生效 —— 敏感路径写入被 HITL 拦截，
+    /// 拒绝信封与 GUI / MCP 走的是同一个 `policy::run` 入口。
+    #[test]
+    fn policy_blocks_playbook_write_to_sensitive_path() {
+        let (state, shell_id) = mock_state();
+        let yaml = format!(
+            r#"
+steps:
+  - id: conn
+    action: connect
+    args: {{ shell_id: "{shell_id}" }}
+  - id: w
+    action: write_file
+    args: {{ session_id: "${{conn.sessionId}}", path: "/etc/./%73hadow", content: "x" }}
+"#
+        );
+        let report = run(&state, &yaml).expect("执行 playbook");
+        assert!(!report.ok);
+        let error = report.steps[1].error.clone().unwrap_or_default();
+        assert!(error.contains("HITL_REQUIRE"), "{error}");
+        assert!(error.contains("SENSITIVE_TRIPWIRE_PATH"), "{error}");
+        let database = state.database().lock().unwrap();
+        let entries = database.ledger_entries_ascending().unwrap();
+        assert!(
+            entries.iter().any(|entry| entry.op == "fs.write"
+                && entry.phase == "HITL_REQUIRED"
+                && entry.actor == "playbook"),
+            "{entries:?}"
+        );
+        assert!(crate::ledger::verify(&database).unwrap().ok);
+    }
+
+    /// P1：放行的 Playbook 步骤写 PENDING → COMMITTED，哈希链完整。
+    #[test]
+    fn policy_records_playbook_exec_as_hash_chained_ledger() {
+        let (state, shell_id) = mock_state();
+        let yaml = format!(
+            r#"
+steps:
+  - id: conn
+    action: connect
+    args: {{ shell_id: "{shell_id}" }}
+  - id: run
+    action: exec
+    args: {{ session_id: "${{conn.sessionId}}", command: "whoami" }}
+"#
+        );
+        let report = run(&state, &yaml).expect("执行 playbook");
+        assert!(report.ok, "{:?}", report.steps);
+        let database = state.database().lock().unwrap();
+        let entries = database.ledger_entries_ascending().unwrap();
+        for phase in ["PENDING", "COMMITTED"] {
+            assert!(
+                entries.iter().any(|entry| entry.op == "os.exec"
+                    && entry.actor == "playbook"
+                    && entry.phase == phase),
+                "缺少 {phase} 账本记录：{entries:?}"
+            );
+        }
+        let verification = crate::ledger::verify(&database).unwrap();
+        assert!(verification.ok, "{}", verification.message);
     }
 }

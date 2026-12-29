@@ -21,19 +21,17 @@ mod tools;
 
 pub(crate) use server::DoswordMcp;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dosword_sdk::domain::{AppSettings, McpCallRecord, McpPendingApproval, McpStatus};
+use dosword_sdk::domain::{AppSettings, McpCallRecord, McpStatus};
 use tauri::{AppHandle, Manager};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 /// 「最近调用」环形缓冲容量
 pub const LOG_CAPACITY: usize = 200;
-/// 待批准请求的有效期：超时后需重新发起
-pub const APPROVAL_TTL: Duration = Duration::from_secs(120);
 /// 同时执行的工具调用上限
 pub const MAX_CONCURRENCY: usize = 4;
 
@@ -41,20 +39,6 @@ struct Runtime {
     port: u16,
     started_at: u64,
     cancel: CancellationToken,
-}
-
-struct PendingApproval {
-    tool: String,
-    summary: String,
-    requested_at: Instant,
-}
-
-#[derive(Default)]
-struct Approvals {
-    /// 待人工确认：id → 请求
-    pending: HashMap<String, PendingApproval>,
-    /// 已批准：`tool|summary` → 批准时间（一次性消费）
-    approved: HashMap<String, Instant>,
 }
 
 /// MCP 运行状态（Tauri managed state）。
@@ -66,7 +50,6 @@ pub struct McpState {
     rate: Mutex<VecDeque<Instant>>,
     /// 并发闸门
     slots: Arc<Semaphore>,
-    approvals: Mutex<Approvals>,
 }
 
 impl Default for McpState {
@@ -83,7 +66,6 @@ impl McpState {
             last_error: Mutex::new(None),
             rate: Mutex::new(VecDeque::new()),
             slots: Arc::new(Semaphore::new(MAX_CONCURRENCY)),
-            approvals: Mutex::new(Approvals::default()),
         }
     }
 
@@ -234,103 +216,6 @@ impl McpState {
             .await
             .map_err(|_| "MCP 并发闸门已关闭".to_string())
     }
-
-    // ---- 执行级人工确认 ----
-
-    /// 登记一个待批准请求，返回批准 id。
-    pub fn request_approval(&self, tool: &str, summary: &str) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
-        if let Ok(mut guard) = self.approvals.lock() {
-            prune_approvals(&mut guard);
-            guard.pending.insert(
-                id.clone(),
-                PendingApproval {
-                    tool: tool.to_string(),
-                    summary: summary.to_string(),
-                    requested_at: Instant::now(),
-                },
-            );
-        }
-        id
-    }
-
-    /// 待批准列表（已过期条目自动清理）。
-    pub fn pending_approvals(&self) -> Vec<McpPendingApproval> {
-        let mut guard = match self.approvals.lock() {
-            Ok(guard) => guard,
-            Err(_) => return Vec::new(),
-        };
-        prune_approvals(&mut guard);
-        let mut out: Vec<McpPendingApproval> = guard
-            .pending
-            .iter()
-            .map(|(id, pending)| McpPendingApproval {
-                id: id.clone(),
-                tool: pending.tool.clone(),
-                summary: pending.summary.clone(),
-                requested_at: now_unix().saturating_sub(pending.requested_at.elapsed().as_secs()),
-            })
-            .collect();
-        out.sort_by_key(|item| item.requested_at);
-        out
-    }
-
-    /// 批准或拒绝：返回（被处理的请求是否获批）。
-    pub fn resolve_approval(
-        &self,
-        id: &str,
-        approve: bool,
-    ) -> Result<(McpPendingApproval, bool), String> {
-        let mut guard = self
-            .approvals
-            .lock()
-            .map_err(|_| "审批队列锁异常".to_string())?;
-        prune_approvals(&mut guard);
-        let pending = guard
-            .pending
-            .remove(id)
-            .ok_or_else(|| "待确认请求不存在或已超时，请让 agent 重新发起".to_string())?;
-        if approve {
-            guard.approved.insert(
-                approval_key(&pending.tool, &pending.summary),
-                Instant::now(),
-            );
-        }
-        let record = McpPendingApproval {
-            id: id.to_string(),
-            tool: pending.tool,
-            summary: pending.summary,
-            requested_at: now_unix().saturating_sub(pending.requested_at.elapsed().as_secs()),
-        };
-        Ok((record, approve))
-    }
-
-    /// 消费一次批准（一次性）：命中则返回 true 并移除。
-    pub fn consume_approval(&self, tool: &str, summary: &str) -> bool {
-        let mut guard = match self.approvals.lock() {
-            Ok(guard) => guard,
-            Err(_) => return false,
-        };
-        prune_approvals(&mut guard);
-        guard
-            .approved
-            .remove(&approval_key(tool, summary))
-            .is_some()
-    }
-}
-
-fn approval_key(tool: &str, summary: &str) -> String {
-    format!("{tool}|{summary}")
-}
-
-fn prune_approvals(approvals: &mut Approvals) {
-    let now = Instant::now();
-    approvals
-        .pending
-        .retain(|_, pending| now.duration_since(pending.requested_at) < APPROVAL_TTL);
-    approvals
-        .approved
-        .retain(|_, approved_at| now.duration_since(*approved_at) < APPROVAL_TTL);
 }
 
 /// 应用启动时装配 MCP 状态，并在设置允许的情况下自动拉起服务。
@@ -442,44 +327,5 @@ mod tests {
         }
         let error = state.check_rate(3).unwrap_err();
         assert!(error.contains("调用频率超限"), "{error}");
-    }
-
-    #[test]
-    fn approval_is_required_then_one_shot() {
-        let state = McpState::new();
-        // 未批准 → 消费失败
-        assert!(!state.consume_approval("dosword_exec", "ls -la"));
-
-        let id = state.request_approval("dosword_exec", "ls -la");
-        let pending = state.pending_approvals();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, id);
-        assert_eq!(pending[0].tool, "dosword_exec");
-
-        let (resolved, approved) = state.resolve_approval(&id, true).expect("批准");
-        assert!(approved);
-        assert_eq!(resolved.summary, "ls -la");
-        assert!(state.pending_approvals().is_empty());
-
-        // 批准后放行一次
-        assert!(state.consume_approval("dosword_exec", "ls -la"));
-        // 一次性：第二次不再放行
-        assert!(!state.consume_approval("dosword_exec", "ls -la"));
-    }
-
-    #[test]
-    fn denied_approval_does_not_authorize() {
-        let state = McpState::new();
-        let id = state.request_approval("dosword_plugin_run", "{\"id\":\"x\"}");
-        let (_, approved) = state.resolve_approval(&id, false).expect("拒绝");
-        assert!(!approved);
-        assert!(!state.consume_approval("dosword_plugin_run", "{\"id\":\"x\"}"));
-    }
-
-    #[test]
-    fn resolving_unknown_approval_reports_expired() {
-        let state = McpState::new();
-        let error = state.resolve_approval("not-a-real-id", true).unwrap_err();
-        assert!(error.contains("不存在或已超时"), "{error}");
     }
 }

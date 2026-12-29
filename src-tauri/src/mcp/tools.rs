@@ -134,18 +134,21 @@ impl Guard {
             Err(error) => return Err(denied(app, tool, tier, &summary, &error)),
         };
 
-        // 执行级：默认要求人工确认（一次性批准，120 秒内有效）
-        if tier == Tier::Exec
-            && settings.mcp_require_confirm
-            && !state.consume_approval(tool, &summary)
-        {
-            let id = state.request_approval(tool, &summary);
-            audit(app, tool, "pending", &summary);
-            return Err(CallToolResult::error(vec![ContentBlock::text(format!(
-                "该操作属于执行级，需要人工确认。\n\
-                 请在 DoSword「设置 → AI / MCP → 待确认操作」批准 id：{id}\n\
-                 批准后 120 秒内以**完全相同的参数**重试本调用即可执行（批准是一次性的）。"
-            ))]));
+        // 执行级：默认要求人工确认（一次性批准，120 秒内有效）。
+        // 审批队列与策略网关（policy::PolicyEngine）共用，键绑定
+        // (op, target, 规范化参数摘要)；MCP 以工具名 + 参数摘要作为键。
+        if tier == Tier::Exec && settings.mcp_require_confirm {
+            let digest = crate::policy::sha256_hex(&summary);
+            let engine = &app.state::<crate::AppState>().policy;
+            if !engine.consume_approval(tool, "", &digest) {
+                let id = engine.request_approval(tool, "", &digest, &summary);
+                audit(app, tool, "pending", &summary);
+                return Err(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "该操作属于执行级，需要人工确认。\n\
+                     请在 DoSword「设置 → AI / MCP → 待确认操作」批准 id：{id}\n\
+                     批准后 120 秒内以**完全相同的参数**重试本调用即可执行（批准是一次性的）。"
+                ))]));
+            }
         }
 
         Ok(Self {
@@ -737,7 +740,8 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result = crate::commands::write_chunk(
+        let result = crate::commands::write_chunk_with_caller(
+            crate::policy::Caller::Mcp,
             args.session_id,
             args.path,
             args.content_b64,
@@ -759,7 +763,13 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result = crate::commands::create_dir(args.session_id, args.path, app).await;
+        let result = crate::commands::create_dir_with_caller(
+            crate::policy::Caller::Mcp,
+            args.session_id,
+            args.path,
+            app,
+        )
+        .await;
         Ok(guard.run(async { result }).await)
     }
 
@@ -774,7 +784,14 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result = crate::commands::rename_path(args.session_id, args.from, args.to, app).await;
+        let result = crate::commands::rename_path_with_caller(
+            crate::policy::Caller::Mcp,
+            args.session_id,
+            args.from,
+            args.to,
+            app,
+        )
+        .await;
         Ok(guard.run(async { result }).await)
     }
 
@@ -789,7 +806,13 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result = crate::commands::delete_path(args.session_id, args.path, app).await;
+        let result = crate::commands::delete_path_with_caller(
+            crate::policy::Caller::Mcp,
+            args.session_id,
+            args.path,
+            app,
+        )
+        .await;
         Ok(guard.run(async { result }).await)
     }
 
@@ -807,8 +830,14 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result =
-            crate::commands::touch_path(args.session_id, args.path, args.timestamp, app).await;
+        let result = crate::commands::touch_path_with_caller(
+            crate::policy::Caller::Mcp,
+            args.session_id,
+            args.path,
+            args.timestamp,
+            app,
+        )
+        .await;
         Ok(guard.run(async { result }).await)
     }
 
@@ -859,7 +888,14 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result = crate::commands::db_query(args.session_id, connection, args.sql, app).await;
+        let result = crate::commands::db_query_with_caller(
+            crate::policy::Caller::Mcp,
+            args.session_id,
+            connection,
+            args.sql,
+            app,
+        )
+        .await;
         Ok(guard.run(async { result }).await)
     }
 
@@ -877,7 +913,13 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result = crate::commands::execute_command(args.session_id, args.command, app).await;
+        let result = crate::commands::execute_command_with_caller(
+            crate::policy::Caller::Mcp,
+            args.session_id,
+            args.command,
+            app,
+        )
+        .await;
         Ok(guard.run(async { result }).await)
     }
 
@@ -896,9 +938,14 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result =
-            crate::commands::run_feature_plugin(args.session_id, args.plugin_id, args.params, app)
-                .await;
+        let result = crate::commands::run_feature_plugin_with_caller(
+            crate::policy::Caller::Mcp,
+            args.session_id,
+            args.plugin_id,
+            args.params,
+            app,
+        )
+        .await;
         Ok(guard.run(async { result }).await)
     }
 
@@ -1014,7 +1061,8 @@ impl super::DoswordMcp {
                 Err(denied) => return Ok(denied),
             };
         let app = self.app.clone();
-        let result = crate::commands::memshell_install(
+        let result = crate::commands::memshell_install_with_caller(
+            crate::policy::Caller::Mcp,
             args.session_id,
             args.kind,
             args.install_dir,
@@ -1042,7 +1090,12 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result = crate::commands::memshell_uninstall(args.handle_id, app).await;
+        let result = crate::commands::memshell_uninstall_with_caller(
+            crate::policy::Caller::Mcp,
+            args.handle_id,
+            app,
+        )
+        .await;
         Ok(guard.run(async { result }).await)
     }
 
@@ -1091,7 +1144,9 @@ impl super::DoswordMcp {
             Err(denied) => return Ok(denied),
         };
         let app = self.app.clone();
-        let result = crate::commands::proxy_chain_start(spec, app).await;
+        let result =
+            crate::commands::proxy_chain_start_with_caller(crate::policy::Caller::Mcp, spec, app)
+                .await;
         Ok(guard.run(async { result }).await)
     }
 

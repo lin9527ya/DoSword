@@ -259,10 +259,21 @@ fn run(cli: Cli) -> Result<(), String> {
             let session_id = connect(&state, shell)?;
             let ctx = dosword_lib::commands::session_ctx(&state, &session_id)?;
             let joined = command.join(" ");
-            let output = dosword_lib::commands::with_session(&state, &session_id, |session| {
-                ctx.protocol
-                    .execute_command(session, &joined, &ctx.settings)
-            })?;
+            let output = dosword_lib::policy::run(
+                &state,
+                dosword_lib::commands::session_gate(
+                    "os.exec",
+                    dosword_lib::policy::Caller::Cli,
+                    &ctx,
+                    json!({ "command": joined, "mode": "cli" }),
+                ),
+                || {
+                    dosword_lib::commands::with_session(&state, &session_id, |session| {
+                        ctx.protocol
+                            .execute_command(session, &joined, &ctx.settings)
+                    })
+                },
+            )?;
             emit(
                 cli.json,
                 &json!({ "stdout": output.stdout, "cwd": output.cwd, "durationMs": output.duration_ms }),
@@ -355,10 +366,21 @@ fn fs_command(
                 .map_err(|error| format!("读取本地文件失败：{error}"))?;
             let session_id = connect(state, shell)?;
             let ctx = dosword_lib::commands::session_ctx(state, &session_id)?;
-            dosword_lib::commands::with_session(state, &session_id, |session| {
-                ctx.protocol
-                    .write_file(session, path, &content, &ctx.settings)
-            })?;
+            dosword_lib::policy::run(
+                state,
+                dosword_lib::commands::session_gate(
+                    "fs.write",
+                    dosword_lib::policy::Caller::Cli,
+                    &ctx,
+                    json!({ "path": path, "size": content.len() }),
+                ),
+                || {
+                    dosword_lib::commands::with_session(state, &session_id, |session| {
+                        ctx.protocol
+                            .write_file(session, path, &content, &ctx.settings)
+                    })
+                },
+            )?;
             emit(json_mode, &json!({ "bytes": content.len() }), |_| {
                 println!("已写入 {path}（{} 字节）", content.len());
                 Ok(())
@@ -393,10 +415,25 @@ fn db_command(
             };
             let session_id = connect(state, shell)?;
             let ctx = dosword_lib::commands::session_ctx(state, &session_id)?;
-            let result = dosword_lib::commands::with_session(state, &session_id, |session| {
-                ctx.protocol
-                    .db_query(session, &connection, sql, &ctx.settings)
-            })?;
+            let result = dosword_lib::policy::run(
+                state,
+                dosword_lib::commands::session_gate(
+                    "db.query",
+                    dosword_lib::policy::Caller::Cli,
+                    &ctx,
+                    json!({
+                        "driver": connection.driver,
+                        "host": connection.host,
+                        "sql": sql,
+                    }),
+                ),
+                || {
+                    dosword_lib::commands::with_session(state, &session_id, |session| {
+                        ctx.protocol
+                            .db_query(session, &connection, sql, &ctx.settings)
+                    })
+                },
+            )?;
             emit(
                 json_mode,
                 &serde_json::to_value(&result).map_err(|e| e.to_string())?,
@@ -445,7 +482,16 @@ fn playbook_command(
                     yaml.push_str("\ncontinue_on_error: true\n");
                 }
             }
-            let report = playbook::run(state, &yaml)?;
+            let gate = dosword_lib::policy::GateRequest::new(
+                "playbook.run",
+                dosword_lib::policy::Caller::Cli,
+                json!({
+                    "sha256": dosword_lib::policy::sha256_hex(&yaml),
+                    "bytes": yaml.len(),
+                }),
+            )
+            .target("playbook");
+            let report = dosword_lib::policy::run(state, gate, || playbook::run(state, &yaml))?;
             let ok = report.ok;
             emit(
                 json_mode,
