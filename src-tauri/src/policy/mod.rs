@@ -166,6 +166,11 @@ pub const KNOWN_OPS: &[OpSpec] = &[
         side_effect: SideEffect::ProcessSpawn,
     },
     OpSpec {
+        name: "tunnel.close",
+        tier: RiskTier::L1,
+        side_effect: SideEffect::NetworkEgress,
+    },
+    OpSpec {
         name: "net.probe",
         tier: RiskTier::L2,
         side_effect: SideEffect::NetworkEgress,

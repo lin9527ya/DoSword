@@ -17,6 +17,7 @@ mod pty;
 mod secrets;
 mod session;
 pub mod storage;
+pub mod tunnel;
 #[cfg(feature = "wasm")]
 pub mod wasm_plugin;
 
@@ -461,6 +462,7 @@ pub fn run() {
             commands::mimicry_remove,
             commands::mimicry_plan,
             commands::mimicry_fingerprint_status,
+            commands::tunnel_select_carrier,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start DoSword");

@@ -7,6 +7,31 @@
 
 ## [未发布]
 
+### 新增（P5 独立隧道核心，2026-12-29）
+
+- **隧道复用帧**（`src-tauri/src/tunnel/frame.rs`）：24 字节头（version / type /
+  tunnel_id / stream_id / seq / payload_len）+ 载荷，上限 64 KiB；支持流式
+  `read_frame` / `write_frame`；非法版本 / 类型 / 超长 / 截断帧均拒绝。
+- **多路复用状态机**（`tunnel/mux.rs`）：`MuxEngine` 支持 OPEN → OPEN_OK、DATA、
+  WINDOW_UPDATE、HALF_CLOSE（FIN）、RESET（RST）、HEARTBEAT；每流发送/接收窗口
+  背压、半关闭双向语义、并发流上限（超限回 RESET）、关闭/重置即移除流。
+- **载体探测与降级**（`tunnel/carrier.rs`）：`CarrierProbe` → 全双工 → 半双工
+  分块 → 双信道 → 短轮询；心跳按空闲阈值钳制（5–60s）、单帧按请求体上限钳制
+  （1–64 KiB）。
+- **会话与配额**（`tunnel/mod.rs`）：`TunnelSession` 提供 TTL（5–3600s）、
+  并发流上限、令牌桶带宽限速（0 = 不限速）、流量/流统计；`open_tunnel` 走策略
+  网关 `tunnel.open`（云元数据对端被拦截）。
+- **账本**：`tunnel.open` 记 `PENDING → COMMITTED`；`TunnelSession::close` 追加
+  `tunnel.close`（`TUNNEL_CLOSED`），detail 含 bytesSent / bytesReceived /
+  framesSent / streamsLeft 等统计。
+- **命令**：`tunnel_select_carrier(probe)`；策略 `KNOWN_OPS` 补 `tunnel.close`。
+- **文档**：`docs/15-P5-独立隧道与载体降级.md`。
+- 测试：帧往返/畸形拒绝、8 路并发流收发、窗口背压与恢复、FIN / RST / 无残留、
+  流控越界、载体降级、带宽限速、TTL、开闭账本与哈希链；后端 277 项单测通过。
+- 说明：**真实 WebShell 载体（stub 隧道端点）、本地 SOCKS5 出口、C2 邮箱中继、
+  LB 亲和、活跃隧道注册表尚未接线**（见 docs/15 第 3 节）。
+
+
 ### 新增（P4 信道拟态 Spike，2026-12-29）
 
 - **传输抽象**（`protocol/transport.rs`）：`HttpTransport` / `TransportRequest` /
