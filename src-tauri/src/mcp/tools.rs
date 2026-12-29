@@ -1205,6 +1205,119 @@ impl super::DoswordMcp {
         let result = crate::commands::run_playbook(args.yaml, app).await;
         Ok(guard.run(async { result }).await)
     }
+
+    // ---- P7 目标知识图谱 ----
+
+    #[rmcp::tool(
+        description = "查询目标知识图谱子图（只读）。事实/假设双轨、带来源与时间戳；敏感值只出现 {{VAULT_CRED_xxxx}} 占位符"
+    )]
+    async fn dosword_kg_query(
+        &self,
+        Parameters(args): Parameters<KgQueryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let summary = format!(
+            "type={:?} track={:?} scope={:?}",
+            args.node_type, args.track, args.instance_scope
+        );
+        let guard = match Guard::begin(&self.app, "dosword_kg_query", Tier::Read, summary).await {
+            Ok(guard) => guard,
+            Err(denied) => return Ok(denied),
+        };
+        let query = args.into_query();
+        let result = with_state(&self.app, move |state| {
+            crate::kg::query_graph(state, &query)
+        })
+        .await;
+        Ok(guard.run(async { result }).await)
+    }
+
+    #[rmcp::tool(
+        description = "构造模型安全上下文：确定性事实 + 未核验假设；不可信原始回显默认扣留，仅经人工批准的进入随机定界符信封"
+    )]
+    async fn dosword_kg_context(
+        &self,
+        Parameters(args): Parameters<KgQueryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let guard = match Guard::begin(
+            &self.app,
+            "dosword_kg_context",
+            Tier::Read,
+            "kg.context".into(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(denied) => return Ok(denied),
+        };
+        let query = args.into_query();
+        let result = with_state(&self.app, move |state| {
+            crate::kg::build_model_context(state, &query)
+        })
+        .await;
+        Ok(guard.run(async { result }).await)
+    }
+
+    #[rmcp::tool(
+        description = "记录一个假设节点（保持 unverified，不能当事实；只有显式晋升并携带验证证据才成为事实）"
+    )]
+    async fn dosword_kg_add_hypothesis(
+        &self,
+        Parameters(args): Parameters<KgHypothesisArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let claim_preview: String = args.claim.chars().take(80).collect();
+        let summary = format!("type={} claim={claim_preview}", args.node_type);
+        let guard = match Guard::begin(&self.app, "dosword_kg_add_hypothesis", Tier::Write, summary)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(denied) => return Ok(denied),
+        };
+        let input = crate::kg::HypothesisInput {
+            id: None,
+            node_type: args.node_type,
+            name: args.name.unwrap_or_default(),
+            instance_scope: args.instance_scope.unwrap_or_default(),
+            claim: args.claim,
+            confidence: args.confidence,
+            verify_plan: args.verify_plan,
+            attrs: args.attrs.unwrap_or(serde_json::json!({})),
+            evidence: args.evidence,
+            ttl_sec: args.ttl_sec,
+        };
+        let result = with_state(&self.app, move |state| {
+            crate::kg::add_hypothesis(state, &input)
+        })
+        .await;
+        Ok(guard.run(async { result }).await)
+    }
+
+    #[rmcp::tool(
+        description = "显式把假设晋升为 verified 事实（必须携带新的验证证据；不会自动晋升）"
+    )]
+    async fn dosword_kg_promote_hypothesis(
+        &self,
+        Parameters(args): Parameters<KgPromoteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let summary = format!("hypothesis={}", args.hypothesis_id);
+        let guard = match Guard::begin(
+            &self.app,
+            "dosword_kg_promote_hypothesis",
+            Tier::Write,
+            summary,
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(denied) => return Ok(denied),
+        };
+        let hypothesis_id = args.hypothesis_id;
+        let verification = args.verification;
+        let result = with_state(&self.app, move |state| {
+            crate::kg::promote_hypothesis(state, &hypothesis_id, &verification)
+        })
+        .await;
+        Ok(guard.run(async { result }).await)
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1256,6 +1369,57 @@ pub struct ChainIdArgs {
 pub struct PlaybookArgs {
     /// 完整 YAML 文本
     pub yaml: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KgQueryArgs {
+    /// 节点类型：host / service / route / config_source / credential_ref / memory_anchor / defense_component / tunnel / artifact_handle
+    pub node_type: Option<String>,
+    /// fact / hypothesis / all
+    pub track: Option<String>,
+    /// 目标实例（Pod/主机）作用域
+    pub instance_scope: Option<String>,
+    pub status: Option<String>,
+    /// 在 id / name / attrs 中做子串过滤
+    pub text: Option<String>,
+    pub limit: Option<u32>,
+}
+
+impl KgQueryArgs {
+    fn into_query(self) -> crate::kg::KgQuery {
+        crate::kg::KgQuery {
+            node_type: self.node_type,
+            track: self.track,
+            instance_scope: self.instance_scope,
+            status: self.status,
+            text: self.text,
+            limit: self.limit,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KgHypothesisArgs {
+    pub node_type: String,
+    pub name: Option<String>,
+    pub instance_scope: Option<String>,
+    /// 假设内容（自然语言）
+    pub claim: String,
+    /// 置信度 0-100（默认 50）
+    pub confidence: Option<u8>,
+    /// 待验证方法 / 计划
+    pub verify_plan: Option<String>,
+    pub attrs: Option<serde_json::Value>,
+    /// 来源证据（必须包含 source / sourceOpId）
+    pub evidence: serde_json::Value,
+    pub ttl_sec: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KgPromoteArgs {
+    pub hypothesis_id: String,
+    /// 新的验证证据（必须包含 source / sourceOpId）
+    pub verification: serde_json::Value,
 }
 
 #[cfg(test)]

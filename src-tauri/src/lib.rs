@@ -1,6 +1,8 @@
+pub mod ai;
 mod auth;
 pub mod commands;
 mod instance_lock;
+pub mod kg;
 mod ledger;
 #[cfg(feature = "mcp")]
 mod mcp;
@@ -464,6 +466,14 @@ pub fn run() {
             commands::mimicry_plan,
             commands::mimicry_fingerprint_status,
             commands::tunnel_select_carrier,
+            commands::kg_upsert_fact,
+            commands::kg_add_hypothesis,
+            commands::kg_promote_hypothesis,
+            commands::kg_query,
+            commands::kg_approve_node,
+            commands::kg_stats,
+            commands::kg_upsert_edge,
+            commands::kg_model_context,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start DoSword");

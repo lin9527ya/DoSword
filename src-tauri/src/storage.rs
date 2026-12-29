@@ -72,6 +72,33 @@ fn map_defense_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::profi
     })
 }
 
+fn map_kg_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::kg::KgNode> {
+    let attrs_json: String = row.get(8)?;
+    let evidence_json: String = row.get(9)?;
+    let attrs: serde_json::Value = serde_json::from_str(&attrs_json)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let evidence: serde_json::Value = serde_json::from_str(&evidence_json)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    Ok(crate::kg::KgNode {
+        id: row.get(0)?,
+        node_type: row.get(1)?,
+        name: row.get(2)?,
+        instance_scope: row.get(3)?,
+        track: row.get(4)?,
+        status: row.get(5)?,
+        trust_level: row.get(6)?,
+        confidence: row.get::<_, i64>(7)?.clamp(0, 100) as u8,
+        attrs,
+        evidence,
+        observed_at: row.get(10)?,
+        ttl_sec: row
+            .get::<_, Option<i64>>(11)?
+            .map(|value| value.max(0) as u64),
+        updated_at: row.get(12)?,
+        context_approved: row.get::<_, i64>(13)? != 0,
+    })
+}
+
 fn map_traffic_profile(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<crate::mimicry::StoredTrafficProfile> {
@@ -252,6 +279,40 @@ const MIGRATIONS: &[&str] = &[
     // v13：P6 内存马生命周期 —— 多实例（Pod）维度与只读核验时间。
     "ALTER TABLE memory_shells ADD COLUMN instance_id TEXT NOT NULL DEFAULT '';
      ALTER TABLE memory_shells ADD COLUMN lifecycle_verified_at TEXT;",
+    // v14：P7 目标知识图谱（事实/假设双轨 + 证据）与本地加密凭据占位符库。
+    "CREATE TABLE kg_nodes (
+       id TEXT PRIMARY KEY,
+       node_type TEXT NOT NULL,
+       name TEXT NOT NULL DEFAULT '',
+       instance_scope TEXT NOT NULL DEFAULT '',
+       track TEXT NOT NULL,
+       status TEXT NOT NULL,
+       trust_level TEXT NOT NULL,
+       confidence INTEGER NOT NULL DEFAULT 100,
+       attrs_json TEXT NOT NULL DEFAULT '{}',
+       evidence_json TEXT NOT NULL DEFAULT '[]',
+       observed_at TEXT NOT NULL,
+       ttl_sec INTEGER,
+       updated_at TEXT NOT NULL,
+       context_approved INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE INDEX idx_kg_nodes_type ON kg_nodes(node_type);
+     CREATE INDEX idx_kg_nodes_track ON kg_nodes(track);
+     CREATE INDEX idx_kg_nodes_scope ON kg_nodes(instance_scope);
+     CREATE TABLE kg_edges (
+       id TEXT PRIMARY KEY,
+       src_id TEXT NOT NULL,
+       edge_type TEXT NOT NULL,
+       dst_id TEXT NOT NULL,
+       evidence_json TEXT NOT NULL DEFAULT '[]',
+       observed_at TEXT NOT NULL,
+       UNIQUE(src_id, edge_type, dst_id)
+     );
+     CREATE TABLE vault_secrets (
+       handle TEXT PRIMARY KEY,
+       ciphertext TEXT NOT NULL,
+       created_at TEXT NOT NULL
+     );",
 ];
 
 const SETTINGS_KEY: &str = "app";
@@ -997,6 +1058,174 @@ impl Database {
             params![id, status, note, verified as i64, now],
         )?;
         Ok(())
+    }
+
+    // --- P7 知识图谱 / 凭据占位符库 ---
+
+    /// 把敏感值写入本地加密凭据库，返回 `{{VAULT_CRED_xxxx}}` 占位符。
+    pub fn vault_store(&self, plaintext: &str) -> rusqlite::Result<String> {
+        if plaintext.is_empty() {
+            return Ok(String::new());
+        }
+        let mut index: i64 =
+            self.connection
+                .query_row("SELECT COUNT(*) FROM vault_secrets", [], |row| {
+                    row.get::<_, i64>(0)
+                })?
+                + 1;
+        loop {
+            let handle = format!("{{{{VAULT_CRED_{index:04}}}}}");
+            let exists: Option<i64> = self
+                .connection
+                .query_row(
+                    "SELECT 1 FROM vault_secrets WHERE handle = ?1",
+                    [&handle],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                let sealed = seal(self.secrets.as_ref(), "vault.secret", plaintext);
+                self.connection.execute(
+                    "INSERT INTO vault_secrets (handle, ciphertext, created_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![handle, sealed, Utc::now().to_rfc3339()],
+                )?;
+                return Ok(handle);
+            }
+            index += 1;
+        }
+    }
+
+    /// 按占位符取回原始凭据（仅在本地、经策略放行后使用）。
+    pub fn vault_get(&self, handle: &str) -> rusqlite::Result<Option<String>> {
+        let ciphertext: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT ciphertext FROM vault_secrets WHERE handle = ?1",
+                [handle],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(ciphertext.map(|stored| unseal(self.secrets.as_ref(), "vault.secret", &stored)))
+    }
+
+    pub fn kg_upsert_node(&self, node: &crate::kg::KgNode) -> rusqlite::Result<()> {
+        let attrs = serde_json::to_string(&node.attrs)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let evidence = serde_json::to_string(&node.evidence)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.connection.execute(
+            "INSERT INTO kg_nodes
+               (id, node_type, name, instance_scope, track, status, trust_level, confidence,
+                attrs_json, evidence_json, observed_at, ttl_sec, updated_at, context_approved)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(id) DO UPDATE SET
+                node_type = excluded.node_type,
+                name = excluded.name,
+                instance_scope = excluded.instance_scope,
+                track = excluded.track,
+                status = excluded.status,
+                trust_level = excluded.trust_level,
+                confidence = excluded.confidence,
+                attrs_json = excluded.attrs_json,
+                evidence_json = excluded.evidence_json,
+                observed_at = excluded.observed_at,
+                ttl_sec = excluded.ttl_sec,
+                updated_at = excluded.updated_at,
+                context_approved = excluded.context_approved",
+            params![
+                node.id,
+                node.node_type,
+                node.name,
+                node.instance_scope,
+                node.track,
+                node.status,
+                node.trust_level,
+                node.confidence as i64,
+                attrs,
+                evidence,
+                node.observed_at,
+                node.ttl_sec.map(|value| value as i64),
+                node.updated_at,
+                node.context_approved as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn kg_nodes_all(&self) -> rusqlite::Result<Vec<crate::kg::KgNode>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, node_type, name, instance_scope, track, status, trust_level, confidence,
+                    attrs_json, evidence_json, observed_at, ttl_sec, updated_at, context_approved
+             FROM kg_nodes ORDER BY updated_at DESC, id ASC",
+        )?;
+        let rows = statement
+            .query_map([], map_kg_node)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn kg_node(&self, id: &str) -> rusqlite::Result<Option<crate::kg::KgNode>> {
+        self.connection
+            .query_row(
+                "SELECT id, node_type, name, instance_scope, track, status, trust_level, confidence,
+                        attrs_json, evidence_json, observed_at, ttl_sec, updated_at, context_approved
+                 FROM kg_nodes WHERE id = ?1",
+                [id],
+                map_kg_node,
+            )
+            .optional()
+    }
+
+    pub fn kg_set_context_approved(&self, id: &str, approved: bool) -> rusqlite::Result<usize> {
+        self.connection.execute(
+            "UPDATE kg_nodes SET context_approved = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, approved as i64, Utc::now().to_rfc3339()],
+        )
+    }
+
+    pub fn kg_upsert_edge(&self, edge: &crate::kg::KgEdge) -> rusqlite::Result<()> {
+        let evidence = serde_json::to_string(&edge.evidence)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.connection.execute(
+            "INSERT INTO kg_edges (id, src_id, edge_type, dst_id, evidence_json, observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(src_id, edge_type, dst_id) DO UPDATE SET
+                evidence_json = excluded.evidence_json,
+                observed_at = excluded.observed_at",
+            params![
+                edge.id,
+                edge.src_id,
+                edge.edge_type,
+                edge.dst_id,
+                evidence,
+                edge.observed_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn kg_edges_all(&self) -> rusqlite::Result<Vec<crate::kg::KgEdge>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, src_id, edge_type, dst_id, evidence_json, observed_at
+             FROM kg_edges ORDER BY observed_at DESC, id ASC",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                let evidence_json: String = row.get(4)?;
+                let evidence: serde_json::Value = serde_json::from_str(&evidence_json)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                Ok(crate::kg::KgEdge {
+                    id: row.get(0)?,
+                    src_id: row.get(1)?,
+                    edge_type: row.get(2)?,
+                    dst_id: row.get(3)?,
+                    evidence,
+                    observed_at: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// 卸载失败时累加尝试次数并置为指定状态（通常是 orphaned）。

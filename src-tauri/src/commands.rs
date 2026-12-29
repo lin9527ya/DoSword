@@ -4222,6 +4222,92 @@ pub async fn mcp_resolve_approval(
 }
 
 // ---------------------------------------------------------------------------
+// P7 目标知识图谱与模型上下文投影
+// ---------------------------------------------------------------------------
+
+/// 写入 / 更新事实节点（必须带来源；不能覆盖假设节点）。
+#[tauri::command]
+pub async fn kg_upsert_fact(
+    input: crate::kg::FactInput,
+    app: AppHandle,
+) -> Result<crate::kg::KgNode, String> {
+    blocking(app, move |state| crate::kg::upsert_fact(state, &input)).await
+}
+
+/// 写入假设节点（始终 unverified，不能直接当事实用）。
+#[tauri::command]
+pub async fn kg_add_hypothesis(
+    input: crate::kg::HypothesisInput,
+    app: AppHandle,
+) -> Result<crate::kg::KgNode, String> {
+    blocking(app, move |state| crate::kg::add_hypothesis(state, &input)).await
+}
+
+/// 显式晋升假设为 verified 事实（必须携带新的验证证据）。
+#[tauri::command]
+pub async fn kg_promote_hypothesis(
+    hypothesis_id: String,
+    verification: serde_json::Value,
+    app: AppHandle,
+) -> Result<crate::kg::KgNode, String> {
+    blocking(app, move |state| {
+        crate::kg::promote_hypothesis(state, &hypothesis_id, &verification)
+    })
+    .await
+}
+
+/// 子图查询（可按节点类型 / 轨道 / 实例 / 状态 / 文本过滤）。
+#[tauri::command]
+pub async fn kg_query(
+    query: crate::kg::KgQuery,
+    app: AppHandle,
+) -> Result<crate::kg::KgGraph, String> {
+    blocking(app, move |state| crate::kg::query_graph(state, &query)).await
+}
+
+/// 批准不可信节点进入模型上下文（显式审批动作）。
+#[tauri::command]
+pub async fn kg_approve_node(node_id: String, app: AppHandle) -> Result<crate::kg::KgNode, String> {
+    blocking(app, move |state| {
+        crate::kg::approve_node_for_context(state, &node_id)
+    })
+    .await
+}
+
+/// 图谱统计。
+#[tauri::command]
+pub async fn kg_stats(app: AppHandle) -> Result<crate::kg::KgStats, String> {
+    blocking(app, crate::kg::graph_stats).await
+}
+
+/// 写入关系边（两端节点必须存在）。
+#[tauri::command]
+pub async fn kg_upsert_edge(
+    src_id: String,
+    edge_type: String,
+    dst_id: String,
+    evidence: serde_json::Value,
+    app: AppHandle,
+) -> Result<crate::kg::KgEdge, String> {
+    blocking(app, move |state| {
+        crate::kg::upsert_edge(state, &src_id, &edge_type, &dst_id, &evidence)
+    })
+    .await
+}
+
+/// 构造模型上下文：确定性事实 + 未核验假设；不可信原始回显默认扣留。
+#[tauri::command]
+pub async fn kg_model_context(
+    query: crate::kg::KgQuery,
+    app: AppHandle,
+) -> Result<crate::kg::ModelContext, String> {
+    blocking(app, move |state| {
+        crate::kg::build_model_context(state, &query)
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
 // P4 信道拟态：流量画像导入 / 查询 / 节拍分片计划 / 指纹能力报告
 // ---------------------------------------------------------------------------
 

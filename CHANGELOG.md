@@ -7,6 +7,39 @@
 
 ## [未发布]
 
+### 新增（P7 AI 编排与目标知识图谱，2026-12-29）
+
+- **目标知识图谱**（`src-tauri/src/kg/`，迁移 v14：`kg_nodes` / `kg_edges` / `vault_secrets`）：
+  - 9 类核心实体：host / service / route / config_source / credential_ref /
+    memory_anchor / defense_component / tunnel / artifact_handle；
+  - **事实/假设双轨**：事实必须带来源（`source` / `sourceOpId`）并记录
+    `observed_at` / `updated_at`；假设固定 `unverified`，不能通过 `upsert_fact`
+    覆盖升级，只有显式 `promote_hypothesis`（携带新的验证证据）才变成
+    `verified` 事实；TTL 到期自动标 `stale`；
+  - **凭据占位符库**：属性/证据中的 password / token / secret / api_key 等字段值
+    先写入本地 `vault_secrets`（`SecretStore` 加密，磁盘为 `enc:v1:` 密文），
+    图谱只保留 `{{VAULT_CRED_xxxx}}` 占位符；
+  - **污点隔离上下文**：`build_model_context` 只输出确定性事实与标注未核验的假设；
+    `trust_level = untrusted_target_data` 的原始回显默认扣留（只返回 id 列表），
+    显式 `approve_node_for_context` 后才放入带随机定界符的 `untrustedEnvelopes`；
+  - 关系边 `upsert_edge`、子图查询 `query_graph`（类型/轨道/实例/状态/文本过滤）与统计；
+  - Tauri 命令：`kg_upsert_fact`、`kg_add_hypothesis`、`kg_promote_hypothesis`、
+    `kg_query`、`kg_approve_node`、`kg_stats`、`kg_upsert_edge`、`kg_model_context`；
+  - MCP 工具：`dosword_kg_query`（只读）、`dosword_kg_context`（只读）、
+    `dosword_kg_add_hypothesis`（写入级）、`dosword_kg_promote_hypothesis`（写入级）。
+- **多模型配额熔断**（`src-tauri/src/ai/quota.rs`）：按模型维护 60 秒滑动窗口
+  RPM / TPM / 每分钟费用 + 累计费用预算；首选超限自动降级备用模型，全部超限
+  返回最后拒绝原因；时间点可注入，确定性测试。
+- **无外部 LLM 依赖**：本模块不调用任何模型 API，断网 / 清空 API Key 时
+  P1–P6、知识图谱与本模块照常工作。
+- **文档**：`docs/17-P7-AI编排与目标知识图谱.md`。
+- 测试：事实来源/时间戳、假设不自动升级、显式晋升、凭据占位符与磁盘加密、
+  不可信回显扣留/批准信封、TTL stale、边与子图、配额窗口/费用/降级路由；
+  后端 292 项单测通过。
+- 说明：实际 LLM 客户端/内置 Copilot、黑板编排与子图投影片、自动事实抽取器、
+  凭据占位符在执行原语前的自动还原、前端图谱视图尚未实现（见 docs/17 第 3 节）。
+
+
 ### 新增（P6 载荷工坊生命周期，2026-12-29）
 
 - **幂等注入**：`memshell_install` 写入前按「同形态 + 同目标坐标」查现有
