@@ -249,6 +249,9 @@ const MIGRATIONS: &[&str] = &[
        imported_at TEXT NOT NULL
      );
      CREATE INDEX idx_traffic_profiles_source ON traffic_profiles(source);",
+    // v13：P6 内存马生命周期 —— 多实例（Pod）维度与只读核验时间。
+    "ALTER TABLE memory_shells ADD COLUMN instance_id TEXT NOT NULL DEFAULT '';
+     ALTER TABLE memory_shells ADD COLUMN lifecycle_verified_at TEXT;",
 ];
 
 const SETTINGS_KEY: &str = "app";
@@ -947,6 +950,51 @@ impl Database {
              SET status = ?2, last_check_ok = ?3, last_check_at = ?4
              WHERE id = ?1",
             params![id, status, alive as i64, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 记录该句柄命中的目标实例（Pod / 主机维度）。
+    pub fn set_memory_shell_instance(&self, id: &str, instance_id: &str) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE memory_shells SET instance_id = ?2 WHERE id = ?1",
+            params![id, instance_id],
+        )?;
+        Ok(())
+    }
+
+    /// 读取句柄登记的目标实例标识（旧数据为空串）。
+    pub fn memory_shell_instance(&self, id: &str) -> rusqlite::Result<String> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT instance_id FROM memory_shells WHERE id = ?1",
+                [id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// 更新生命周期终态（VERIFIED_REMOVED / INSTANCE_TERMINATED_UNVERIFIED /
+    /// CLEANUP_FAILED_MANUAL_REQUIRED）与备注；`verified=true` 时记核验时间。
+    pub fn update_memory_shell_lifecycle(
+        &self,
+        id: &str,
+        status: &str,
+        note: &str,
+        verified: bool,
+    ) -> rusqlite::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.connection.execute(
+            "UPDATE memory_shells
+             SET status = ?2,
+                 notes = ?3,
+                 last_check_ok = ?4,
+                 last_check_at = ?5,
+                 lifecycle_verified_at = CASE WHEN ?4 = 1 THEN ?5 ELSE lifecycle_verified_at END
+             WHERE id = ?1",
+            params![id, status, note, verified as i64, now],
         )?;
         Ok(())
     }

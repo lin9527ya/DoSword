@@ -85,13 +85,11 @@ pub fn install(
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok());
     let payload_path = payload_path(dir, name);
+    let payload = build_payload(token, name);
+    super::validate_payload_contract(super::KIND_PHP_USER_INI, &payload)
+        .map_err(ProtocolError::ServerError)?;
 
-    protocol.write_file(
-        session,
-        &payload_path,
-        build_payload(token, name).as_bytes(),
-        settings,
-    )?;
+    protocol.write_file(session, &payload_path, payload.as_bytes(), settings)?;
     let merged = merge_user_ini(previous_ini.as_deref(), &payload_path);
     protocol.write_file(session, &ini_path, merged.as_bytes(), settings)?;
 

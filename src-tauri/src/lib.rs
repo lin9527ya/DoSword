@@ -416,6 +416,7 @@ pub fn run() {
             commands::memshell_check,
             commands::memshell_uninstall,
             commands::memshell_list,
+            commands::memshell_instances,
             commands::memshell_exec,
             commands::orchestrate_run,
             commands::proxy_chain_start,

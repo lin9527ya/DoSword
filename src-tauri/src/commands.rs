@@ -4784,6 +4784,7 @@ pub async fn memshell_install_with_caller(
         };
         let shell_id = ctx.shell.id.clone();
         let workspace_id = ctx.shell.workspace_id.clone();
+        let instance_id = crate::memshell::instance_id_from_probe(&info, &shell_id);
         {
             let existing = state
                 .database
@@ -4793,6 +4794,26 @@ pub async fn memshell_install_with_caller(
                 .map_err(|error| error.to_string())?;
             if crate::memshell::has_orphan(&existing) {
                 return Err("该目标存在无法卸载的内存马残留，请先人工清理后再注入".to_string());
+            }
+            if let Some(existing) = crate::memshell::find_idempotent(
+                &existing,
+                &kind,
+                install_dir.as_deref(),
+                fpm_target.as_deref(),
+                script_filename.as_deref(),
+            ) {
+                // P6 幂等：同形态 + 同目标坐标已有活跃/待生效句柄 → 直接返回，
+                // 不生成新 token、不重复写入（同一形态重复注入不叠加）。
+                if let Ok(database) = state.database.lock() {
+                    let _ = database.record_audit(
+                        Some(&workspace_id),
+                        Some(&shell_id),
+                        "memshell.inject",
+                        "success",
+                        &format!("幂等复用已有句柄：{}（未重复注入）", existing.id),
+                    );
+                }
+                return Ok(existing);
             }
         }
 
@@ -4916,6 +4937,10 @@ pub async fn memshell_install_with_caller(
                 );
             }
             let payload = crate::memshell::aspx::build_payload(&token, &name);
+            crate::memshell::validate_payload_contract(
+                crate::memshell::KIND_ASPNET_GLOBAL,
+                &payload,
+            )?;
             ctx.protocol
                 .write_file(session.as_ref(), &path, payload.as_bytes(), &ctx.settings)
                 .map_err(|error| format!("写入 Global.asax 失败：{error}"))?;
@@ -4953,6 +4978,9 @@ pub async fn memshell_install_with_caller(
                 .map_err(|_| "数据库锁异常".to_string())?;
             database
                 .insert_memory_shell(&handle)
+                .map_err(|error| error.to_string())?;
+            database
+                .set_memory_shell_instance(&handle.id, &instance_id)
                 .map_err(|error| error.to_string())?;
             database
                 .record_audit(
@@ -5007,8 +5035,10 @@ pub async fn memshell_check(handle_id: String, app: AppHandle) -> Result<bool, S
         };
         let status = if alive {
             "active".to_string()
-        } else if handle.status == "orphaned" {
-            "orphaned".to_string()
+        } else if handle.status == "orphaned"
+            || crate::memshell::is_terminal_lifecycle_status(&handle.status)
+        {
+            handle.status.clone()
         } else {
             "stale".to_string()
         };
@@ -5075,48 +5105,19 @@ pub async fn memshell_uninstall_with_caller(
             &handle.endpoint,
         );
         policy::run(state, gate, || {
-            let database = state
-                .database
-                .lock()
-                .map_err(|_| "数据库锁异常".to_string())?;
-
             if handle.kind == crate::memshell::KIND_PHP_FCGI {
-                database
-                    .update_memory_shell_check(&handle.id, "uninstalled", false)
-                    .map_err(|error| error.to_string())?;
-                database
-                    .record_audit(
-                        Some(&handle.workspace_id),
-                        handle.shell_id.as_deref(),
-                        "memshell.uninstall",
-                        "success",
-                        &format!("句柄：{}；FPM 直连形态零落盘，无残留", handle.id),
-                    )
-                    .map_err(|error| error.to_string())?;
-                return Ok("FPM 直连形态不落盘，已直接关闭记录（目标上无残留）".to_string());
-            }
-
-            let outcome =
-                crate::memshell::uninstall_via_payload(&settings, &handle.endpoint, &handle.token);
-            match outcome {
-                Ok(()) => {
-                    // ASP.NET 形态的载荷会**删除自身**（应用域随即重启），目标上无残留；
-                    // PHP 形态只是中和（缓存窗口内不能删文件）。两者状态不同。
-                    let (status, message) = if handle.kind == crate::memshell::KIND_ASPNET_GLOBAL {
-                        (
-                        "uninstalled",
-                        "Global.asax 已自删（ASP.NET 检测到文件变化会重启应用域），目标上无残留"
-                            .to_string(),
-                    )
-                    } else {
-                        (
-                            "neutered",
-                            "载荷已中和；为免目标站点在缓存窗口内 500，文件暂留，请在 TTL 后清理"
-                                .to_string(),
-                        )
-                    };
+                {
+                    let database = state
+                        .database
+                        .lock()
+                        .map_err(|_| "数据库锁异常".to_string())?;
                     database
-                        .update_memory_shell_check(&handle.id, status, false)
+                        .update_memory_shell_lifecycle(
+                            &handle.id,
+                            crate::memshell::STATUS_VERIFIED_REMOVED,
+                            "FPM 直连形态零落盘，无残留（无需目标探针）",
+                            true,
+                        )
                         .map_err(|error| error.to_string())?;
                     database
                         .record_audit(
@@ -5124,25 +5125,102 @@ pub async fn memshell_uninstall_with_caller(
                             handle.shell_id.as_deref(),
                             "memshell.uninstall",
                             "success",
-                            &format!("句柄：{}；{message}", handle.id),
+                            &format!("句柄：{}；VERIFIED_REMOVED（FPM 直连无残留）", handle.id),
                         )
                         .map_err(|error| error.to_string())?;
-                    Ok(message)
+                }
+                return Ok(
+                    "FPM 直连形态不落盘，已标记 VERIFIED_REMOVED（目标上无残留）".to_string(),
+                );
+            }
+
+            let outcome =
+                crate::memshell::uninstall_via_payload(&settings, &handle.endpoint, &handle.token);
+            match outcome {
+                Ok(()) => {
+                    // P6：卸载后必须用只读探针（ping）核验，不静默标绿。
+                    let verify = crate::memshell::verify_absent(&settings, &handle);
+                    let (status, verified, audit_outcome, message, success) = match verify {
+                        crate::memshell::VerifyOutcome::Absent => {
+                            let detail = if handle.kind == crate::memshell::KIND_ASPNET_GLOBAL {
+                                "Global.asax 已自删，只读探针确认不再响应（VERIFIED_REMOVED）".to_string()
+                            } else {
+                                "载荷已中和，只读探针确认不再响应（VERIFIED_REMOVED）；占位文件待 TTL 后清理".to_string()
+                            };
+                            (
+                                crate::memshell::STATUS_VERIFIED_REMOVED,
+                                true,
+                                "success",
+                                detail,
+                                true,
+                            )
+                        }
+                        crate::memshell::VerifyOutcome::StillActive => (
+                            crate::memshell::STATUS_CLEANUP_FAILED_MANUAL_REQUIRED,
+                            false,
+                            "failed",
+                            "卸载指令已发送，但只读探针仍检测到载荷存活（CLEANUP_FAILED_MANUAL_REQUIRED）"
+                                .to_string(),
+                            false,
+                        ),
+                        crate::memshell::VerifyOutcome::Unreachable(reason) => (
+                            crate::memshell::STATUS_INSTANCE_TERMINATED_UNVERIFIED,
+                            false,
+                            "unverified",
+                            format!(
+                                "卸载指令已发送，但只读核验无法完成（INSTANCE_TERMINATED_UNVERIFIED）：{reason}"
+                            ),
+                            true,
+                        ),
+                    };
+                    {
+                        let database = state
+                            .database
+                            .lock()
+                            .map_err(|_| "数据库锁异常".to_string())?;
+                        database
+                            .update_memory_shell_lifecycle(&handle.id, status, &message, verified)
+                            .map_err(|error| error.to_string())?;
+                        database
+                            .record_audit(
+                                Some(&handle.workspace_id),
+                                handle.shell_id.as_deref(),
+                                "memshell.uninstall",
+                                audit_outcome,
+                                &format!("句柄：{}；状态：{status}；{message}", handle.id),
+                            )
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if success { Ok(message) } else { Err(message) }
                 }
                 Err(error) => {
-                    database
-                        .mark_memory_shell_uninstall_failed(&handle.id, "orphaned", &error)
-                        .map_err(|inner| inner.to_string())?;
-                    database
-                        .record_audit(
-                            Some(&handle.workspace_id),
-                            handle.shell_id.as_deref(),
-                            "memshell.uninstall",
-                            "failed",
-                            &format!("句柄：{}；{error}", handle.id),
-                        )
-                        .map_err(|inner| inner.to_string())?;
-                    Err(format!("中和失败，句柄已标记为 orphaned：{error}"))
+                    let status = crate::memshell::classify_cleanup_failure(&error);
+                    let audit_outcome = if status
+                        == crate::memshell::STATUS_INSTANCE_TERMINATED_UNVERIFIED
+                    {
+                        "unverified"
+                    } else {
+                        "failed"
+                    };
+                    {
+                        let database = state
+                            .database
+                            .lock()
+                            .map_err(|_| "数据库锁异常".to_string())?;
+                        database
+                            .mark_memory_shell_uninstall_failed(&handle.id, status, &error)
+                            .map_err(|inner| inner.to_string())?;
+                        database
+                            .record_audit(
+                                Some(&handle.workspace_id),
+                                handle.shell_id.as_deref(),
+                                "memshell.uninstall",
+                                audit_outcome,
+                                &format!("句柄：{}；状态：{status}；{error}", handle.id),
+                            )
+                            .map_err(|inner| inner.to_string())?;
+                    }
+                    Err(format!("卸载未完成（{status}）：{error}"))
                 }
             }
         })
@@ -5164,6 +5242,42 @@ pub async fn memshell_list(
             .map_err(|_| "数据库锁异常".to_string())?
             .list_memory_shells(workspace_id.as_deref(), shell_id.as_deref())
             .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+/// 按实例（Pod / 主机）维度列出内存马句柄（P6 多副本登记视图）。
+#[tauri::command]
+pub async fn memshell_instances(
+    workspace_id: Option<String>,
+    shell_id: Option<String>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let database = state
+            .database
+            .lock()
+            .map_err(|_| "数据库锁异常".to_string())?;
+        let handles = database
+            .list_memory_shells(workspace_id.as_deref(), shell_id.as_deref())
+            .map_err(|error| error.to_string())?;
+        let mut out = Vec::new();
+        for handle in handles {
+            let instance_id = database
+                .memory_shell_instance(&handle.id)
+                .unwrap_or_default();
+            out.push(serde_json::json!({
+                "id": handle.id,
+                "instanceId": instance_id,
+                "kind": handle.kind,
+                "name": handle.name,
+                "status": handle.status,
+                "endpoint": handle.endpoint,
+                "installPath": handle.install_path,
+                "installedAt": handle.installed_at,
+            }));
+        }
+        Ok(serde_json::Value::Array(out))
     })
     .await
 }

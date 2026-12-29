@@ -7,6 +7,34 @@
 
 ## [未发布]
 
+### 新增（P6 载荷工坊生命周期，2026-12-29）
+
+- **幂等注入**：`memshell_install` 写入前按「同形态 + 同目标坐标」查现有
+  `active / pending / stale` 句柄（`php_user_ini` 比对 `.user.ini` 路径、
+  `aspx_global` 比对 `Global.asax` 路径、`php_fcgi` 比对 FPM 目标 +
+  `SCRIPT_FILENAME`），命中直接复用已有句柄并审计「未重复注入」，重复注入不叠加。
+- **只读核验与生命周期终态**（`memshell::verify_absent` / `classify_cleanup_failure`）：
+  - 卸载后只读 ping 确认：不再响应或 HTTP 404/410 → `VERIFIED_REMOVED`；
+  - 仍响应 pong → `CLEANUP_FAILED_MANUAL_REQUIRED`（命令返回错误，不标绿）；
+  - 连接失败 / 非 404 异常 → `INSTANCE_TERMINATED_UNVERIFIED`；
+  - 卸载指令本身失败：传输层失败 → `INSTANCE_TERMINATED_UNVERIFIED`，其余 →
+    `CLEANUP_FAILED_MANUAL_REQUIRED`；
+  - `php_fcgi` 零落盘直接 `VERIFIED_REMOVED`；`memshell_check` 不再把终态降级为 `stale`。
+- **多实例维度**：迁移 v13 给 `memory_shells` 增加 `instance_id` 与
+  `lifecycle_verified_at`；实例标识从 probe 的 `POD_NAME / K8S_POD_NAME /
+  HOSTNAME / HOST_NAME / SERVER_ADDR / SERVER_NAME` 提取（缺省 Shell id）；
+  新增 `memshell_instances` 命令按实例列出句柄。
+- **Dry-Run 门禁（本地）**：`validate_payload_contract` 在写入 PHP / ASPX 载荷前
+  校验长度、`DSW_MEM:` 响应契约与禁用动态执行特征（`eval(` 等）。
+- **原始文件备份**：`php_user_ini` 的 `previous_ini` 继续随句柄 artifact 保存
+  （`uninstall_via_files` 还原兜底）。
+- **文档**：`docs/16-P6-载荷工坊生命周期.md`。
+- 测试：幂等查重、终态映射、清理失败分类、实例标识提取、Dry-Run 载荷契约；
+  后端 281 项单测通过。
+- 说明：微桩 + 按需模块编译、AST/字节码多态、Java 深层锚点与字节码备份、
+  同版本容器 Dry-Run、多副本自动发现、原 `.user.ini` 自动回写尚未实现（见 docs/16）。
+
+
 ### 新增（P5 独立隧道核心，2026-12-29）
 
 - **隧道复用帧**（`src-tauri/src/tunnel/frame.rs`）：24 字节头（version / type /
