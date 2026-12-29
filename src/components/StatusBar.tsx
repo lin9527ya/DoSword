@@ -2,8 +2,18 @@ import { useEffect, useState } from "react";
 import { TerminalSquare, Layers, Wifi, WifiOff } from "lucide-react";
 import { api } from "../api";
 import type { AppSettings, SessionInfo } from "../api";
+import { LedgerDrawer } from "./LedgerDrawer";
 
-export function StatusBar({ activeSessionCount = 0 }: { activeSessionCount?: number }) {
+export function StatusBar({
+  activeSessionCount = 0,
+  aiOpen = false,
+  onToggleAi,
+}: {
+  activeSessionCount?: number;
+  aiOpen?: boolean;
+  onToggleAi?: () => void;
+}) {
+  const [ledgerOpen, setLedgerOpen] = useState(false);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [sessionCount, setSessionCount] = useState(activeSessionCount);
 
@@ -17,6 +27,7 @@ export function StatusBar({ activeSessionCount = 0 }: { activeSessionCount?: num
   }, []);
 
   return (
+    <>
     <footer className="status-bar">
       <div className="status-bar-left">
         <span className="status-indicator">
@@ -46,6 +57,23 @@ export function StatusBar({ activeSessionCount = 0 }: { activeSessionCount?: num
       </div>
 
       <div className="status-bar-right">
+        <button
+          className="status-trigger"
+          onClick={() => setLedgerOpen((open) => !open)}
+          title="策略记录与审计账本"
+        >
+          策略记录
+        </button>
+        {onToggleAi && (
+          <button
+            className={`status-trigger ${aiOpen ? "active" : ""}`}
+            onClick={onToggleAi}
+            title="AI 协同 / 待审批 (Ctrl+J)"
+            aria-pressed={aiOpen}
+          >
+            AI 协同
+          </button>
+        )}
         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
           <TerminalSquare size={12} color="var(--accent)" />
           活跃会话: <strong>{sessionCount}</strong>
@@ -56,5 +84,7 @@ export function StatusBar({ activeSessionCount = 0 }: { activeSessionCount?: num
         </span>
       </div>
     </footer>
+    <LedgerDrawer open={ledgerOpen} onClose={() => setLedgerOpen(false)} />
+    </>
   );
 }

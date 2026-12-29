@@ -7,6 +7,32 @@
 
 ## [未发布]
 
+### 新增（P8 双模工作台，2026-12-29）
+
+- **两段式布局**：
+  - 新资产首页 `HomeView`（搜索 + 工作区胶囊 + 资产表格，双击/「打开」进入单会话工作区）；
+  - `ShellDetailView` 收敛为严格 6 个一级 Tab：概览与画像 / 文件管理 / 数据库与配置 /
+    原生执行 / 隧道与驻留 / 更多（操作笔记 + 功能插件子切换）；
+  - 保留多 Shell 标签常驻挂载、终端回滚缓冲与隐藏标签暂停轮询。
+- **概览与画像**：`ProfileSummary` 展示 P2 防御画像摘要（新鲜度、Tier、欺骗分、
+  RASP / exec 锁定 / 只读根 / 未知防御），支持 T0 刷新。
+- **OPSEC 胶囊**：顶栏展示策略网关熔断状态与待审批数，降级/冻结变色，点击打开 AI 抽屉。
+- **AI 协同抽屉**：默认关闭且不渲染（0px）；Ctrl/Cmd+J 切换；含「助手流」（纯手工
+  协同说明）与「待审批」；审批收件箱消费策略网关统一审批队列（批准/拒绝）。
+- **账本抽屉**：底栏「策略记录」打开；展示最近账本记录并支持哈希链校验；
+  detail 按不可信数据渲染。
+- **命令面板**：Ctrl/Cmd+K 打开，按关键字过滤导航命令，支持 Enter/点击执行与 Escape 关闭。
+- **不可信数据渲染**：`sanitizeUntrusted` 剥离 ANSI（CSI/OSC/ESC）、C0 控制符、
+  零宽/双向字符；`UntrustedText` 以 React 纯文本节点 + `TARGET DATA` 徽标展示，
+  绝不使用 `dangerouslySetInnerHTML`。
+- **API 类型与封装**：补充 `policy_*` / `ledger_*` / `profile_*` 的 TS 类型与 invoke 封装。
+- **文档**：`docs/18-P8-双模工作台.md`。
+- 测试：新增 5 个前端测试文件（HomeView、ApprovalInbox、AiDrawer、CommandPalette、
+  sessionTabs、untrusted），前端 vitest 63 项通过。
+- 说明：隧道拓扑视图、右键快捷菜单、底栏任务/调试抽屉、命令面板动作型命令、
+  审批 300ms 冷静期与 Break-Glass、图谱/Copilot 真实内容尚未实现（见 docs/18）。
+
+
 ### 新增（P7 AI 编排与目标知识图谱，2026-12-29）
 
 - **目标知识图谱**（`src-tauri/src/kg/`，迁移 v14：`kg_nodes` / `kg_edges` / `vault_secrets`）：

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "./api";
 import { Layout } from "./components/Layout";
 import { DashboardView } from "./views/DashboardView";
+import { HomeView } from "./views/HomeView";
 import { SessionsView } from "./views/SessionsView";
 import { RequestDebugView } from "./views/RequestDebugView";
 import { GlobalFilesView } from "./views/GlobalFilesView";
@@ -13,6 +14,8 @@ import { SettingsView } from "./views/SettingsView";
 import { AuditView } from "./views/AuditView";
 import { ShellDetailView } from "./shells/ShellDetailView";
 import { ToastProvider } from "./components/Toast";
+import { AiDrawer } from "./components/AiDrawer";
+import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/common";
 import { applyTheme } from "./theme";
 import type { ShellTab, View } from "./views/types";
@@ -20,13 +23,16 @@ import "./styles/base.css";
 import "./styles/layout.css";
 import "./styles/views.css";
 import "./styles/widgets.css";
+import "./styles/workbench.css";
 
 let tabSeq = 1;
 
 function App() {
-  const [mainView, setMainView] = useState<View>({ kind: "dashboard" });
+  const [mainView, setMainView] = useState<View>({ kind: "home" });
   const [shellTabs, setShellTabs] = useState<ShellTab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
+  const [aiOpen, setAiOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   useEffect(() => {
     applyTheme();
@@ -88,6 +94,49 @@ function App() {
 
   const activeShell = shellTabs.find((tab) => tab.id === activeTab) ?? null;
 
+  // 全局快捷键：Ctrl/Cmd+K 命令面板，Ctrl/Cmd+J AI 协同 / 待审批抽屉。
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      const element = target as HTMLElement | null;
+      if (!element || !element.tagName) return false;
+      const tag = element.tagName.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return true;
+      if (element.isContentEditable) return true;
+      return !!element.closest?.(".xterm, .terminal-box, [data-shortcut-scope]");
+    };
+    const handler = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || isEditableTarget(event.target)) return;
+      const key = event.key.toLowerCase();
+      if (key === "k") {
+        event.preventDefault();
+        setPaletteOpen(true);
+      } else if (key === "j") {
+        event.preventDefault();
+        setAiOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
+
+  const paletteActions = useMemo<PaletteAction[]>(
+    () => [
+      { id: "nav-home", label: "前往资产首页", run: () => navigate({ kind: "home" }) },
+      { id: "nav-dashboard", label: "工作区总览 / 新建连接", hint: "Ctrl+N", run: () => navigate({ kind: "dashboard" }) },
+      { id: "nav-sessions", label: "终端会话", hint: "Ctrl+T", run: () => navigate({ kind: "sessions" }) },
+      { id: "nav-debug", label: "请求调试", hint: "Ctrl+R", run: () => navigate({ kind: "debug" }) },
+      { id: "nav-files", label: "批量文件", hint: "Ctrl+M", run: () => navigate({ kind: "files" }) },
+      { id: "nav-database", label: "全局数据库", hint: "Ctrl+D", run: () => navigate({ kind: "database" }) },
+      { id: "nav-orchestrate", label: "批量编排", hint: "Ctrl+B", run: () => navigate({ kind: "orchestrate" }) },
+      { id: "nav-proxy", label: "代理链", run: () => navigate({ kind: "proxyChain" }) },
+      { id: "nav-playbook", label: "剧本编排", run: () => navigate({ kind: "playbook" }) },
+      { id: "nav-audit", label: "审计日志", run: () => navigate({ kind: "audit" }) },
+      { id: "nav-settings", label: "系统设置", run: () => navigate({ kind: "settings" }) },
+      { id: "ai-drawer", label: "AI 协同 / 待审批", hint: "Ctrl+J", run: () => setAiOpen(true) },
+    ],
+    [navigate],
+  );
+
   return (
     <ToastProvider>
       <ErrorBoundary>
@@ -98,6 +147,9 @@ function App() {
           activeTab={activeTab}
           onSelectTab={setActiveTab}
           onCloseTab={closeTab}
+          aiOpen={aiOpen}
+          onToggleAi={() => setAiOpen((open) => !open)}
+          onOpenPalette={() => setPaletteOpen(true)}
         >
           {/*
             已打开的 Shell 标签**全部常驻挂载**：切 Tab 只切显隐、不重挂载 —— 终端的
@@ -121,12 +173,15 @@ function App() {
                   initialSessionId={tab.sessionId}
                   onNavigate={navigate}
                   active={isActive}
+                  onToggleAi={() => setAiOpen(true)}
                 />
               </div>
             );
           })}
           {!activeShell &&
-            (mainView.kind === "dashboard" ? (
+            (mainView.kind === "home" ? (
+              <HomeView onNavigate={navigate} />
+            ) : mainView.kind === "dashboard" ? (
               <DashboardView onNavigate={navigate} />
             ) : mainView.kind === "sessions" ? (
               <SessionsView onNavigate={navigate} />
@@ -148,6 +203,12 @@ function App() {
               <SettingsView />
             ))}
         </Layout>
+        <AiDrawer open={aiOpen} onClose={() => setAiOpen(false)} />
+        <CommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          actions={paletteActions}
+        />
       </ErrorBoundary>
     </ToastProvider>
   );

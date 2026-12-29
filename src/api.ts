@@ -66,6 +66,94 @@ export type ProxyChainInfo = {
   hops?: number;
 };
 
+// --- P1–P7 新增后端命令的类型（非 ts-rs 生成，按 JSON 契约手写） ---
+
+export type PolicyCircuitState = "NORMAL" | "DEGRADED" | "FROZEN";
+
+export type PolicyStatus = {
+  bundle: string;
+  version: number;
+  circuitState: PolicyCircuitState;
+  pendingApprovals: number;
+};
+
+export type PolicyApproval = {
+  id: string;
+  op: string;
+  target: string;
+  summary: string;
+  paramsDigest: string;
+  requestedAt: number;
+};
+
+export type LedgerEntry = {
+  seq: number;
+  prevHash: string;
+  entryHash: string;
+  timestamp: string;
+  engagementId: string;
+  traceId: string;
+  opId: string;
+  actor: string;
+  targetInstanceId: string;
+  op: string;
+  paramsDigest: string;
+  policyBundle: string;
+  policyId: string;
+  decision: string;
+  reasonCode: string;
+  phase: string;
+  detail: string;
+  artifacts: string;
+  compensation: string;
+  defenseProfileHash: string;
+};
+
+export type LedgerVerification = {
+  ok: boolean;
+  entries: number;
+  firstInvalidSeq: number | null;
+  message: string;
+};
+
+export type DefenseProfileView = {
+  targetInstanceId: string;
+  endpoint: string;
+  profileHash: string;
+  ttlSec: number;
+  collectedAt: string;
+  expiresAt: string;
+  fresh: boolean;
+  profile: {
+    schemaVersion: number;
+    tier: string;
+    collectedAt: string;
+    runtime: {
+      family: string;
+      version: string;
+      sapi: string;
+      arch: string;
+      os: string;
+    };
+    defenses: {
+      raspDetected: boolean;
+      raspEvidence: string[];
+      execHooked: boolean;
+      fsWriteBlocked: boolean;
+      readonlyRoot: boolean;
+      fimDetected: boolean;
+      seccompEnabled: boolean;
+      containerDetected: boolean;
+      edrDetected: boolean;
+      edrEvidence: string[];
+      unknownDefenseDetected: boolean;
+      unknownEvidence: string[];
+    };
+    deceptionScore: number;
+    deceptionEvidence: string[];
+  };
+};
+
 // --- invoke 封装 ---
 
 export const api = {
@@ -321,6 +409,23 @@ export const api = {
   recordingReplay: (path: string) => invoke<unknown>("recording_replay", { path }),
   mcpResolveApproval: (id: string, approve: boolean) =>
     invoke<McpPendingApproval>("mcp_resolve_approval", { id, approve }),
+
+  // --- P1 策略网关 / 账本 ---
+  policyStatus: () => invoke<PolicyStatus>("policy_status"),
+  policyPendingApprovals: () => invoke<PolicyApproval[]>("policy_pending_approvals"),
+  policyResolveApproval: (id: string, approve: boolean) =>
+    invoke<PolicyApproval>("policy_resolve_approval", { id, approve }),
+  policySetCircuit: (circuit: PolicyCircuitState) =>
+    invoke<{ circuitState: PolicyCircuitState }>("policy_set_circuit", { circuit }),
+  ledgerList: (limit?: number) =>
+    invoke<LedgerEntry[]>("ledger_list", { limit: limit ?? null }),
+  ledgerVerify: () => invoke<LedgerVerification>("ledger_verify"),
+
+  // --- P2 防御画像 ---
+  profileGet: (shellId: string) =>
+    invoke<DefenseProfileView | null>("profile_get", { shellId }),
+  profileProbe: (sessionId: string, tier?: string) =>
+    invoke<DefenseProfileView>("profile_probe", { sessionId, tier: tier ?? null }),
 };
 
 // --- Base64 工具（编辑器/上传下载用） ---

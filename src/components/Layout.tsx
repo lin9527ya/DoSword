@@ -3,6 +3,7 @@ import {
   ArrowLeftRight,
   Boxes,
   FileCode2,
+  House,
   LayoutDashboard,
   ListChecks,
   Network,
@@ -27,7 +28,8 @@ type NavItem = {
 };
 
 const NAV_ITEMS: NavItem[] = [
-  { key: "dashboard", label: "总览", icon: <LayoutDashboard size={17} />, view: { kind: "dashboard" }, shortcut: "Ctrl+N" },
+  { key: "home", label: "资产首页", icon: <House size={17} />, view: { kind: "home" } },
+  { key: "dashboard", label: "工作区总览", icon: <LayoutDashboard size={17} />, view: { kind: "dashboard" }, shortcut: "Ctrl+N" },
   { key: "sessions", label: "终端会话", icon: <TerminalSquare size={17} />, view: { kind: "sessions" }, shortcut: "Ctrl+T" },
   { key: "debug", label: "请求调试", icon: <ArrowLeftRight size={17} />, view: { kind: "debug" }, shortcut: "Ctrl+R" },
   { key: "files", label: "批量文件", icon: <FileCode2 size={17} />, view: { kind: "files" }, shortcut: "Ctrl+M" },
@@ -50,6 +52,9 @@ export function Layout({
   activeTab = null,
   onSelectTab,
   onCloseTab,
+  aiOpen = false,
+  onToggleAi,
+  onOpenPalette,
 }: {
   view: View;
   onNavigate: (view: View) => void;
@@ -58,6 +63,9 @@ export function Layout({
   activeTab?: string | null;
   onSelectTab?: (id: string) => void;
   onCloseTab?: (id: string) => void;
+  aiOpen?: boolean;
+  onToggleAi?: () => void;
+  onOpenPalette?: () => void;
 }) {
   const activeKey = view.kind === "shell" ? "dashboard" : view.kind;
 
@@ -139,6 +147,25 @@ export function Layout({
           )}
         </nav>
         <div className="sidebar-bottom">
+          {onOpenPalette && (
+            <button className="nav-item" onClick={onOpenPalette} title="命令面板 (Ctrl+K)">
+              <LayoutDashboard size={17} />
+              <span>命令面板</span>
+              <kbd>Ctrl+K</kbd>
+            </button>
+          )}
+          {onToggleAi && (
+            <button
+              className={`nav-item ${aiOpen ? "active" : ""}`}
+              onClick={onToggleAi}
+              title="AI 协同 / 待审批 (Ctrl+J)"
+              aria-pressed={aiOpen}
+            >
+              <Activity size={17} />
+              <span>AI 协同</span>
+              <kbd>Ctrl+J</kbd>
+            </button>
+          )}
           {BOTTOM_ITEMS.map((item) => (
             <button
               key={item.key}
@@ -188,7 +215,11 @@ export function Layout({
           )}
           <main className="app-main">{children}</main>
         </div>
-        <StatusBar activeSessionCount={shellTabs.length} />
+        <StatusBar
+          activeSessionCount={shellTabs.length}
+          aiOpen={aiOpen}
+          onToggleAi={onToggleAi}
+        />
       </div>
     </div>
   );

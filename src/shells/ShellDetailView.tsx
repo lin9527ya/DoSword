@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
-  BookOpen,
   Database,
   FileCode2,
   Info,
@@ -24,9 +23,11 @@ import { MemshellPanel } from "../widgets/MemshellPanel";
 import { ForwardTerminal } from "../widgets/ForwardTerminal";
 import { NativePtyTerminal } from "../widgets/NativePtyTerminal";
 import { useToast } from "../components/Toast";
+import { OpsecCapsule } from "../components/OpsecCapsule";
+import { ProfileSummary } from "./ProfileSummary";
+import { SESSION_TABS, type SessionTabKey } from "./sessionTabs";
 import type { View } from "../views/types";
 
-type Tab = "info" | "files" | "terminal" | "database" | "notes" | "plugins" | "memshell";
 type TerminalTab = { id: number; dir: string };
 
 export function ShellDetailView({
@@ -34,22 +35,24 @@ export function ShellDetailView({
   initialSessionId,
   onNavigate,
   active = true,
+  onToggleAi,
 }: {
   shellId: string;
   initialSessionId?: string;
   onNavigate: (view: View) => void;
   /** 该标签当前是否可见（隐藏标签暂停轮询，见 App.tsx） */
   active?: boolean;
+  onToggleAi?: () => void;
 }) {
   const toast = useToast();
   const [shell, setShell] = useState<ShellProfile | null>(null);
-  const [capabilities, setCapabilities] = useState<string[] | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(initialSessionId ?? null);
   const [terminalMode, setTerminalMode] = useState<"command" | "forward" | "native">("command");
   const [info, setInfo] = useState<ConnectResult | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState("");
-  const [tab, setTab] = useState<Tab>("info");
+  const [tab, setTab] = useState<SessionTabKey>("overview");
+  const [moreTab, setMoreTab] = useState<"notes" | "plugins">("notes");
   const [terminals, setTerminals] = useState<TerminalTab[]>([]);
   const [activeTerminal, setActiveTerminal] = useState<number | null>(null);
   const terminalSeq = useRef(0);
@@ -119,13 +122,6 @@ export function ShellDetailView({
       .then((profile) => {
         if (!profile) return;
         setShell(profile);
-        void api
-          .listProtocols()
-          .then((protocols) => {
-            const meta = protocols.find((item) => item.id === profile.protocolId);
-            setCapabilities(meta?.capabilities ?? null);
-          })
-          .catch(() => {});
       })
       .catch((cause) => setError(errorText(cause)));
   }, [shellId]);
@@ -159,27 +155,18 @@ export function ShellDetailView({
     );
   }
 
-  const supports = (capability: string) =>
-    capabilities === null || capabilities.length === 0 || capabilities.includes(capability);
-
-  const tabs: { key: Tab; label: string; icon: React.ReactNode }[] = [
-    { key: "info", label: "基本环境", icon: <Info size={15} /> },
-    ...(supports("files")
-      ? [{ key: "files" as Tab, label: "文件管理", icon: <FileCode2 size={15} /> }]
-      : []),
-    ...(supports("database")
-      ? [{ key: "database" as Tab, label: "数据库", icon: <Database size={15} /> }]
-      : []),
-    ...(supports("terminal")
-      ? [{ key: "terminal" as Tab, label: "终端执行", icon: <TerminalSquare size={15} /> }]
-      : []),
-    { key: "notes", label: "操作笔记", icon: <BookOpen size={15} /> },
-    // 内存马目前仅实现 PHP（Java 需先给 JSP 协议补 run_code 通道）
-    ...(!shell.runtime || shell.runtime === "php"
-      ? [{ key: "memshell" as Tab, label: "内存马", icon: <ShieldOff size={15} /> }]
-      : []),
-    { key: "plugins", label: "功能插件", icon: <Puzzle size={15} /> },
-  ];
+  const TAB_ICONS: Record<SessionTabKey, React.ReactNode> = {
+    overview: <Info size={15} />,
+    files: <FileCode2 size={15} />,
+    database: <Database size={15} />,
+    exec: <TerminalSquare size={15} />,
+    persistence: <ShieldOff size={15} />,
+    more: <Puzzle size={15} />,
+  };
+  const tabs = SESSION_TABS.map((item) => ({
+    ...item,
+    icon: TAB_ICONS[item.key],
+  }));
 
   return (
     <>
@@ -187,8 +174,8 @@ export function ShellDetailView({
         <div className="detail-heading">
           <button
             className="icon-button"
-            onClick={() => onNavigate({ kind: "dashboard" })}
-            title="返回工作区总览"
+            onClick={() => onNavigate({ kind: "home" })}
+            title="返回资产首页"
           >
             <ArrowLeft size={16} />
           </button>
@@ -200,6 +187,16 @@ export function ShellDetailView({
           <code className="detail-endpoint">{shell.endpoint}</code>
         </div>
         <div className="top-actions">
+          <OpsecCapsule active={active} onOpen={onToggleAi} />
+          {onToggleAi && (
+            <button
+              className="button secondary compact"
+              onClick={onToggleAi}
+              title="AI 协同 / 待审批 (Ctrl+J)"
+            >
+              AI 协同
+            </button>
+          )}
           {sessionId ? (
             <button className="button danger compact" onClick={() => void disconnect()}>
               <Unplug size={14} />
@@ -233,15 +230,37 @@ export function ShellDetailView({
         ))}
       </div>
 
-      {tab === "info" && (
-        <InfoPanel
-          shell={shell}
-          info={info}
-          sessionId={sessionId}
-        />
+      {tab === "more" && (
+        <div className="more-tabs">
+          <button
+            className={`button compact ${moreTab === "notes" ? "primary" : "secondary"}`}
+            onClick={() => setMoreTab("notes")}
+          >
+            操作笔记
+          </button>
+          <button
+            className={`button compact ${moreTab === "plugins" ? "primary" : "secondary"}`}
+            onClick={() => setMoreTab("plugins")}
+          >
+            功能插件
+          </button>
+        </div>
       )}
 
-      <div className={`detail-tabpane ${tab === "notes" ? "" : "hidden"}`}>
+      {tab === "overview" && (
+        <div className="overview-pane">
+          <ProfileSummary shellId={shell.id} sessionId={sessionId} active={active && tab === "overview"} />
+          <InfoPanel
+            shell={shell}
+            info={info}
+            sessionId={sessionId}
+          />
+        </div>
+      )}
+
+      <div
+        className={`detail-tabpane ${tab === "more" && moreTab === "notes" ? "" : "hidden"}`}
+      >
         <NotesPanel
           sessionId={sessionId ?? undefined}
           shellId={shell.id}
@@ -249,7 +268,7 @@ export function ShellDetailView({
         />
       </div>
 
-      <div className={`detail-tabpane ${tab === "memshell" ? "" : "hidden"}`}>
+      <div className={`detail-tabpane ${tab === "persistence" ? "" : "hidden"}`}>
         <MemshellPanel
           sessionId={sessionId}
           shellId={shell.id}
@@ -274,10 +293,14 @@ export function ShellDetailView({
               <DatabaseManager sessionId={sessionId} />
             </div>
           </div>
-          <div className={`detail-tabpane ${tab === "plugins" ? "" : "hidden"}`}>
+          <div
+            className={`detail-tabpane ${
+              tab === "more" && moreTab === "plugins" ? "" : "hidden"
+            }`}
+          >
             <PluginPanel sessionId={sessionId} />
           </div>
-          <div className={`detail-tabpane ${tab === "terminal" ? "" : "hidden"}`}>
+          <div className={`detail-tabpane ${tab === "exec" ? "" : "hidden"}`}>
             <div style={{ display: "flex", gap: 6, padding: "0 0 8px", flexWrap: "wrap" }}>
               {[
                 { key: "command", label: "命令终端" },
@@ -294,9 +317,9 @@ export function ShellDetailView({
               ))}
             </div>
             {terminalMode === "forward" ? (
-              <ForwardTerminal sessionId={sessionId} active={active && tab === "terminal"} />
+              <ForwardTerminal sessionId={sessionId} active={active && tab === "exec"} />
             ) : terminalMode === "native" ? (
-              <NativePtyTerminal sessionId={sessionId} active={active && tab === "terminal"} />
+              <NativePtyTerminal sessionId={sessionId} active={active && tab === "exec"} />
             ) : (
             <div className="panel detail-panel terminal-panel">
               <div className="terminal-tabs">
@@ -336,7 +359,7 @@ export function ShellDetailView({
                   <Terminal
                     sessionId={sessionId}
                     currentDir={terminal.dir}
-                    active={active && activeTerminal === terminal.id && tab === "terminal"}
+                    active={active && activeTerminal === terminal.id && tab === "exec"}
                     onCwdChange={(cwd) => updateTerminalDir(terminal.id, cwd)}
                   />
                 </div>
@@ -345,7 +368,7 @@ export function ShellDetailView({
             )}
           </div>
         </>
-      ) : tab !== "info" ? (
+      ) : tab !== "overview" ? (
         <div className="panel detail-panel" style={{ padding: "40px 20px" }}>
           <div className="empty-state">
             <Unplug size={32} />
