@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::ledger::LedgerDraft;
+use crate::profile::ProfileContext;
 
 pub use normalize::{NormalizedFacts, normalize_request, sha256_hex, sha256_hex_bytes};
 
@@ -163,6 +164,21 @@ pub const KNOWN_OPS: &[OpSpec] = &[
         name: "playbook.run",
         tier: RiskTier::L2,
         side_effect: SideEffect::ProcessSpawn,
+    },
+    OpSpec {
+        name: "profile.collect.t1",
+        tier: RiskTier::L1,
+        side_effect: SideEffect::ReadOnly,
+    },
+    OpSpec {
+        name: "profile.collect.t2",
+        tier: RiskTier::L2,
+        side_effect: SideEffect::ReadOnly,
+    },
+    OpSpec {
+        name: "profile.refresh",
+        tier: RiskTier::L1,
+        side_effect: SideEffect::ReadOnly,
     },
 ];
 
@@ -499,8 +515,18 @@ impl PolicyEngine {
         }
     }
 
-    /// 纯规则求值（不消费审批、不记账）。
+    /// 纯规则求值（不消费审批、不记账；不带画像上下文，供测试与无画像场景用）。
     pub fn evaluate(&self, req: &GateRequest, facts: &NormalizedFacts) -> PolicyDecision {
+        self.evaluate_with_profile(req, facts, &ProfileContext::not_applicable())
+    }
+
+    /// 携带防御画像求值：欺骗分冻结 → 熔断 → 画像新鲜度/硬锁 → 降级 → 规则 → 噪声。
+    pub fn evaluate_with_profile(
+        &self,
+        req: &GateRequest,
+        facts: &NormalizedFacts,
+        profile: &ProfileContext,
+    ) -> PolicyDecision {
         let circuit = self.circuit_state();
         let Some(spec) = op_spec(&req.op) else {
             return self.make_decision(
@@ -515,6 +541,17 @@ impl PolicyEngine {
                 circuit,
             );
         };
+        if profile.deception_score >= crate::profile::DECEPTION_FREEZE_THRESHOLD {
+            self.set_circuit(CircuitState::Frozen);
+            return self.make_decision(
+                Decision::Deny,
+                "profile_deception_freeze",
+                "SUSPECTED_HONEYPOT_OR_IPI",
+                vec!["profile.collect.t1".to_string()],
+                "目标防御画像欺骗分过高：疑似蜜罐或反控环境，已触发全局冻结".to_string(),
+                CircuitState::Frozen,
+            );
+        }
         if circuit == CircuitState::Frozen {
             return self.make_decision(
                 Decision::Deny,
@@ -524,6 +561,72 @@ impl PolicyEngine {
                 "策略网关处于全局冻结（Kill-Switch）状态，拒绝一切操作".to_string(),
                 circuit,
             );
+        }
+        // 画像驱动的硬锁与新鲜度约束（画像收集类操作本身不要求已有画像）。
+        if profile.applicable && spec.tier >= RiskTier::L2 {
+            if !profile.fresh {
+                let (policy_id, reason, message) = if profile.profile_hash.is_empty() {
+                    (
+                        "profile_unknown",
+                        "DEFENSE_PROFILE_UNKNOWN",
+                        "目标防御画像缺失：请先刷新画像（profile_probe T0）或人工审批后继续",
+                    )
+                } else {
+                    (
+                        "profile_expired",
+                        "DEFENSE_PROFILE_EXPIRED",
+                        "目标防御画像已过期（TTL 到期）：请刷新画像或人工审批后继续",
+                    )
+                };
+                return self.make_decision(
+                    Decision::HitlRequire,
+                    policy_id,
+                    reason,
+                    vec!["profile.collect.t1".to_string()],
+                    message.to_string(),
+                    circuit,
+                );
+            }
+            match req.op.as_str() {
+                "os.exec" | "memshell.exec" if profile.exec_locked => {
+                    return self.make_decision(
+                        Decision::Deny,
+                        "profile_rasp_exec_lock",
+                        "RASP_EXEC_LOCKED",
+                        vec![
+                            "fs.read".to_string(),
+                            "fs.grep".to_string(),
+                            "db.query".to_string(),
+                        ],
+                        "防御画像显示命令执行被 RASP / disable_functions 锁定：改用原生原语"
+                            .to_string(),
+                        circuit,
+                    );
+                }
+                "fs.write" | "fs.delete" | "fs.rename" | "fs.mkdir" | "fs.touch"
+                    if profile.fs_write_locked =>
+                {
+                    return self.make_decision(
+                        Decision::Deny,
+                        "profile_fs_write_lock",
+                        "FS_WRITE_LOCKED",
+                        vec!["fs.read".to_string(), "fs.list".to_string()],
+                        "防御画像显示根文件系统只读或写入被监控：禁止磁盘写原语".to_string(),
+                        circuit,
+                    );
+                }
+                _ => {}
+            }
+            if profile.unknown_defense_detected {
+                return self.make_decision(
+                    Decision::HitlRequire,
+                    "profile_unknown_defense",
+                    "UNKNOWN_DEFENSE_DETECTED",
+                    vec!["profile.collect.t1".to_string()],
+                    "目标检测到无法归类的防御迹象：保守升级为人工审批".to_string(),
+                    circuit,
+                );
+            }
         }
         if circuit == CircuitState::Degraded
             && spec.tier >= RiskTier::L2
@@ -852,6 +955,7 @@ pub struct GatePass {
     pub policy_id: String,
     pub decision: String,
     pub reason_code: String,
+    pub profile_hash: String,
 }
 
 impl GatePass {
@@ -872,6 +976,7 @@ impl GatePass {
             detail: truncate_chars(detail, 400),
             artifacts: "{}".to_string(),
             compensation: "{}".to_string(),
+            defense_profile_hash: self.profile_hash.clone(),
         };
         let _ = crate::ledger::append(state, &draft);
     }
@@ -921,19 +1026,24 @@ fn decision_draft(
     decision: &PolicyDecision,
     phase: &str,
     detail: &str,
+    profile_hash: &str,
 ) -> LedgerDraft {
     LedgerDraft {
         engagement_id: "local".to_string(),
         trace_id: uuid::Uuid::new_v4().simple().to_string(),
         op_id: uuid::Uuid::new_v4().simple().to_string(),
         actor: req.caller.as_str().to_string(),
-        target_instance_id: req.shell_id.clone().unwrap_or_else(|| {
-            if req.target.is_empty() {
-                "local".to_string()
-            } else {
-                req.target.clone()
-            }
-        }),
+        target_instance_id: req
+            .shell_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| {
+                if req.target.is_empty() {
+                    "local".to_string()
+                } else {
+                    req.target.clone()
+                }
+            }),
         op: req.op.clone(),
         params_digest: facts.params_digest.clone(),
         policy_bundle: decision.policy_bundle.clone(),
@@ -944,6 +1054,7 @@ fn decision_draft(
         detail: truncate_chars(detail, 400),
         artifacts: "{}".to_string(),
         compensation: "{}".to_string(),
+        defense_profile_hash: profile_hash.to_string(),
     }
 }
 
@@ -954,8 +1065,9 @@ fn record_decision(
     decision: &PolicyDecision,
     phase: &str,
     detail: &str,
+    profile_hash: &str,
 ) {
-    let draft = decision_draft(req, facts, decision, phase, detail);
+    let draft = decision_draft(req, facts, decision, phase, detail, profile_hash);
     let _ = crate::ledger::append(state, &draft);
 }
 
@@ -965,12 +1077,26 @@ fn record_decision(
 pub fn begin(state: &AppState, req: GateRequest) -> Result<GatePass, String> {
     let engine = &state.policy;
     let facts = normalize_request(&req.params);
-    let mut decision = engine.evaluate(&req, &facts);
+    let profile_ctx = if req.op.starts_with("profile.") {
+        ProfileContext::not_applicable()
+    } else {
+        crate::profile::context_for(state, req.shell_id.as_deref())
+    };
+    let mut decision = engine.evaluate_with_profile(&req, &facts, &profile_ctx);
+    let profile_hash = profile_ctx.profile_hash.clone();
 
     match decision.decision {
         Decision::Deny => {
             let detail = format!("{}（{}）", decision.message, decision.reason_code);
-            record_decision(state, &req, &facts, &decision, "DENIED", &detail);
+            record_decision(
+                state,
+                &req,
+                &facts,
+                &decision,
+                "DENIED",
+                &detail,
+                &profile_hash,
+            );
             return Err(decision.envelope_json());
         }
         Decision::HitlRequire => {
@@ -982,7 +1108,15 @@ pub fn begin(state: &AppState, req: GateRequest) -> Result<GatePass, String> {
                 let approval_id =
                     engine.request_approval(&req.op, &req.target, &facts.params_digest, &summary);
                 let detail = format!("待审批 id={approval_id}；{}", decision.reason_code);
-                record_decision(state, &req, &facts, &decision, "HITL_REQUIRED", &detail);
+                record_decision(
+                    state,
+                    &req,
+                    &facts,
+                    &decision,
+                    "HITL_REQUIRED",
+                    &detail,
+                    &profile_hash,
+                );
                 let mut returned = decision.clone();
                 returned.message = format!("{}（审批 id：{approval_id}）", decision.message);
                 return Err(returned.envelope_json());
@@ -1025,6 +1159,7 @@ pub fn begin(state: &AppState, req: GateRequest) -> Result<GatePass, String> {
         detail,
         artifacts: "{}".to_string(),
         compensation: "{}".to_string(),
+        defense_profile_hash: profile_hash.clone(),
     };
     match crate::ledger::append(state, &draft) {
         Ok(_) => Ok(GatePass {
@@ -1038,6 +1173,7 @@ pub fn begin(state: &AppState, req: GateRequest) -> Result<GatePass, String> {
             policy_id: decision.policy_id,
             decision: decision.decision.as_str().to_string(),
             reason_code: decision.reason_code,
+            profile_hash,
         }),
         Err(error) => Err(format!(
             "策略账本写入失败，已拒绝执行（Fail-Closed）：{error}"

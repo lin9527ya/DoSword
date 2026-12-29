@@ -8,6 +8,7 @@ mod memshell;
 mod native_plugin;
 pub mod playbook;
 pub mod policy;
+mod profile;
 mod protocol;
 mod proxy_chain;
 mod pty;
@@ -441,6 +442,10 @@ pub fn run() {
             commands::policy_resolve_approval,
             commands::ledger_list,
             commands::ledger_verify,
+            commands::policy_set_circuit,
+            commands::profile_get,
+            commands::profile_list,
+            commands::profile_probe,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start DoSword");

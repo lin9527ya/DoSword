@@ -718,6 +718,12 @@ pub async fn probe_shell(shell_id: String, app: AppHandle) -> Result<ProbeResult
             "success",
             &result.message,
         );
+        // P2：探活成功同样刷新 T0 画像
+        if let Err(error) =
+            crate::profile::record_t0(state, &shell.id, &shell.endpoint, &shell.runtime, &result)
+        {
+            eprintln!("[profile] T0 防御画像记录失败：{error}");
+        }
         Ok(result)
     })
     .await
@@ -2147,6 +2153,13 @@ pub fn connect_shell_impl(
                 .record_probe(&shell, "online", "连接成功")
                 .map_err(|error| error.to_string())
         });
+    // P2：用本次探测回包自动落一份 T0 防御画像（纯内存派生，不额外发包）。
+    // 失败不阻塞连接；缺画像的后续 L2/L3 操作会被策略网关收紧为 HITL。
+    if let Err(error) =
+        crate::profile::record_t0(state, &shell.id, &shell.endpoint, &shell.runtime, &probe)
+    {
+        eprintln!("[profile] T0 防御画像记录失败：{error}");
+    }
     audit(
         state,
         &shell.workspace_id,
@@ -2672,11 +2685,40 @@ pub fn with_session<T>(
                     let session = sessions.get_mut(session_id)?;
                     session.state.clone()
                 };
-                f(session.as_ref()).map_err(|error| error.to_string())
+                match f(session.as_ref()) {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        note_status_anomaly(state, session_id, &error);
+                        Err(error.to_string())
+                    }
+                }
             }
             Err(_) => Err(error.to_string()),
         },
-        Err(error) => Err(error.to_string()),
+        Err(error) => {
+            note_status_anomaly(state, session_id, &error);
+            Err(error.to_string())
+        }
+    }
+}
+
+/// P2：异常状态码（403 / 429 / 502）把该目标的防御画像提前置为过期，
+/// 下一次 L2/L3 操作会被策略网关收紧为 HITL，迫使刷新画像后再继续。
+fn note_status_anomaly(state: &AppState, session_id: &str, error: &ProtocolError) {
+    let ProtocolError::HttpStatus(code, _) = error else {
+        return;
+    };
+    if !matches!(*code, 403 | 429 | 502) {
+        return;
+    }
+    let profile_id = state.sessions.lock().ok().and_then(|mut sessions| {
+        sessions
+            .get_mut(session_id)
+            .ok()
+            .map(|session| session.profile_id.clone())
+    });
+    if let Some(profile_id) = profile_id {
+        let _ = crate::profile::mark_anomaly(state, &profile_id, *code);
     }
 }
 
@@ -4177,6 +4219,225 @@ pub async fn mcp_resolve_approval(
         summary: record.summary,
         requested_at: record.requested_at,
     })
+}
+
+// ---------------------------------------------------------------------------
+// P2 防御画像探针
+// ---------------------------------------------------------------------------
+
+/// 把协议原生 read_file / list_dir 适配为画像探针的文本源（零子进程）。
+struct SessionTextSource<'a> {
+    protocol: &'a dyn Protocol,
+    session: &'a dyn SessionState,
+    settings: &'a AppSettings,
+}
+
+impl crate::profile::TargetTextSource for SessionTextSource<'_> {
+    fn read_text(&mut self, path: &str) -> Option<String> {
+        let bytes = self
+            .protocol
+            .read_file(self.session, path, self.settings)
+            .ok()?;
+        let limit = bytes.len().min(crate::profile::MAX_TEXT_BYTES);
+        Some(String::from_utf8_lossy(&bytes[..limit]).into_owned())
+    }
+
+    fn list_dir(&mut self, path: &str) -> Vec<String> {
+        self.protocol
+            .list_dir(self.session, path, self.settings)
+            .map(|listing| {
+                listing
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.name)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// 读取某 Shell 的当前防御画像（无画像返回 null）。
+#[tauri::command]
+pub async fn profile_get(
+    shell_id: String,
+    app: AppHandle,
+) -> Result<Option<serde_json::Value>, String> {
+    blocking(app, move |state| {
+        let stored = state
+            .database
+            .lock()
+            .map_err(|_| "数据库锁异常".to_string())?
+            .defense_profile(&shell_id)
+            .map_err(|error| error.to_string())?;
+        Ok(stored.map(|item| serde_json::to_value(item.view()).unwrap_or(serde_json::Value::Null)))
+    })
+    .await
+}
+
+/// 列出全部已采集的防御画像（按收集时间倒序）。
+#[tauri::command]
+pub async fn profile_list(app: AppHandle) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let profiles = state
+            .database
+            .lock()
+            .map_err(|_| "数据库锁异常".to_string())?
+            .list_defense_profiles()
+            .map_err(|error| error.to_string())?;
+        let views: Vec<crate::profile::ProfileView> =
+            profiles.iter().map(|item| item.view()).collect();
+        serde_json::to_value(views).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+/// 刷新目标防御画像。
+///
+/// - `T0`（默认）：协议探测回包派生，不额外发包；
+/// - `T1`：经协议原生文件读采集 `/proc/self/*` 低敏视图；
+/// - `T2`：主机全景（枚举 `/proc/<pid>/comm`），必须经策略网关审批。
+#[tauri::command]
+pub async fn profile_probe(
+    session_id: String,
+    tier: Option<String>,
+    app: AppHandle,
+) -> Result<crate::profile::ProfileView, String> {
+    blocking(app, move |state| {
+        let tier = match tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            None => crate::profile::ProbeTier::T0,
+            Some(value) => crate::profile::ProbeTier::parse(value)
+                .ok_or_else(|| format!("未知画像层级：{value}（可选 T0 / T1 / T2）"))?,
+        };
+        let ctx = session_ctx(state, &session_id)?;
+        let collected_at = || chrono::Utc::now().to_rfc3339();
+
+        match tier {
+            crate::profile::ProbeTier::T0 => {
+                let probe = ctx
+                    .protocol
+                    .probe(&ctx.shell, &ctx.settings)
+                    .map_err(|error| error.to_string())?;
+                let stored = crate::profile::record_t0(
+                    state,
+                    &ctx.shell.id,
+                    &ctx.shell.endpoint,
+                    &ctx.shell.runtime,
+                    &probe,
+                )?;
+                Ok(stored.view())
+            }
+            crate::profile::ProbeTier::T1 => {
+                let gate = session_gate(
+                    "profile.collect.t1",
+                    policy::Caller::Human,
+                    &ctx,
+                    serde_json::json!({ "tier": "T1" }),
+                );
+                policy::run(state, gate, || {
+                    let probe = ctx
+                        .protocol
+                        .probe(&ctx.shell, &ctx.settings)
+                        .map_err(|error| error.to_string())?;
+                    let snapshot = with_session(state, &session_id, |session| {
+                        let mut source = SessionTextSource {
+                            protocol: ctx.protocol,
+                            session,
+                            settings: &ctx.settings,
+                        };
+                        Ok(crate::profile::collect_t1(&mut source))
+                    })?;
+                    let profile = crate::profile::derive_profile(
+                        &ctx.shell.runtime,
+                        Some(&probe),
+                        Some(&snapshot),
+                        None,
+                        crate::profile::ProbeTier::T1,
+                        collected_at(),
+                    );
+                    let stored = crate::profile::store_profile(
+                        state,
+                        &ctx.shell.id,
+                        &ctx.shell.endpoint,
+                        profile,
+                        crate::profile::DEFAULT_TTL_SECS,
+                    )?;
+                    Ok(stored.view())
+                })
+            }
+            crate::profile::ProbeTier::T2 => {
+                let gate = session_gate(
+                    "profile.collect.t2",
+                    policy::Caller::Human,
+                    &ctx,
+                    serde_json::json!({ "tier": "T2" }),
+                );
+                policy::run(state, gate, || {
+                    let probe = ctx
+                        .protocol
+                        .probe(&ctx.shell, &ctx.settings)
+                        .map_err(|error| error.to_string())?;
+                    let snapshot = with_session(state, &session_id, |session| {
+                        let mut source = SessionTextSource {
+                            protocol: ctx.protocol,
+                            session,
+                            settings: &ctx.settings,
+                        };
+                        Ok(crate::profile::collect_t2(&mut source))
+                    })?;
+                    let profile = crate::profile::derive_profile(
+                        &ctx.shell.runtime,
+                        Some(&probe),
+                        None,
+                        Some(&snapshot),
+                        crate::profile::ProbeTier::T2,
+                        collected_at(),
+                    );
+                    let stored = crate::profile::store_profile(
+                        state,
+                        &ctx.shell.id,
+                        &ctx.shell.endpoint,
+                        profile,
+                        crate::profile::DEFAULT_TTL_SECS,
+                    )?;
+                    Ok(stored.view())
+                })
+            }
+        }
+    })
+    .await
+}
+
+/// 手动切换策略网关熔断状态（解除欺骗分触发的 FROZEN 等）。
+#[tauri::command]
+pub async fn policy_set_circuit(
+    circuit: String,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    let state = app.state::<AppState>();
+    let parsed = match circuit.trim().to_ascii_uppercase().as_str() {
+        "NORMAL" => policy::CircuitState::Normal,
+        "DEGRADED" => policy::CircuitState::Degraded,
+        "FROZEN" => policy::CircuitState::Frozen,
+        other => {
+            return Err(format!(
+                "未知熔断状态：{other}（可选 NORMAL / DEGRADED / FROZEN）"
+            ));
+        }
+    };
+    state.policy.set_circuit(parsed);
+    audit(
+        &state,
+        "system",
+        None,
+        "policy.circuit",
+        "success",
+        &format!("熔断状态切换：{}", circuit.trim().to_ascii_uppercase()),
+    );
+    Ok(serde_json::json!({ "circuitState": parsed }))
 }
 
 // ---------------------------------------------------------------------------

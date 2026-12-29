@@ -48,6 +48,8 @@ pub struct LedgerEntry {
     pub detail: String,
     pub artifacts: String,
     pub compensation: String,
+    /// 本次操作依据的防御画像哈希（无画像时为空串）。
+    pub defense_profile_hash: String,
 }
 
 /// 写入账本所需字段（seq / prev_hash / entry_hash / timestamp 由存储层补）。
@@ -69,6 +71,8 @@ pub struct LedgerDraft {
     pub detail: String,
     pub artifacts: String,
     pub compensation: String,
+    /// 本次操作依据的防御画像哈希（无画像时为空串）。
+    pub defense_profile_hash: String,
 }
 
 /// 参与哈希的固定字段顺序（字段顺序即序列化顺序，不能随意调整）。
@@ -91,6 +95,13 @@ struct HashBody<'a> {
     detail: &'a str,
     artifacts: &'a str,
     compensation: &'a str,
+    /// 空串时跳过序列化：P1 写入的旧记录（迁移后该列为 ''）哈希不变。
+    #[serde(skip_serializing_if = "str_is_empty")]
+    defense_profile_hash: &'a str,
+}
+
+fn str_is_empty(value: &&str) -> bool {
+    value.is_empty()
 }
 
 fn hash_body(prev_hash: &str, seq: i64, timestamp: &str, draft: &LedgerDraft) -> String {
@@ -112,6 +123,7 @@ fn hash_body(prev_hash: &str, seq: i64, timestamp: &str, draft: &LedgerDraft) ->
         detail: &draft.detail,
         artifacts: &draft.artifacts,
         compensation: &draft.compensation,
+        defense_profile_hash: &draft.defense_profile_hash,
     };
     let json = serde_json::to_string(&body).expect("账本哈希体序列化");
     let mut hasher = Sha256::new();
@@ -139,6 +151,7 @@ pub fn recompute_entry_hash(entry: &LedgerEntry) -> String {
         detail: entry.detail.clone(),
         artifacts: entry.artifacts.clone(),
         compensation: entry.compensation.clone(),
+        defense_profile_hash: entry.defense_profile_hash.clone(),
     };
     hash_body(&entry.prev_hash, entry.seq, &entry.timestamp, &draft)
 }
@@ -268,6 +281,7 @@ pub fn reconcile_in_doubt(state: &AppState) -> Result<usize, String> {
             detail: "进程中断：PENDING 未见终态，自动标记 IN_DOUBT".to_string(),
             artifacts: "{}".to_string(),
             compensation: "{}".to_string(),
+            defense_profile_hash: entry.defense_profile_hash.clone(),
         };
         append(state, &draft)?;
         marked += 1;
@@ -297,6 +311,7 @@ mod tests {
             detail: "id".into(),
             artifacts: "{}".into(),
             compensation: "{}".into(),
+            defense_profile_hash: String::new(),
         }
     }
 

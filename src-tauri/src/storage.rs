@@ -53,6 +53,22 @@ fn map_ledger_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::ledger::
         detail: row.get(16)?,
         artifacts: row.get(17)?,
         compensation: row.get(18)?,
+        defense_profile_hash: row.get(19)?,
+    })
+}
+
+fn map_defense_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::profile::StoredProfile> {
+    let profile_json: String = row.get(2)?;
+    let profile: crate::profile::DefenseProfile = serde_json::from_str(&profile_json)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    Ok(crate::profile::StoredProfile {
+        target_instance_id: row.get(0)?,
+        endpoint: row.get(1)?,
+        profile,
+        profile_hash: row.get(3)?,
+        ttl_sec: row.get::<_, i64>(4)? as u64,
+        collected_at: row.get(5)?,
+        expires_at: row.get(6)?,
     })
 }
 
@@ -175,6 +191,18 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX idx_ledger_op_id ON ledger_entries(op_id);
      CREATE INDEX idx_ledger_phase ON ledger_entries(phase);
      CREATE INDEX idx_ledger_created ON ledger_entries(timestamp);",
+    // v10：P2 防御画像（按 Shell 存储，带 TTL 与哈希）+ 账本记录所依据的画像哈希。
+    "CREATE TABLE defense_profiles (
+       target_instance_id TEXT PRIMARY KEY,
+       endpoint TEXT NOT NULL DEFAULT '',
+       profile_json TEXT NOT NULL,
+       profile_hash TEXT NOT NULL,
+       ttl_sec INTEGER NOT NULL,
+       collected_at TEXT NOT NULL,
+       expires_at TEXT NOT NULL
+     );
+     CREATE INDEX idx_defense_profiles_expires ON defense_profiles(expires_at);
+     ALTER TABLE ledger_entries ADD COLUMN defense_profile_hash TEXT NOT NULL DEFAULT '';",
 ];
 
 const SETTINGS_KEY: &str = "app";
@@ -1039,8 +1067,8 @@ impl Database {
             "INSERT INTO ledger_entries (
                 seq, prev_hash, entry_hash, timestamp, engagement_id, trace_id, op_id, actor,
                 target_instance_id, op, params_digest, policy_bundle, policy_id, decision,
-                reason_code, phase, detail, artifacts, compensation
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                reason_code, phase, detail, artifacts, compensation, defense_profile_hash
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 seq,
                 prev_hash,
@@ -1060,7 +1088,8 @@ impl Database {
                 draft.phase,
                 draft.detail,
                 draft.artifacts,
-                draft.compensation
+                draft.compensation,
+                draft.defense_profile_hash
             ],
         )?;
         transaction.commit()?;
@@ -1084,6 +1113,7 @@ impl Database {
             detail: draft.detail.clone(),
             artifacts: draft.artifacts.clone(),
             compensation: draft.compensation.clone(),
+            defense_profile_hash: draft.defense_profile_hash.clone(),
         })
     }
 
@@ -1092,7 +1122,7 @@ impl Database {
         let mut statement = self.connection.prepare(
             "SELECT seq, prev_hash, entry_hash, timestamp, engagement_id, trace_id, op_id, actor,
                     target_instance_id, op, params_digest, policy_bundle, policy_id, decision,
-                    reason_code, phase, detail, artifacts, compensation
+                    reason_code, phase, detail, artifacts, compensation, defense_profile_hash
              FROM ledger_entries ORDER BY seq ASC",
         )?;
         let rows = statement
@@ -1110,11 +1140,88 @@ impl Database {
         let mut statement = self.connection.prepare(&format!(
             "SELECT seq, prev_hash, entry_hash, timestamp, engagement_id, trace_id, op_id, actor,
                     target_instance_id, op, params_digest, policy_bundle, policy_id, decision,
-                    reason_code, phase, detail, artifacts, compensation
+                    reason_code, phase, detail, artifacts, compensation, defense_profile_hash
              FROM ledger_entries ORDER BY seq DESC LIMIT {limit}"
         ))?;
         let rows = statement
             .query_map([], map_ledger_entry)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // --- P2 防御画像 ---
+
+    /// 写入或覆盖某目标的防御画像（按 target_instance_id 唯一）。
+    pub fn upsert_defense_profile(
+        &self,
+        stored: &crate::profile::StoredProfile,
+    ) -> rusqlite::Result<()> {
+        let profile_json = serde_json::to_string(&stored.profile)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.connection.execute(
+            "INSERT INTO defense_profiles (
+                target_instance_id, endpoint, profile_json, profile_hash, ttl_sec,
+                collected_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(target_instance_id) DO UPDATE SET
+                endpoint = excluded.endpoint,
+                profile_json = excluded.profile_json,
+                profile_hash = excluded.profile_hash,
+                ttl_sec = excluded.ttl_sec,
+                collected_at = excluded.collected_at,
+                expires_at = excluded.expires_at",
+            params![
+                stored.target_instance_id,
+                stored.endpoint,
+                profile_json,
+                stored.profile_hash,
+                stored.ttl_sec as i64,
+                stored.collected_at,
+                stored.expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 读取某目标的防御画像。
+    pub fn defense_profile(
+        &self,
+        target_instance_id: &str,
+    ) -> rusqlite::Result<Option<crate::profile::StoredProfile>> {
+        self.connection
+            .query_row(
+                "SELECT target_instance_id, endpoint, profile_json, profile_hash, ttl_sec,
+                        collected_at, expires_at
+                 FROM defense_profiles WHERE target_instance_id = ?1",
+                [target_instance_id],
+                map_defense_profile,
+            )
+            .optional()
+    }
+
+    /// 把某目标的防御画像提前置为过期（异常反馈触发复探）。
+    /// 返回被更新的行数（0 表示没有画像或已过期）。
+    pub fn expire_defense_profile(
+        &self,
+        target_instance_id: &str,
+        now_rfc3339: &str,
+    ) -> rusqlite::Result<usize> {
+        self.connection.execute(
+            "UPDATE defense_profiles SET expires_at = ?2
+             WHERE target_instance_id = ?1 AND expires_at > ?2",
+            params![target_instance_id, now_rfc3339],
+        )
+    }
+
+    /// 列出全部防御画像（按收集时间倒序）。
+    pub fn list_defense_profiles(&self) -> rusqlite::Result<Vec<crate::profile::StoredProfile>> {
+        let mut statement = self.connection.prepare(
+            "SELECT target_instance_id, endpoint, profile_json, profile_hash, ttl_sec,
+                    collected_at, expires_at
+             FROM defense_profiles ORDER BY collected_at DESC",
+        )?;
+        let rows = statement
+            .query_map([], map_defense_profile)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

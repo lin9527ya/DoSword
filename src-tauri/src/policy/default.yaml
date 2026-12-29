@@ -49,3 +49,13 @@ rules:
     reason_code: SENSITIVE_TRIPWIRE_PATH
     safe_alternatives: ["fs.read", "app.config_read"]
     message: "目标路径属于敏感 Tripwire 路径：需要人工审批后执行"
+
+  - id: hitl_t2_host_probe
+    priority: 80
+    when:
+      op: "profile.collect.t2"
+    action: HITL_REQUIRE
+    risk_tier: L3
+    reason_code: T2_HOST_PROBE_REQUIRES_APPROVAL
+    safe_alternatives: ["profile.collect.t1", "fs.read"]
+    message: "T2 主机全景探测噪声较高：需要人工审批后执行"

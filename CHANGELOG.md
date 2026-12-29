@@ -7,6 +7,37 @@
 
 ## [未发布]
 
+### 新增（P2 防御画像探针，2026-12-29）
+
+- **防御画像模块**（`src-tauri/src/profile/`，schema v1，canonical JSON + SHA-256 哈希，默认 TTL 600 秒）：
+  - **T0**：连接 / 探活成功时由协议探测回包自动派生（纯内存，不额外发包）——识别 PHP 扩展级
+    RASP、`disable_functions` 全禁执行函数、Java agent / LD_PRELOAD 选项线索；
+  - **T1**：显式刷新时经协议原生 `read_file` 读取 `/proc/self/{maps,status,cgroup,mountinfo,environ}`
+    （单文件预算 256 KiB），识别 RASP/EDR 库、只读根、Seccomp、容器、LD_PRELOAD；
+    原始文本只在派生时存在，不落库；
+  - **T2**：主机全景（列 `/proc` 最多 32 个进程的 `comm` 匹配 EDR 进程名），默认策略包
+    `hitl_t2_host_probe` 规则强制人工审批后执行；
+  - 蜜罐 / 欺骗信号打分：canary token 域 +50、honeypot/canary/decoy 等标记 +30（封顶 100）；
+    `deception_score >= 65` 立即把策略网关置为全局 `FROZEN`；
+  - 全模块零子进程（测试断言源码不含进程派生调用）。
+- **策略网关消费画像**（`policy::evaluate_with_profile`）：
+  - 画像缺失 / TTL 过期 → L2/L3 操作收紧为 `HITL_REQUIRE`
+    （`DEFENSE_PROFILE_UNKNOWN` / `DEFENSE_PROFILE_EXPIRED`）；
+  - RASP / 执行被钩住 → 拒绝 `os.exec` / `memshell.exec`（`RASP_EXEC_LOCKED`，给出安全替代原语）；
+  - 只读根 / FIM → 拒绝磁盘写原语（`FS_WRITE_LOCKED`）；
+  - 未知防御迹象（未归类的 `LD_PRELOAD` / `-javaagent`）→ 升级为 `HITL_REQUIRE`
+    （`UNKNOWN_DEFENSE_DETECTED`）；
+  - 蜜罐高分 → `SUSPECTED_HONEYPOT_OR_IPI` 并全局冻结。
+- **异常反馈触发复探**：协议返回 403 / 429 / 502 时自动把该目标画像置为过期并写账本
+  `profile.anomaly`；下一次高危操作必须刷新画像或人工审批。
+- **账本**：迁移 v10 增加 `defense_profiles` 表与 `ledger_entries.defense_profile_hash` 列；
+  画像刷新写 `profile.refresh` 账本记录（含画像哈希）；P1 旧记录的哈希保持不变（空哈希字段跳过序列化）。
+- **命令**：`profile_probe`（T0/T1/T2）、`profile_get`、`profile_list`、`policy_set_circuit`。
+- 测试：T0/T1/T2 派生与 fixture 采集、蜜罐冻结、TTL 收紧、RASP / 只读锁、未知防御升级、
+  异常置旧、账本哈希链；后端 227 项单测通过。
+- 说明：FIM 专项识别与延迟基线突变检测尚未实现（分别留给后续阶段）。
+
+
 ### 新增（P1 策略网关与哈希链账本，2026-12-29）
 
 - **确定性 OPSEC 策略网关**（`src-tauri/src/policy/`，默认包 `policy/default.yaml`）：
