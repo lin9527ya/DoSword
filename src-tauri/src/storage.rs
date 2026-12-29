@@ -72,6 +72,20 @@ fn map_defense_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<crate::profi
     })
 }
 
+fn map_traffic_profile(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<crate::mimicry::StoredTrafficProfile> {
+    let profile_json: String = row.get(1)?;
+    let profile: crate::mimicry::TrafficProfile = serde_json::from_str(&profile_json)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    Ok(crate::mimicry::StoredTrafficProfile {
+        shell_id: row.get(0)?,
+        profile,
+        profile_hash: row.get(2)?,
+        imported_at: row.get(3)?,
+    })
+}
+
 /// 迁移脚本：`MIGRATIONS[i]` 把数据库从 user_version i 升级到 i+1。
 /// 新增迁移时**追加**到数组末尾，不要修改已发布的条目。
 const MIGRATIONS: &[&str] = &[
@@ -226,6 +240,15 @@ const MIGRATIONS: &[&str] = &[
        error TEXT
      );
      CREATE INDEX idx_jobs_status ON op_jobs(status);",
+    // v12：P4 信道拟态流量画像（按 Shell 存储 HAR / OpenAPI 编译结果）。
+    "CREATE TABLE traffic_profiles (
+       shell_id TEXT PRIMARY KEY,
+       source TEXT NOT NULL,
+       profile_json TEXT NOT NULL,
+       profile_hash TEXT NOT NULL,
+       imported_at TEXT NOT NULL
+     );
+     CREATE INDEX idx_traffic_profiles_source ON traffic_profiles(source);",
 ];
 
 const SETTINGS_KEY: &str = "app";
@@ -1375,6 +1398,68 @@ impl Database {
              WHERE status IN ('queued', 'running')",
             [now],
         )
+    }
+
+    // --- P4 信道拟态流量画像 ---
+
+    pub fn upsert_traffic_profile(
+        &self,
+        stored: &crate::mimicry::StoredTrafficProfile,
+    ) -> rusqlite::Result<()> {
+        let profile_json = serde_json::to_string(&stored.profile)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.connection.execute(
+            "INSERT INTO traffic_profiles (shell_id, source, profile_json, profile_hash, imported_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(shell_id) DO UPDATE SET
+                source = excluded.source,
+                profile_json = excluded.profile_json,
+                profile_hash = excluded.profile_hash,
+                imported_at = excluded.imported_at",
+            params![
+                stored.shell_id,
+                stored.profile.source,
+                profile_json,
+                stored.profile_hash,
+                stored.imported_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn traffic_profile(
+        &self,
+        shell_id: &str,
+    ) -> rusqlite::Result<Option<crate::mimicry::StoredTrafficProfile>> {
+        self.connection
+            .query_row(
+                "SELECT shell_id, profile_json, profile_hash, imported_at
+                 FROM traffic_profiles WHERE shell_id = ?1",
+                [shell_id],
+                map_traffic_profile,
+            )
+            .optional()
+    }
+
+    pub fn list_traffic_profiles(
+        &self,
+    ) -> rusqlite::Result<Vec<crate::mimicry::StoredTrafficProfile>> {
+        let mut statement = self.connection.prepare(
+            "SELECT shell_id, profile_json, profile_hash, imported_at
+             FROM traffic_profiles ORDER BY imported_at DESC, shell_id ASC",
+        )?;
+        let rows = statement
+            .query_map([], map_traffic_profile)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_traffic_profile(&self, shell_id: &str) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "DELETE FROM traffic_profiles WHERE shell_id = ?1",
+            [shell_id],
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]

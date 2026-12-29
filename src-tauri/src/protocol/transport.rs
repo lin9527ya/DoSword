@@ -29,6 +29,103 @@ pub fn build_client(settings: &AppSettings) -> Client {
     builder.build().expect("构建 HTTP 客户端失败")
 }
 
+/// 一次传输层请求（与具体 HTTP 栈解耦）。
+#[derive(Debug, Clone)]
+pub struct TransportRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransportResponse {
+    pub status: u16,
+    /// 响应头（预留给后续指纹 / 报文调试；当前内存马通道只读 body）。
+    #[allow(dead_code)]
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// 传输层抽象：P4 的收口点。接入浏览器级 TLS/HTTP2 指纹栈时只需实现该 trait，
+/// 协议层与命令层不必感知底层是 reqwest 还是其他栈。
+pub trait HttpTransport: Send + Sync {
+    fn execute(&self, request: &TransportRequest) -> Result<TransportResponse, String>;
+}
+
+/// 当前默认实现：reqwest blocking（rustls）。
+pub struct ReqwestTransport {
+    client: Client,
+}
+
+impl ReqwestTransport {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            client: build_client(settings),
+        }
+    }
+}
+
+impl HttpTransport for ReqwestTransport {
+    fn execute(&self, request: &TransportRequest) -> Result<TransportResponse, String> {
+        let method = reqwest::Method::from_bytes(request.method.as_bytes())
+            .map_err(|_| format!("不支持的请求方法：{}", request.method))?;
+        let mut builder = self.client.request(method, &request.url);
+        if let Some(timeout) = request.timeout_secs {
+            builder = builder.timeout(Duration::from_secs(timeout.max(1)));
+        }
+        for (name, value) in &request.headers {
+            if !name.trim().is_empty() {
+                builder = builder.header(name.trim(), value);
+            }
+        }
+        if let Some(body) = &request.body {
+            builder = builder.body(body.clone());
+        }
+        let response = builder
+            .send()
+            .map_err(|error| format!("请求失败：{error}"))?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().unwrap_or("?").to_string(),
+                )
+            })
+            .collect();
+        let body = response
+            .bytes()
+            .map_err(|error| format!("读取响应失败：{error}"))?
+            .to_vec();
+        Ok(TransportResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+/// 用指定传输实现发一次请求（测试可注入假实现，验证替换点）。
+pub fn send_with(
+    transport: &dyn HttpTransport,
+    request: &TransportRequest,
+) -> Result<TransportResponse, String> {
+    transport.execute(request)
+}
+
+/// 用当前默认传输栈（reqwest）发一次请求。
+pub fn send(
+    settings: &AppSettings,
+    request: &TransportRequest,
+) -> Result<TransportResponse, String> {
+    let transport = ReqwestTransport::from_settings(settings);
+    send_with(&transport, request)
+}
+
 /// 快速表单转义（P2）：base64 载荷只需转义 + 与 =；密码等短值额外转义 & 与 %。
 ///
 /// `%` 必须转义为 `%25`：PHP 表单解析会做百分号解码，密码含 `%41` 时
@@ -197,6 +294,46 @@ mod tests {
         let b64 = form_escape("QUJD+RA==/x");
         assert_eq!(b64, "QUJD%2BRA%3D%3D/x");
         assert!(!b64.contains('%') || b64.matches("%2B").count() == 1);
+    }
+
+    struct FakeTransport {
+        response: TransportResponse,
+    }
+
+    impl HttpTransport for FakeTransport {
+        fn execute(&self, request: &TransportRequest) -> Result<TransportResponse, String> {
+            if request.url == "https://fail.invalid" {
+                return Err("boom".to_string());
+            }
+            Ok(self.response.clone())
+        }
+    }
+
+    /// 传输 trait 可被替换（未来指纹栈的接入点）。
+    #[test]
+    fn transport_trait_is_swappable() {
+        let transport = FakeTransport {
+            response: TransportResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: b"{\"ok\":true}".to_vec(),
+            },
+        };
+        let request = TransportRequest {
+            method: "POST".into(),
+            url: "https://example.com/api".into(),
+            headers: vec![("x-test".into(), "1".into())],
+            body: Some(b"{}".to_vec()),
+            timeout_secs: Some(5),
+        };
+        let response = send_with(&transport, &request).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"{\"ok\":true}");
+        let failing = TransportRequest {
+            url: "https://fail.invalid".into(),
+            ..request
+        };
+        assert_eq!(send_with(&transport, &failing).unwrap_err(), "boom");
     }
 
     /// 回归：`read_limited` 读上限 +1 字节，调用方据此识别超限。

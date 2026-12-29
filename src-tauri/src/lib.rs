@@ -5,6 +5,7 @@ mod ledger;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod memshell;
+pub mod mimicry;
 mod native_plugin;
 pub mod ops;
 pub mod playbook;
@@ -453,6 +454,13 @@ pub fn run() {
             commands::profile_list,
             commands::profile_probe,
             commands::op_invoke,
+            commands::mimicry_import_har,
+            commands::mimicry_import_openapi,
+            commands::mimicry_get,
+            commands::mimicry_list,
+            commands::mimicry_remove,
+            commands::mimicry_plan,
+            commands::mimicry_fingerprint_status,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start DoSword");

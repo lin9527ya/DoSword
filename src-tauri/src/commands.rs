@@ -4222,6 +4222,103 @@ pub async fn mcp_resolve_approval(
 }
 
 // ---------------------------------------------------------------------------
+// P4 信道拟态：流量画像导入 / 查询 / 节拍分片计划 / 指纹能力报告
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn mimicry_import_har(
+    shell_id: String,
+    content: String,
+    app: AppHandle,
+) -> Result<crate::mimicry::TrafficProfileView, String> {
+    blocking(app, move |state| {
+        Ok(crate::mimicry::import_har(state, &shell_id, &content)?.view())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn mimicry_import_openapi(
+    shell_id: String,
+    content: String,
+    app: AppHandle,
+) -> Result<crate::mimicry::TrafficProfileView, String> {
+    blocking(app, move |state| {
+        Ok(crate::mimicry::import_openapi(state, &shell_id, &content)?.view())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn mimicry_get(
+    shell_id: String,
+    app: AppHandle,
+) -> Result<Option<serde_json::Value>, String> {
+    blocking(app, move |state| {
+        let stored = crate::mimicry::get_profile(state, &shell_id)?;
+        Ok(stored.map(|item| serde_json::to_value(item.view()).unwrap_or(serde_json::Value::Null)))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn mimicry_list(app: AppHandle) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let profiles = crate::mimicry::list_profiles(state)?;
+        let views: Vec<crate::mimicry::TrafficProfileView> =
+            profiles.iter().map(|item| item.view()).collect();
+        serde_json::to_value(views).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn mimicry_remove(shell_id: String, app: AppHandle) -> Result<(), String> {
+    blocking(app, move |state| {
+        crate::mimicry::remove_profile(state, &shell_id)
+    })
+    .await
+}
+
+/// 按已导入的流量画像生成一次发送计划（抖动延迟 / 加权路由 / 自适应分片）。
+#[tauri::command]
+pub async fn mimicry_plan(
+    shell_id: String,
+    body_size: Option<u64>,
+    seed: Option<u64>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let stored = crate::mimicry::get_profile(state, &shell_id)?
+            .ok_or_else(|| format!("该 Shell 尚未导入流量画像：{shell_id}"))?;
+        let config = crate::mimicry::shape::ShapeConfig::for_profile(
+            &stored.profile,
+            seed.unwrap_or(0x5EED),
+        );
+        let plan = crate::mimicry::shape::plan_for_profile(
+            &stored.profile,
+            body_size.unwrap_or(0),
+            &config,
+        );
+        Ok(serde_json::json!({
+            "shellId": shell_id,
+            "profileHash": stored.profile_hash,
+            "jitterMode": config.jitter_mode,
+            "jitterMinMs": config.jitter_min_ms,
+            "jitterMaxMs": config.jitter_max_ms,
+            "plan": plan,
+        }))
+    })
+    .await
+}
+
+/// 当前传输栈的指纹能力报告（P4 spike 结论与候选栈）。
+#[tauri::command]
+pub fn mimicry_fingerprint_status() -> serde_json::Value {
+    serde_json::to_value(crate::mimicry::fingerprint::status()).unwrap_or(serde_json::Value::Null)
+}
+
+// ---------------------------------------------------------------------------
 // P3 强类型原语统一入口（ops::invoke / 异步任务票据）
 // ---------------------------------------------------------------------------
 

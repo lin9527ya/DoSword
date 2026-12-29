@@ -50,25 +50,29 @@ pub fn http_op(
     op: &str,
     cmd: Option<&str>,
 ) -> Result<String, String> {
-    let client = crate::protocol::transport::build_client(settings);
-    let mut request = client
-        .post(url)
-        .header(OP_HEADER, op)
-        .header(TOKEN_HEADER, token);
+    let mut headers = vec![
+        (OP_HEADER.to_string(), op.to_string()),
+        (TOKEN_HEADER.to_string(), token.to_string()),
+    ];
     if let Some(cmd) = cmd {
         let encoded = base64::engine::general_purpose::STANDARD.encode(cmd.as_bytes());
-        request = request.header(CMD_HEADER, encoded);
+        headers.push((CMD_HEADER.to_string(), encoded));
     }
-    let response = request
-        .send()
-        .map_err(|error| format!("请求失败：{error}"))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .map_err(|error| format!("读取响应失败：{error}"))?;
-    if !status.is_success() {
+    let response = crate::protocol::transport::send(
+        settings,
+        &crate::protocol::transport::TransportRequest {
+            method: "POST".to_string(),
+            url: url.to_string(),
+            headers,
+            body: Some(Vec::new()),
+            timeout_secs: None,
+        },
+    )?;
+    let body = String::from_utf8_lossy(&response.body).into_owned();
+    if !(200..300).contains(&response.status) {
         return Err(format!(
-            "HTTP {status}：{}",
+            "HTTP {}：{}",
+            response.status,
             body.chars().take(200).collect::<String>()
         ));
     }

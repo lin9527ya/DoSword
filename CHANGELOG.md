@@ -7,6 +7,35 @@
 
 ## [未发布]
 
+### 新增（P4 信道拟态 Spike，2026-12-29）
+
+- **传输抽象**（`protocol/transport.rs`）：`HttpTransport` / `TransportRequest` /
+  `TransportResponse`、`ReqwestTransport`（当前栈）、`send` / `send_with`；
+  内存马 HTTP 通道改走该 trait，为后续接入指纹栈留出唯一替换点。
+- **流量画像编译器**（`src-tauri/src/mimicry/`）：
+  - HAR → `TrafficProfile`：路由（数字/UUID/长 hex 段折叠为 `{id}`）、
+    Header 名顺序（按平均位置）、安全白名单 Header 常见值、Content-Type、
+    请求/响应体积分布与 HAR 耗时分布；Cookie / Authorization 等值永不入库；
+  - OpenAPI 3 / Swagger 2（JSON / YAML）→ 路由白名单与 Content-Type；
+  - 画像带 schema 版本、canonical JSON SHA-256 哈希，存 `traffic_profiles`
+    （迁移 v12，按 Shell 唯一）。
+- **节拍与分片计划**（`mimicry/shape.rs`）：确定性 xorshift64* 抖动
+  （`uniform` / `poisson`，界内可复现）、按权重路由轮转、按画像 p95 自适应分片
+  （512 B–64 KiB）；`chunk_plan` 经 300 轮随机总长/块长覆盖性与连续性测试。
+- **指纹基线与能力报告**（`mimicry/fingerprint.rs`）：Chrome HTTP/2 SETTINGS、
+  伪头部顺序、Header 顺序与 TLS 基线规格；当前 `reqwest + rustls` 栈如实标注
+  `ja3Ja4Control=false / http2SettingsControl=false / http3=false / parityVerified=false`，
+  并列出候选栈（`wreq`、`impit`、`boring+h2+quinn`）。
+- **新命令**：`mimicry_import_har`、`mimicry_import_openapi`、`mimicry_get`、
+  `mimicry_list`、`mimicry_remove`、`mimicry_plan`、`mimicry_fingerprint_status`。
+- **P4 spike 报告**：`docs/14-P4-信道拟态与纯Rust指纹可行性.md`。
+- 测试：HAR/OpenAPI 解析、敏感 Header 值不落画像、抖动界内与确定性、加权路由
+  分布、分片随机 fuzz、画像存储往返、传输 trait 可替换；后端 260 项单测通过。
+- 说明：**JA3/JA4、HTTP/2 帧序与 HTTP/3 尚未达标**（需要 BoringSSL 构建链，
+  本机缺 `cmake`/`ninja` 未验证 `wreq`）；按 docs/13 §1.1 暂不触发 Go 复评。
+  报文 Schema / 熵与分布阈值预检留待 P4 第二阶段。
+
+
 ### 新增（P3 强类型原语层，2026-12-29）
 
 - **统一原语入口**（`src-tauri/src/ops/`，Tauri 命令 `op_invoke`）：
