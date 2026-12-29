@@ -6,6 +6,9 @@ description = "面向授权安全测试的 WebShell 管理客户端（Tauri 桌�
 authors.workspace = true
 repository.workspace = true
 edition.workspace = true
+# 同一包内有 dosword（桌面端默认入口）与 dosword-cli 两个 bin；
+# 不指定 default-run 时 `cargo run`（tauri dev 的 DevCommand）会因歧义失败。
+default-run = "dosword"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

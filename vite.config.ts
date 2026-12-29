@@ -40,7 +40,9 @@ export default defineConfig(async () => ({
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
+    // 显式绑定 IPv4 回环：默认 localhost 在部分系统只监听 [::1]，
+    // WebKitGTK 若优先解析 127.0.0.1 会报 "Could not connect to localhost: Connection refused"。
+    host: host || "127.0.0.1",
     hmr: host
       ? {
           protocol: "ws",
