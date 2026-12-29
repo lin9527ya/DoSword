@@ -56,4 +56,5 @@ cbc = { version = "0.1", features = ["block-padding", "alloc"] }
 crc32fast = "1.4"
 flate2 = "1"
 lru = "0.19"
+regex = "1"
 parking_lot = "0.12"

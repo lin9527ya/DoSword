@@ -6,6 +6,7 @@ mod ledger;
 mod mcp;
 mod memshell;
 mod native_plugin;
+pub mod ops;
 pub mod playbook;
 pub mod policy;
 mod profile;
@@ -64,6 +65,8 @@ pub struct AppState {
     settings_override: Mutex<Option<dosword_sdk::domain::AppSettings>>,
     /// P1 确定性策略网关（规则 + 审批队列 + 噪声预算 + 熔断状态）。
     policy: policy::PolicyEngine,
+    /// P3 异步任务取消旗标注册表（进程内）。
+    jobs: ops::jobs::JobRegistry,
 }
 
 /// W4 断点续传：上传检查点。
@@ -298,9 +301,12 @@ pub fn build_app_state(
         download_checkpoints: Mutex::new(std::collections::HashMap::new()),
         settings_override: Mutex::new(None),
         policy: policy::PolicyEngine::new(),
+        jobs: ops::jobs::JobRegistry::new(),
     };
-    // 启动对账：上次进程中断遗留的 PENDING 记录追加 IN_DOUBT 标记。
+    // 启动对账：上次进程中断遗留的 PENDING 记录追加 IN_DOUBT 标记；
+    // queued/running 任务标记为 interrupted。
     let _ = ledger::reconcile_in_doubt(&state);
+    let _ = ops::jobs::reconcile_interrupted(&state);
     state
 }
 
@@ -446,6 +452,7 @@ pub fn run() {
             commands::profile_get,
             commands::profile_list,
             commands::profile_probe,
+            commands::op_invoke,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start DoSword");

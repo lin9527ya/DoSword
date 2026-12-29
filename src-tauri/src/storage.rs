@@ -203,6 +203,29 @@ const MIGRATIONS: &[&str] = &[
      );
      CREATE INDEX idx_defense_profiles_expires ON defense_profiles(expires_at);
      ALTER TABLE ledger_entries ADD COLUMN defense_profile_hash TEXT NOT NULL DEFAULT '';",
+    // v11：P3 旁路工件库（大结果只回句柄）与异步任务票据。
+    "CREATE TABLE spill_artifacts (
+       id TEXT PRIMARY KEY,
+       created_at TEXT NOT NULL,
+       media_type TEXT NOT NULL,
+       sha256 TEXT NOT NULL,
+       size_bytes INTEGER NOT NULL,
+       preview TEXT NOT NULL,
+       content BLOB NOT NULL
+     );
+     CREATE INDEX idx_spill_created ON spill_artifacts(created_at);
+     CREATE TABLE op_jobs (
+       id TEXT PRIMARY KEY,
+       op TEXT NOT NULL,
+       params_digest TEXT NOT NULL,
+       status TEXT NOT NULL,
+       created_at TEXT NOT NULL,
+       started_at TEXT,
+       finished_at TEXT,
+       result_json TEXT,
+       error TEXT
+     );
+     CREATE INDEX idx_jobs_status ON op_jobs(status);",
 ];
 
 const SETTINGS_KEY: &str = "app";
@@ -1224,6 +1247,134 @@ impl Database {
             .query_map([], map_defense_profile)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    // --- P3 旁路工件 / 异步任务 ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_spill_artifact(
+        &self,
+        id: &str,
+        created_at: &str,
+        media_type: &str,
+        sha256: &str,
+        size_bytes: u64,
+        preview: &str,
+        content: &[u8],
+    ) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "INSERT INTO spill_artifacts
+                (id, created_at, media_type, sha256, size_bytes, preview, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                created_at,
+                media_type,
+                sha256,
+                size_bytes as i64,
+                preview,
+                content
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_spill_artifact(
+        &self,
+        id: &str,
+    ) -> rusqlite::Result<Option<crate::ops::spill::StoredArtifact>> {
+        self.connection
+            .query_row(
+                "SELECT id, media_type, sha256, size_bytes, preview, created_at, content
+                 FROM spill_artifacts WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(crate::ops::spill::StoredArtifact {
+                        id: row.get(0)?,
+                        media_type: row.get(1)?,
+                        sha256: row.get(2)?,
+                        size_bytes: row.get::<_, i64>(3)? as u64,
+                        preview: row.get(4)?,
+                        created_at: row.get(5)?,
+                        content: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn insert_op_job(
+        &self,
+        id: &str,
+        op: &str,
+        params_digest: &str,
+        status: &str,
+        created_at: &str,
+    ) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "INSERT INTO op_jobs (id, op, params_digest, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, op, params_digest, status, created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn start_op_job(&self, id: &str, started_at: &str) -> rusqlite::Result<usize> {
+        self.connection.execute(
+            "UPDATE op_jobs SET status = 'running', started_at = ?2
+             WHERE id = ?1 AND status = 'queued'",
+            params![id, started_at],
+        )
+    }
+
+    pub fn finish_op_job(
+        &self,
+        id: &str,
+        status: &str,
+        finished_at: &str,
+        result_json: Option<&str>,
+        error: Option<&str>,
+    ) -> rusqlite::Result<usize> {
+        self.connection.execute(
+            "UPDATE op_jobs SET status = ?2, finished_at = ?3, result_json = ?4, error = ?5
+             WHERE id = ?1",
+            params![id, status, finished_at, result_json, error],
+        )
+    }
+
+    pub fn get_op_job(&self, id: &str) -> rusqlite::Result<Option<crate::ops::jobs::OpJob>> {
+        self.connection
+            .query_row(
+                "SELECT id, op, params_digest, status, created_at, started_at, finished_at,
+                        result_json, error
+                 FROM op_jobs WHERE id = ?1",
+                [id],
+                |row| {
+                    let result_json: Option<String> = row.get(7)?;
+                    let result = result_json.and_then(|text| serde_json::from_str(&text).ok());
+                    Ok(crate::ops::jobs::OpJob {
+                        id: row.get(0)?,
+                        op: row.get(1)?,
+                        params_digest: row.get(2)?,
+                        status: row.get(3)?,
+                        created_at: row.get(4)?,
+                        started_at: row.get(5)?,
+                        finished_at: row.get(6)?,
+                        result,
+                        error: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// 启动对账：把上次进程中断遗留的 queued / running 任务标记为 interrupted。
+    pub fn reconcile_op_jobs(&self, now: &str) -> rusqlite::Result<usize> {
+        self.connection.execute(
+            "UPDATE op_jobs SET status = 'interrupted', finished_at = ?1
+             WHERE status IN ('queued', 'running')",
+            [now],
+        )
     }
 
     #[cfg(test)]

@@ -4222,6 +4222,43 @@ pub async fn mcp_resolve_approval(
 }
 
 // ---------------------------------------------------------------------------
+// P3 强类型原语统一入口（ops::invoke / 异步任务票据）
+// ---------------------------------------------------------------------------
+
+/// P3 强类型原语统一入口：同步返回 `OpEnvelope`；`asyncExec=true` 时入队并返回
+/// `job_id`（用 `opInvoke` 调 `job.status` / `job.cancel` 轮询与取消）。
+#[tauri::command]
+pub async fn op_invoke(
+    request: crate::ops::OpRequest,
+    app: AppHandle,
+) -> Result<crate::ops::OpEnvelope, String> {
+    if request.async_exec && !matches!(request.op.as_str(), "job.status" | "job.cancel") {
+        let app_for_job = app.clone();
+        let job = {
+            let state = app.state::<AppState>();
+            let digest =
+                policy::sha256_hex(&serde_json::to_string(&request.params).unwrap_or_default());
+            let job = crate::ops::jobs::create_job(&state, &request.op, &digest)?;
+            let _ = state.jobs.register(&job.id);
+            job
+        };
+        let job_id = job.id.clone();
+        let worker_job_id = job_id.clone();
+        let mut inner = request;
+        inner.async_exec = false;
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = app_for_job.state::<AppState>();
+            let _ = crate::ops::jobs::mark_running(&state, &worker_job_id);
+            let cancel = state.jobs.flag(&worker_job_id);
+            let envelope = crate::ops::invoke_with_cancel(&state, &inner, cancel.as_deref());
+            let _ = crate::ops::jobs::finish(&state, &worker_job_id, &envelope);
+        });
+        return Ok(crate::ops::OpEnvelope::async_queued(&job_id));
+    }
+    blocking(app, move |state| Ok(crate::ops::invoke(state, &request))).await
+}
+
+// ---------------------------------------------------------------------------
 // P2 防御画像探针
 // ---------------------------------------------------------------------------
 
@@ -5589,6 +5626,7 @@ mod tests {
             download_checkpoints: Mutex::new(std::collections::HashMap::new()),
             settings_override: Mutex::new(None),
             policy: crate::policy::PolicyEngine::new(),
+            jobs: crate::ops::jobs::JobRegistry::new(),
         }
     }
 

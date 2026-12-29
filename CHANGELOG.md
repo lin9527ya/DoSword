@@ -7,6 +7,43 @@
 
 ## [未发布]
 
+### 新增（P3 强类型原语层，2026-12-29）
+
+- **统一原语入口**（`src-tauri/src/ops/`，Tauri 命令 `op_invoke`）：
+  - 所有返回均为 `OpEnvelope`：`status / error_code / execution_mode / risk_tier /
+    trust_level / data / meta`（`truncated`、`next_cursor`、`spill_artifact_id`、
+    `duration_ms`、`total_estimated`、`scanned_files`、`scanned_bytes`、
+    `budget_exhausted`、`job_id`）；
+  - 错误也走结构化错误码（`RASP_BLOCKED` / `PERMISSION_DENIED` /
+    `RESOURCE_BUDGET_EXCEEDED` / `RATE_LIMITED` / `INSTANCE_LOST` /
+    `POLICY_DENIED` / `HUMAN_APPROVAL_REQUIRED` / `CANCELLED` /
+    `NOT_SUPPORTED` / `TIMEOUT` 等），拒绝信封保留策略网关原始 JSON；
+  - 原语：`fs.list`（游标分页）、`fs.read`（偏移 / 上限 / 旁路落盘）、
+    `fs.grep`（glob + 正则 + `max_matches` / `max_scan_bytes` / `max_files` /
+    `max_depth` / `timeout_ms`，可续游标，预算耗尽即停）、
+    `db.query`（策略门禁 + 游标分页）、`net.probe`（原生 TCP 并发探测 +
+    Workspace scope 授权 + 云元数据策略拦截）、`net.http_req`（scope/策略 +
+    大响应旁路）、`artifact.inspect` / `artifact.grep`（纯本地、零目标流量）、
+    `job.status` / `job.cancel`。
+- **旁路工件库**：迁移 v11 新增 `spill_artifacts` 表；大结果（grep >25 条、
+  read >16 KiB、HTTP 响应 >64 KiB 或显式 `spill`）只回句柄 + SHA-256 + 尺寸 +
+  预览头，单工件上限 8 MiB；后续在本地用 `artifact.grep` / `artifact.inspect`
+  反复筛选。
+- **异步任务票据**：`op_jobs` 表 + 进程内取消旗标；`OpRequest.asyncExec = true`
+  返回 `job_id`，worker 完成后写回结果信封；`job.cancel` 置取消旗标（`fs.grep`
+  在文件/行间检查并返回 `CANCELLED`）；启动对账把遗留 queued/running 标为
+  `interrupted`。
+- **策略归一化**：目标主机提取支持 `targets[]` 多目标；默认策略包的云元数据
+  阻断规则覆盖 `net.probe`；`KNOWN_OPS` 新增 `net.probe`。
+- **存储迁移 v11**：`spill_artifacts`、`op_jobs`。
+- 测试：分页与游标校验、grep glob / 续检索去重 / 预算耗尽 / 取消、
+  spill → 本地 artifact grep（无 session）、`net.probe` 本地开放端口、
+  云元数据策略拦截、`net.http_req` 策略信封、job 生命周期与取消；后端 241 项单测通过。
+- 说明：`fs.grep` 目前在控制面完成匹配过滤（经协议原生 list/read，只回命中摘要，
+  `execution_mode = client_pushdown`），stub 内建服务端 grep 留待后续协议扩展；
+  策略 `CLAMP` 仍只记录裁决，原语自身硬上限已强制生效。
+
+
 ### 新增（P2 防御画像探针，2026-12-29）
 
 - **防御画像模块**（`src-tauri/src/profile/`，schema v1，canonical JSON + SHA-256 哈希，默认 TTL 600 秒）：

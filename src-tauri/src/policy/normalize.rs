@@ -19,8 +19,10 @@ pub struct NormalizedFacts {
     pub paths: Vec<String>,
     /// SQL 是否为写操作（无 SQL 字段时为 None）。
     pub sql_write: Option<bool>,
-    /// 目标主机（小写，无方括号）。
+    /// 首个目标主机（小写，无方括号；兼容既有规则）。
     pub target_host: Option<String>,
+    /// 所有目标主机（url / target_host / targets[].host），供规则逐项匹配。
+    pub target_hosts: Vec<String>,
 }
 
 /// 十六进制 SHA-256。
@@ -201,17 +203,37 @@ fn normalize_value(value: &Value, paths: &mut Vec<String>, sql_write: &mut Optio
     }
 }
 
-fn extract_target_host(params: &Value) -> Option<String> {
+fn push_host(out: &mut Vec<String>, host: &str) {
+    let normalized = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if !normalized.is_empty() && !out.contains(&normalized) {
+        out.push(normalized);
+    }
+}
+
+fn extract_target_hosts(params: &Value) -> Vec<String> {
+    let mut out = Vec::new();
     if let Some(url) = params.get("url").and_then(Value::as_str)
         && let Ok(parsed) = url::Url::parse(url)
         && let Some(host) = parsed.host_str()
     {
-        return Some(host.trim_matches(['[', ']']).to_ascii_lowercase());
+        push_host(&mut out, host);
     }
-    params
-        .get("target_host")
-        .and_then(Value::as_str)
-        .map(|host| host.trim().trim_matches(['[', ']']).to_ascii_lowercase())
+    if let Some(host) = params.get("target_host").and_then(Value::as_str) {
+        push_host(&mut out, host);
+    }
+    if let Some(targets) = params.get("targets").and_then(Value::as_array) {
+        for item in targets {
+            if let Some(host) = item.get("host").and_then(Value::as_str) {
+                push_host(&mut out, host);
+            } else if let Some(url) = item.get("url").and_then(Value::as_str)
+                && let Ok(parsed) = url::Url::parse(url)
+                && let Some(host) = parsed.host_str()
+            {
+                push_host(&mut out, host);
+            }
+        }
+    }
+    out
 }
 
 /// 规范化整份参数并计算摘要。
@@ -219,7 +241,8 @@ pub fn normalize_request(params: &Value) -> NormalizedFacts {
     let mut paths = Vec::new();
     let mut sql_write = None;
     let normalized = normalize_value(params, &mut paths, &mut sql_write);
-    let target_host = extract_target_host(&normalized);
+    let target_hosts = extract_target_hosts(&normalized);
+    let target_host = target_hosts.first().cloned();
     let params_digest = sha256_hex(&canonical_json(&normalized));
     NormalizedFacts {
         params: normalized,
@@ -227,6 +250,7 @@ pub fn normalize_request(params: &Value) -> NormalizedFacts {
         paths,
         sql_write,
         target_host,
+        target_hosts,
     }
 }
 

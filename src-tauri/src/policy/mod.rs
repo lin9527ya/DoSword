@@ -166,6 +166,11 @@ pub const KNOWN_OPS: &[OpSpec] = &[
         side_effect: SideEffect::ProcessSpawn,
     },
     OpSpec {
+        name: "net.probe",
+        tier: RiskTier::L2,
+        side_effect: SideEffect::NetworkEgress,
+    },
+    OpSpec {
         name: "profile.collect.t1",
         tier: RiskTier::L1,
         side_effect: SideEffect::ReadOnly,
@@ -883,16 +888,27 @@ fn rule_matches(rule: &PolicyRule, req: &GateRequest, facts: &NormalizedFacts) -
     }
     // 主机名列表与 CIDR 列表是「目标属于其一」的或关系。
     if when.any_target_host.is_some() || when.any_target_cidr.is_some() {
-        let host = facts.target_host.as_deref().unwrap_or("");
+        let hosts: Vec<&str> = if facts.target_hosts.is_empty() {
+            facts.target_host.as_deref().into_iter().collect()
+        } else {
+            facts.target_hosts.iter().map(String::as_str).collect()
+        };
         let host_hit = when
             .any_target_host
             .as_ref()
-            .map(|hosts| hosts.iter().any(|item| item.eq_ignore_ascii_case(host)))
+            .map(|want| {
+                want.iter()
+                    .any(|item| hosts.iter().any(|host| item.eq_ignore_ascii_case(host)))
+            })
             .unwrap_or(false);
         let cidr_hit = when
             .any_target_cidr
             .as_ref()
-            .map(|cidrs| normalize::host_in_cidrs(host, cidrs))
+            .map(|cidrs| {
+                hosts
+                    .iter()
+                    .any(|host| normalize::host_in_cidrs(host, cidrs))
+            })
             .unwrap_or(false);
         if !host_hit && !cidr_hit {
             return false;

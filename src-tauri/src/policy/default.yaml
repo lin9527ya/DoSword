@@ -19,7 +19,7 @@ rules:
   - id: deny_cloud_metadata
     priority: 100
     when:
-      op: ["net.http_req", "tunnel.open"]
+      op: ["net.http_req", "tunnel.open", "net.probe"]
       any_target_host:
         - "metadata.google.internal"
         - "metadata"
