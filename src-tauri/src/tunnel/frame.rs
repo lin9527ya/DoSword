@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub const FRAME_VERSION: u8 = 1;
 pub const FRAME_HEADER_LEN: usize = 24;
 pub const MAX_FRAME_PAYLOAD: usize = 64 * 1024;
+/// OPEN 帧在 4 字节初始窗口之后可附带的目标地址上限（`host:port`）。
+pub const MAX_OPEN_TARGET_LEN: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,12 +114,34 @@ impl Frame {
                     return Err("WINDOW_UPDATE 增量不能为 0".to_string());
                 }
             }
-            FrameType::Open | FrameType::OpenOk => {
+            FrameType::Open => {
+                if !self.payload.is_empty() {
+                    if self.payload.len() < 4 {
+                        return Err(
+                            "OPEN 帧载荷必须为空，或 4 字节初始窗口 + 可选目标地址".to_string()
+                        );
+                    }
+                    if self.payload.len() > 4 + MAX_OPEN_TARGET_LEN {
+                        return Err(format!(
+                            "OPEN 帧目标地址过长（上限 {MAX_OPEN_TARGET_LEN} 字节）"
+                        ));
+                    }
+                    if self.payload.len() > 4 {
+                        let target = std::str::from_utf8(&self.payload[4..])
+                            .map_err(|_| "OPEN 帧目标地址不是合法 UTF-8".to_string())?;
+                        if target.is_empty()
+                            || target
+                                .chars()
+                                .any(|ch| ch.is_whitespace() || ch.is_control())
+                        {
+                            return Err("OPEN 帧目标地址为空或含非法字符".to_string());
+                        }
+                    }
+                }
+            }
+            FrameType::OpenOk => {
                 if !self.payload.is_empty() && self.payload.len() != 4 {
-                    return Err(format!(
-                        "{:?} 帧载荷必须为空或 4 字节初始窗口",
-                        self.frame_type
-                    ));
+                    return Err("OpenOk 帧载荷必须为空或 4 字节初始窗口".to_string());
                 }
             }
             FrameType::HalfClose | FrameType::Reset | FrameType::Heartbeat => {
@@ -129,17 +153,34 @@ impl Frame {
         Ok(())
     }
 
-    /// 解析 Open / OpenOk 的初始窗口。
+    /// 解析 Open / OpenOk 的初始窗口（OPEN 帧允许窗口之后附带目标地址）。
     pub fn window_hint(&self, fallback: u32) -> Result<u32, String> {
         if self.payload.is_empty() {
             Ok(fallback)
-        } else if self.payload.len() == 4 {
+        } else if self.payload.len() >= 4 {
             let mut bytes = [0u8; 4];
-            bytes.copy_from_slice(&self.payload);
+            bytes.copy_from_slice(&self.payload[..4]);
             Ok(u32::from_be_bytes(bytes))
         } else {
             Err("窗口提示载荷必须为 4 字节".to_string())
         }
+    }
+
+    /// OPEN 帧携带的可选目标地址（`host:port`，位于 4 字节初始窗口之后）。
+    pub fn open_target(&self) -> Result<Option<String>, String> {
+        if self.frame_type != FrameType::Open || self.payload.len() <= 4 {
+            return Ok(None);
+        }
+        let target = std::str::from_utf8(&self.payload[4..])
+            .map_err(|_| "OPEN 帧目标地址不是合法 UTF-8".to_string())?;
+        if target.is_empty()
+            || target
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err("OPEN 帧目标地址为空或含非法字符".to_string());
+        }
+        Ok(Some(target.to_string()))
     }
 
     pub fn window_delta(&self) -> Result<u32, String> {
@@ -323,6 +364,38 @@ mod tests {
         let mut oversized = good.clone();
         oversized[20..24].copy_from_slice(&((MAX_FRAME_PAYLOAD as u32) + 1).to_be_bytes());
         assert!(Frame::decode(&oversized).unwrap_err().contains("过大"));
+    }
+
+    #[test]
+    fn open_frame_carries_optional_target_after_window() {
+        let mut payload = 262_144u32.to_be_bytes().to_vec();
+        payload.extend_from_slice(b"127.0.0.1:6379");
+        let frame = Frame::new(tid(), FrameType::Open, 3, 0, payload);
+        let bytes = frame.encode().unwrap();
+        let decoded = Frame::decode(&bytes).unwrap();
+        assert_eq!(decoded.window_hint(0).unwrap(), 262_144);
+        assert_eq!(
+            decoded.open_target().unwrap().as_deref(),
+            Some("127.0.0.1:6379")
+        );
+
+        let bad_window = Frame::new(tid(), FrameType::Open, 3, 0, vec![1, 2, 3]);
+        assert!(bad_window.encode().unwrap_err().contains("OPEN 帧载荷"));
+        let mut bad_target = 262_144u32.to_be_bytes().to_vec();
+        bad_target.extend_from_slice(b"host with space:80");
+        assert!(
+            Frame::new(tid(), FrameType::Open, 3, 0, bad_target)
+                .encode()
+                .is_err()
+        );
+        let mut too_long = 262_144u32.to_be_bytes().to_vec();
+        too_long.extend(std::iter::repeat_n(b'a', MAX_OPEN_TARGET_LEN + 1));
+        assert!(
+            Frame::new(tid(), FrameType::Open, 3, 0, too_long)
+                .encode()
+                .unwrap_err()
+                .contains("过长")
+        );
     }
 
     #[test]

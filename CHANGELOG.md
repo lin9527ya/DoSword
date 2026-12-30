@@ -7,6 +7,38 @@
 
 ## [未发布]
 
+### 新增（P5 真实 WebShell 隧道载体，2026-12-30）
+
+- **PHP 隧道端点**（`src-tauri/src/tunnel/webshell.rs`）：
+  - 自包含 PHP 端点写入目标目录 `.dsw_t_<随机>.php`，令牌仅以 SHA-256 哈希嵌入并
+    校验 `X-DSW-Tunnel-Token`；端点 URL 从 Shell endpoint 同目录派生；
+  - `?op=ping` / `probe_stream` / `push` / `pull` / `stop` / `destroy`；
+  - 服务端解析 24 字节帧头，按 `OPEN` 帧载荷中的 `host:port` 建立 TCP 连接
+    （`stream_socket_client` + 非阻塞 `stream_select`），完整映射
+    `DATA` / `WINDOW_UPDATE` / `HALF_CLOSE` / `RESET` / `HEARTBEAT`，受每流发送窗口约束；
+  - `DualChannel` 传输：上行短 POST 原始帧追加队列文件（`flock`），下行流式长连接
+    逐帧 flush（`X-Accel-Buffering: no`）；`probe_stream` 以 150ms 间隔分两次 flush
+    判断反代是否缓冲，并接入 `select_carrier`（被缓冲时拒绝部署并说明原因）。
+- **帧与 Mux 扩展**：`OPEN` 帧允许 `4 字节初始窗口 + host:port`（上限 512B，
+  校验 UTF-8/无控制字符）；新增 `MuxEngine::open_stream_to(target)`。
+- **客户端载体**（`PhpCarrierClient`）：`probe` / `push_frames` / `pull_stream` /
+  `transact`（`OPEN`→`OPEN_OK`→`DATA`+`HALF_CLOSE`→响应直至目标 `HALF_CLOSE`）。
+- **命令集成**：
+  - `tunnel_open` 新增 `sessionId` / `remoteDir`：打开隧道后在目标部署 PHP 端点、
+    探测载体并登记，返回 `carrierReady` / `carrierEndpoint`；失败自动关闭隧道并清理；
+  - 新增 `tunnel_forward_once(tunnelId, target, payloadB64, maxMs)`：经 `MuxEngine`
+    与真实 PHP 载体完成单流请求-响应，走策略网关 `tunnel.forward`（L2，云元数据拦截），
+    关闭隧道时清理远端端点文件。
+- **测试**：`tunnel::webshell::tests::deploy_and_dual_channel_round_trip_against_real_php`
+  使用真实 PHP 内置服务器（多 worker）与本地 TCP 回显目标，覆盖端点部署、`DualChannel`
+  探测、小载荷与 64 KiB 跨帧载荷往返、目标不可达失败；另新增 OPEN 目标地址 / Mux /
+  `forward_once` 策略门禁测试。后端 `dosword` 单测 301 项通过。
+- **边界**：当前仅 PHP `DualChannel` 载体与单流事务；`pull` 生命周期默认 15s / 上限
+  30s，同步 SAPI 下跨请求不保留目标 socket；本地 SOCKS5 入口、`ShortPoll` 降级、
+  其它运行时端点与 LB 亲和仍未实现（见 `docs/15` 第 3 节）。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`、`docs/18`。
+
+
 ### 新增（P4–P8 缺口收尾，2026-12-29）
 
 - **P5 活跃隧道注册表**：`AppState.tunnels` + `tunnel::registry_open/registry_list/

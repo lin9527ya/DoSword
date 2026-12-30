@@ -473,6 +473,7 @@ pub fn run() {
             commands::tunnel_open,
             commands::tunnel_list,
             commands::tunnel_close,
+            commands::tunnel_forward_once,
             commands::kg_upsert_fact,
             commands::kg_add_hypothesis,
             commands::kg_promote_hypothesis,

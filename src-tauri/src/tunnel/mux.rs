@@ -186,6 +186,25 @@ impl MuxEngine {
 
     /// 客户端发起一条新逻辑流（发送 OPEN）。
     pub fn open_stream(&mut self) -> Result<u32, MuxError> {
+        self.open_stream_with_target(None)
+    }
+
+    /// 客户端发起一条带目标地址的新逻辑流（OPEN 载荷 = 窗口 + `host:port`），
+    /// 由隧道载体（如 PHP 端点）据此建立到目标的 TCP 连接。
+    pub fn open_stream_to(&mut self, target: &str) -> Result<u32, MuxError> {
+        let target = target.trim();
+        if target.is_empty()
+            || target.len() > crate::tunnel::frame::MAX_OPEN_TARGET_LEN
+            || target
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(MuxError::Protocol("OPEN 目标地址非法或过长".to_string()));
+        }
+        self.open_stream_with_target(Some(target))
+    }
+
+    fn open_stream_with_target(&mut self, target: Option<&str>) -> Result<u32, MuxError> {
         if self.role != Role::Client {
             return Err(MuxError::InvalidRole("只有客户端可以主动发起流"));
         }
@@ -204,11 +223,11 @@ impl MuxEngine {
                 next_seq: 0,
             },
         );
-        self.push_stream_frame(
-            stream_id,
-            FrameType::Open,
-            initial_window.to_be_bytes().to_vec(),
-        );
+        let mut payload = initial_window.to_be_bytes().to_vec();
+        if let Some(target) = target {
+            payload.extend_from_slice(target.as_bytes());
+        }
+        self.push_stream_frame(stream_id, FrameType::Open, payload);
         Ok(stream_id)
     }
 
@@ -476,6 +495,27 @@ mod tests {
         let _ = pump(server, client);
         assert_eq!(client.stream_state(stream_id), Some(StreamState::Open));
         stream_id
+    }
+
+    #[test]
+    fn open_stream_to_carries_target_and_server_accepts_it() {
+        let (mut client, mut server) = pair(MuxConfig::default());
+        let stream_id = client.open_stream_to("127.0.0.1:6379").unwrap();
+        let frames = client.take_outbound();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0].open_target().unwrap().as_deref(),
+            Some("127.0.0.1:6379")
+        );
+        let events = server.ingest(frames.into_iter().next().unwrap()).unwrap();
+        assert!(events.iter().any(
+            |event| matches!(event, MuxEvent::StreamOpened { stream_id: id } if *id == stream_id)
+        ));
+        let _ = pump(&mut server, &mut client);
+        assert_eq!(client.stream_state(stream_id), Some(StreamState::Open));
+        assert!(client.open_stream_to("   ").is_err());
+        let too_long = "a".repeat(crate::tunnel::frame::MAX_OPEN_TARGET_LEN + 1);
+        assert!(client.open_stream_to(&too_long).is_err());
     }
 
     #[test]

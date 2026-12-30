@@ -4443,13 +4443,63 @@ pub fn tunnel_select_carrier(
 }
 
 /// 打开隧道并登记到活跃隧道注册表（TTL 到期自动回收并写 `tunnel.close`）。
+///
+/// 若 `request.session_id` 非空：在该会话对应目标上部署 PHP 隧道端点（真实
+/// WebShell 载体），完成探活/流式探测（`CarrierProbe` → `select_carrier`）后再登记；
+/// 载体部署或探测失败会关闭刚建立的隧道并返回错误。
+fn open_tunnel_with_carrier_sync(
+    state: &AppState,
+    request: &crate::tunnel::TunnelOpenRequest,
+) -> Result<crate::tunnel::TunnelSummary, String> {
+    let _ = crate::tunnel::purge_expired_tunnels(state, std::time::Instant::now())?;
+    let session = crate::tunnel::open_tunnel(state, request)?;
+    let carrier = match request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(session_id) => {
+            let deployed = (|| -> Result<crate::tunnel::webshell::DeployedCarrier, String> {
+                let ctx = session_ctx(state, session_id)?;
+                let (session_state, current_dir) = {
+                    let mut sessions = state
+                        .sessions
+                        .lock()
+                        .map_err(|_| "会话锁异常".to_string())?;
+                    let active = sessions.get_mut(session_id)?;
+                    (active.state.clone(), active.info.current_dir.clone())
+                };
+                crate::tunnel::webshell::deploy_php_carrier(
+                    ctx.protocol,
+                    session_state.as_ref(),
+                    &ctx.settings,
+                    &ctx.shell.endpoint,
+                    request.remote_dir.as_deref(),
+                    Some(current_dir.as_str()),
+                    Some(session_id),
+                )
+            })();
+            match deployed {
+                Ok(carrier) => Some(carrier),
+                Err(error) => {
+                    let _ = session.close(state);
+                    return Err(format!("隧道载体部署失败，已关闭隧道：{error}"));
+                }
+            }
+        }
+        None => None,
+    };
+    crate::tunnel::registry_register(state, session, carrier)
+}
+
 #[tauri::command]
 pub async fn tunnel_open(
     request: crate::tunnel::TunnelOpenRequest,
     app: AppHandle,
 ) -> Result<crate::tunnel::TunnelSummary, String> {
     blocking(app, move |state| {
-        crate::tunnel::registry_open(state, &request)
+        open_tunnel_with_carrier_sync(state, &request)
     })
     .await
 }
@@ -4468,6 +4518,32 @@ pub async fn tunnel_close(
 ) -> Result<crate::tunnel::TunnelStats, String> {
     blocking(app, move |state| {
         crate::tunnel::registry_close(state, &tunnel_id)
+    })
+    .await
+}
+
+/// 经已部署的真实 WebShell 载体完成一次请求-响应转发（目标为 `host:port`，
+/// 请求/响应载荷为 Base64）。目标经策略网关 `tunnel.forward` 校验。
+#[tauri::command]
+pub async fn tunnel_forward_once(
+    tunnel_id: String,
+    target: String,
+    payload_b64: String,
+    max_ms: Option<u64>,
+    app: AppHandle,
+) -> Result<String, String> {
+    let input = base64::engine::general_purpose::STANDARD
+        .decode(payload_b64.trim())
+        .map_err(|error| format!("请求载荷 Base64 解码失败：{error}"))?;
+    blocking(app, move |state| {
+        let output = crate::tunnel::forward_once(
+            state,
+            &tunnel_id,
+            &target,
+            &input,
+            max_ms.unwrap_or(crate::tunnel::webshell::DEFAULT_PULL_WINDOW_MS),
+        )?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(output))
     })
     .await
 }

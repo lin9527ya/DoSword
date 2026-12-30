@@ -141,6 +141,11 @@ pub const KNOWN_OPS: &[OpSpec] = &[
         side_effect: SideEffect::NetworkEgress,
     },
     OpSpec {
+        name: "tunnel.forward",
+        tier: RiskTier::L2,
+        side_effect: SideEffect::NetworkEgress,
+    },
+    OpSpec {
         name: "memshell.exec",
         tier: RiskTier::L3,
         side_effect: SideEffect::ProcessSpawn,

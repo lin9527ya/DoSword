@@ -15,6 +15,7 @@
 pub mod carrier;
 pub mod frame;
 pub mod mux;
+pub mod webshell;
 
 use std::time::{Duration, Instant};
 
@@ -94,6 +95,13 @@ pub struct TunnelOpenRequest {
     pub max_streams: Option<usize>,
     #[serde(default)]
     pub max_bandwidth_bytes_per_sec: Option<u64>,
+    /// 真实 WebShell 载体：用于部署 PHP 隧道端点的活跃会话 id。
+    /// 省略时只创建逻辑隧道（不部署端点，用于协议测试 / 纯内存模式）。
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// 远端 PHP 隧道端点写入目录（缺省取会话探测到的 current_dir）。
+    #[serde(default)]
+    pub remote_dir: Option<String>,
 }
 
 /// 令牌桶带宽限速（每次 `try_take` 传入当前时刻，便于测试确定性）。
@@ -158,12 +166,13 @@ fn peer_host(peer: &str) -> String {
     {
         return host.to_ascii_lowercase();
     }
-    peer.trim()
-        .trim_matches(['[', ']'])
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
+    let trimmed = peer.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return rest[..end].to_ascii_lowercase();
+    }
+    trimmed.split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
 /// 隧道会话：MuxEngine + 配额 / 限速 / 统计 / 账本收尾。
@@ -172,6 +181,8 @@ pub struct TunnelSession {
     pub carrier_mode: CarrierMode,
     pub limits: TunnelLimits,
     pub stats: TunnelStats,
+    /// 已部署的真实 WebShell 载体（无载体时为 None）。
+    pub carrier: Option<webshell::DeployedCarrier>,
     engine: MuxEngine,
     started_at: Instant,
     last_activity: Instant,
@@ -198,6 +209,7 @@ impl TunnelSession {
             carrier_mode,
             limits: limits.clone(),
             stats: TunnelStats::default(),
+            carrier: None,
             engine,
             started_at: now,
             last_activity: now,
@@ -282,6 +294,10 @@ impl TunnelSession {
 
     /// 关闭隧道并写账本 `tunnel.close`（含流量统计与残留流数量）。
     pub fn close(self, state: &AppState) -> Result<TunnelStats, String> {
+        if let Some(carrier) = &self.carrier {
+            carrier.client.destroy();
+            webshell::cleanup_remote_payload(state, carrier);
+        }
         let streams_left = self.engine.stream_count();
         let duration_ms = self.started_at.elapsed().as_millis() as u64;
         let detail = format!(
@@ -334,6 +350,10 @@ pub struct TunnelSummary {
     pub active_streams: usize,
     pub stats: TunnelStats,
     pub expired: bool,
+    /// 是否已部署真实 WebShell 载体（PHP 隧道端点）。
+    pub carrier_ready: bool,
+    /// 载体端点 URL（仅 carrier_ready=true 时有值；不含令牌）。
+    pub carrier_endpoint: Option<String>,
 }
 
 impl TunnelSession {
@@ -347,6 +367,11 @@ impl TunnelSession {
             active_streams: self.engine.stream_count(),
             stats: self.stats.clone(),
             expired: self.is_expired(now),
+            carrier_ready: self.carrier.is_some(),
+            carrier_endpoint: self
+                .carrier
+                .as_ref()
+                .map(|carrier| carrier.endpoint_url.clone()),
         }
     }
 }
@@ -376,7 +401,23 @@ pub fn purge_expired_tunnels(state: &AppState, now: Instant) -> Result<usize, St
     Ok(reaped)
 }
 
-/// 打开隧道并登记进 AppState 活跃注册表。
+/// 把已打开的隧道（可附带已部署载体）登记进 AppState 活跃注册表。
+pub fn registry_register(
+    state: &AppState,
+    mut session: TunnelSession,
+    carrier: Option<webshell::DeployedCarrier>,
+) -> Result<TunnelSummary, String> {
+    session.carrier = carrier;
+    let summary = session.summary(Instant::now());
+    let mut registry = state
+        .tunnels
+        .lock()
+        .map_err(|_| "隧道注册表锁异常".to_string())?;
+    registry.insert(summary.tunnel_id.clone(), session);
+    Ok(summary)
+}
+
+/// 打开隧道并登记进 AppState 活跃注册表（纯逻辑模式，不部署载体）。
 pub fn registry_open(
     state: &AppState,
     request: &TunnelOpenRequest,
@@ -384,13 +425,7 @@ pub fn registry_open(
     let now = Instant::now();
     let _ = purge_expired_tunnels(state, now)?;
     let session = open_tunnel(state, request)?;
-    let summary = session.summary(now);
-    let mut registry = state
-        .tunnels
-        .lock()
-        .map_err(|_| "隧道注册表锁异常".to_string())?;
-    registry.insert(summary.tunnel_id.clone(), session);
-    Ok(summary)
+    registry_register(state, session, None)
 }
 
 /// 列出活跃隧道（先回收 TTL 到期会话）。
@@ -407,6 +442,52 @@ pub fn registry_list(state: &AppState) -> Result<Vec<TunnelSummary>, String> {
         .collect();
     items.sort_by(|a, b| a.tunnel_id.cmp(&b.tunnel_id));
     Ok(items)
+}
+
+/// 取出某条活跃隧道的载体客户端（不存在/已关闭/未部署载体时报错）。
+pub fn carrier_client(
+    state: &AppState,
+    tunnel_id: &str,
+) -> Result<Option<webshell::PhpCarrierClient>, String> {
+    let registry = state
+        .tunnels
+        .lock()
+        .map_err(|_| "隧道注册表锁异常".to_string())?;
+    let Some(session) = registry.get(tunnel_id) else {
+        return Err(format!("隧道不存在或已关闭：{tunnel_id}"));
+    };
+    Ok(session
+        .carrier
+        .as_ref()
+        .map(|carrier| carrier.client.clone()))
+}
+
+/// 通过已部署载体完成一次请求-响应转发（`MuxEngine` ↔ PHP 多路复用器）。
+/// 经策略网关 `tunnel.forward`（L2）校验目标（含云元数据地址拦截）并写账本。
+pub fn forward_once(
+    state: &AppState,
+    tunnel_id: &str,
+    target: &str,
+    input: &[u8],
+    max_ms: u64,
+) -> Result<Vec<u8>, String> {
+    let client = carrier_client(state, tunnel_id)?
+        .ok_or_else(|| "该隧道未部署 WebShell 载体：打开时请提供 sessionId".to_string())?;
+    let host = peer_host(target);
+    if host.is_empty() || !target.contains(':') {
+        return Err("目标地址不合法（应为 host:port）".to_string());
+    }
+    let gate = GateRequest::new(
+        "tunnel.forward",
+        Caller::Human,
+        json!({
+            "tunnel_id": tunnel_id,
+            "target": target,
+            "target_host": host,
+        }),
+    )
+    .target(&host);
+    policy::run(state, gate, || client.transact(target, input, max_ms))
 }
 
 /// 关闭活跃隧道并写 `tunnel.close` 账本。
@@ -519,6 +600,8 @@ mod tests {
                 ttl_secs: None,
                 max_streams: None,
                 max_bandwidth_bytes_per_sec: None,
+                session_id: None,
+                remote_dir: None,
             },
         )
         .err()
@@ -535,6 +618,8 @@ mod tests {
             ttl_secs: Some(60),
             max_streams: Some(4),
             max_bandwidth_bytes_per_sec: None,
+            session_id: None,
+            remote_dir: None,
         };
         let mut session = open_tunnel(&state, &request).expect("打开隧道");
         assert_eq!(session.limits.ttl_secs, 60);
@@ -639,12 +724,75 @@ mod tests {
                 ttl_secs: Some(0),
                 max_streams: Some(0),
                 max_bandwidth_bytes_per_sec: Some(0),
+                session_id: None,
+                remote_dir: None,
             },
         )
         .unwrap();
         assert_eq!(session.limits.ttl_secs, MIN_TTL_SECS);
         assert_eq!(session.limits.max_streams, 1);
         assert_eq!(session.limits.max_bandwidth_bytes_per_sec, 0);
+    }
+
+    #[test]
+    fn forward_once_requires_carrier_and_blocks_cloud_metadata() {
+        let state = crate::test_app_state();
+        let missing = forward_once(&state, "tun_missing", "127.0.0.1:80", b"x", 1000).unwrap_err();
+        assert!(
+            missing.contains("不存在") || missing.contains("未部署"),
+            "{missing}"
+        );
+
+        let mut session = TunnelSession::new(
+            "tun_carrier".into(),
+            CarrierMode::DualChannel,
+            TunnelLimits::default(),
+            Instant::now(),
+        );
+        let probe = CarrierProbe {
+            buffering_detected: false,
+            ..CarrierProbe::default()
+        };
+        session.carrier = Some(webshell::DeployedCarrier {
+            client: webshell::PhpCarrierClient::new(
+                "http://127.0.0.1:1/.dsw_t_test.php",
+                "test-token",
+                &dosword_sdk::domain::AppSettings::default(),
+            ),
+            remote_path: "/tmp/.dsw_t_test.php".into(),
+            endpoint_url: "http://127.0.0.1:1/.dsw_t_test.php".into(),
+            token: "test-token".into(),
+            session_id: None,
+            probe: probe.clone(),
+            decision: select_carrier(&probe),
+        });
+        state
+            .tunnels
+            .lock()
+            .unwrap()
+            .insert("tun_carrier".into(), session);
+        assert!(carrier_client(&state, "tun_carrier").unwrap().is_some());
+
+        let error = forward_once(
+            &state,
+            "tun_carrier",
+            "169.254.169.254:80",
+            b"GET /latest/meta-data/ HTTP/1.0\r\n\r\n",
+            1000,
+        )
+        .unwrap_err();
+        assert!(error.contains("CLOUD_METADATA_BLOCKED"), "{error}");
+        assert!(
+            state
+                .tunnels
+                .lock()
+                .unwrap()
+                .get("tun_carrier")
+                .unwrap()
+                .carrier
+                .is_some(),
+            "策略拒绝不应摘除隧道载体"
+        );
     }
 
     #[test]
@@ -656,6 +804,8 @@ mod tests {
             ttl_secs: Some(60),
             max_streams: Some(8),
             max_bandwidth_bytes_per_sec: None,
+            session_id: None,
+            remote_dir: None,
         };
         let opened = registry_open(&state, &request).expect("登记隧道");
         let listed = registry_list(&state).unwrap();
