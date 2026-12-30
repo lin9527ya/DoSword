@@ -804,6 +804,7 @@ mod tests {
             session_id: None,
             probe: probe.clone(),
             decision: select_carrier(&probe),
+            persistent: false,
         });
         state
             .tunnels

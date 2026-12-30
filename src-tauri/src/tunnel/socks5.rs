@@ -211,6 +211,8 @@ impl Socks5TunnelServer {
             );
         }
         let guard = TargetGuard::new(&options.allowed_cidrs, &options.denied_cidrs)?;
+        // 优先确保常驻 PHP 端点在线（跨 pull 窗口保持目标 socket）；失败则回落旧版。
+        let _ = client.ensure_persistent();
         // 启动前先确认载体端点可达且鉴权有效，避免把本地监听器挂到死隧道上。
         client
             .ping()
@@ -368,6 +370,19 @@ fn pull_loop(
             !cb_stop.load(Ordering::Relaxed)
         });
 
+        let callback_failed_flag = callback_failed.load(Ordering::Relaxed);
+        if client.is_persistent()
+            && result.is_ok()
+            && !callback_failed_flag
+            && !stop.load(Ordering::Relaxed)
+        {
+            // 常驻端点模式下窗口结束不销毁流：保持 MuxEngine / 本地连接，
+            // 用同一游标立刻重连下一轮 pull。
+            failures = 0;
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+
         let mut fatal = false;
         {
             let Ok(mut guard) = inner.lock() else {
@@ -382,9 +397,7 @@ fn pull_loop(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if result.is_err()
-                || callback_failed.load(Ordering::Relaxed)
-                || started.elapsed() < Duration::from_secs(1)
+            if result.is_err() || callback_failed_flag || started.elapsed() < Duration::from_secs(1)
             {
                 failures += 1;
                 if failures >= 5 {
@@ -791,13 +804,18 @@ mod tests {
             None,
         )
         .expect("部署 PHP 隧道载体");
+        assert!(
+            deployed.persistent && deployed.client.is_persistent(),
+            "应启用常驻 PHP 端点"
+        );
         let echo = StreamEcho::start();
         let socks = Socks5TunnelServer::start(
             "tun_socks_test".into(),
             deployed.client.clone(),
             Socks5Options {
                 bind: "127.0.0.1:0".into(),
-                window_ms: 8000,
+                // 故意用 600ms 短窗口：连接需跨越多次 pull 重连仍保持存活。
+                window_ms: 600,
                 allowed_cidrs: vec!["127.0.0.0/8".into()],
                 denied_cidrs: Vec::new(),
             },
@@ -838,6 +856,8 @@ mod tests {
                     stream.read_exact(&mut echoed).unwrap();
                     assert_eq!(echoed, first.as_bytes());
 
+                    // 跨过至少两个 pull 窗口，验证常驻端点保留目标 socket 与流状态。
+                    std::thread::sleep(Duration::from_millis(1400));
                     let second = format!("second-{index}");
                     stream.write_all(second.as_bytes()).unwrap();
                     let mut echoed2 = vec![0u8; second.len()];

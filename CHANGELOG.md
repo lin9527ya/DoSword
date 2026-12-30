@@ -7,6 +7,38 @@
 
 ## [未发布]
 
+### 新增（P5 常驻 PHP 端点与长连接保持，2026-12-30）
+
+- **常驻 PHP CLI 端点（daemon）**（`src-tauri/src/tunnel/webshell.rs` PHP 模板）：
+  - 网络端点新增 `?op=start`：以 `nohup <php-cli> <endpoint.php> daemon <state_base> &`
+    拉起独立 CLI 进程；daemon 监听 `127.0.0.1:<随机端口>`，随机令牌与端口写入权限
+    `0600` 的 `.daemon` 状态文件，`PING` 探活；
+  - daemon 独占目标 `stream_socket_client` socket、持续 drain 上行队列 `.q`，在多个
+    HTTP `pull` 请求之间保持 Mux 流状态；`PULL <token> <cursor>` 校验游标后从绝对
+    字节偏移继续推送 outbox，并剪除已确认前缀；
+  - outbox 受每流发送窗口背压约束（未确认数据有界）；`.daemon.stop` / `destroy`
+    停止 daemon 并清理状态；无 puller / 无流空闲 300s 自退。
+- **客户端游标续传**（`PhpCarrierClient`）：
+  - 新增 `ensure_persistent()` / `is_persistent()`；`deploy_php_carrier` 自动尝试拉起
+    常驻端点并在 `DeployedCarrier.persistent` 暴露；
+  - `pull_stream` 每次携带 `cursor`（最后已处理完整帧末尾的绝对字节偏移），仅在回调
+    成功处理一帧后按 `FRAME_HEADER_LEN + payload_len` 推进；网络 EOF/中断按窗口结束
+    返回 `Ok` 以便用同一游标重连续读，协议畸形（`InvalidData`）才报错；
+  - 无法启动 daemon（如 `exec` 被禁用 / 无 PHP CLI）时自动回落旧版每请求 pull 路径。
+- **SOCKS5 长连接保持**（`src-tauri/src/tunnel/socks5.rs`）：
+  - `Socks5TunnelServer::start` 先确保常驻端点在线；
+  - `pull_loop` 在常驻模式下遇到 `pull` 窗口正常结束不清空 `MuxEngine` / 路由表 /
+    本地连接，直接以同一游标重连下一轮 `pull`，本地 SOCKS5 连接跨窗口存活；旧版回落
+    路径仍按窗口重置。
+- **测试**：`local_socks5_relays_two_streams_through_real_php_carrier` 改为 600ms
+  短窗口并在两次往返间休眠 1400ms（跨多轮 `pull` 重连），同一 SOCKS5 连接仍可用；
+  `deploy_and_dual_channel_round_trip_against_real_php` 断言常驻端点已启用，连续
+  `transact` 覆盖游标推进/裁切与 `.stop` 重启；后端 `dosword` 单测 303 项通过。
+- **边界**：daemon 依赖 POSIX `exec`/`nohup` 与 PHP CLI；同一隧道同一时刻仅允许一个
+  载体消费方（SOCKS5 pump 或单次 `transact`）；daemon 空闲 300s 自退（pump 运行期间
+  持续拉流不会触发）；`docs/15` 第 3 节记录剩余缺口。
+
+
 ### 新增（P5 本地 SOCKS5 入口，2026-12-30）
 
 - **本地 SOCKS5 入口**（`src-tauri/src/tunnel/socks5.rs`）：

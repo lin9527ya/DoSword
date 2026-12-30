@@ -19,7 +19,9 @@
 //! 长连接的生命周期（默认/上限 30s）即当前载体窗口；到期后 PHP 端关闭 socket，客户端
 //! 需用新流重新建连。真正的跨请求常驻需要 Swoole/Workerman 或目标侧常驻进程。
 
-use std::io::Read;
+use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,7 +33,7 @@ use dosword_sdk::domain::AppSettings;
 use dosword_sdk::{Protocol, SessionState};
 
 use super::carrier::{CarrierDecision, CarrierMode, CarrierProbe};
-use super::frame::{Frame, read_frame};
+use super::frame::{FRAME_HEADER_LEN, Frame, read_frame};
 use super::mux::{MuxConfig, MuxEngine, MuxEvent, Role, SendOutcome};
 
 /// 鉴权头：值 = 部署时生成的随机令牌。
@@ -45,31 +47,308 @@ pub const DEFAULT_PULL_WINDOW_MS: u64 = 15_000;
 
 const PHP_TUNNEL_TEMPLATE: &str = r##"<?php
 @ini_set('display_errors','0');@error_reporting(0);@set_time_limit(0);
-$dsw_tok_hash='__TOKEN_HASH__';
-$dsw_tk=isset($_SERVER['HTTP_X_DSW_TUNNEL_TOKEN'])?(string)$_SERVER['HTTP_X_DSW_TUNNEL_TOKEN']:'';
-if($dsw_tk==='' || !function_exists('hash_equals') || !hash_equals($dsw_tok_hash, hash('sha256', $dsw_tk))){ http_response_code(403); echo 'AUTH_FAIL'; exit; }
-$dsw_op=isset($_GET['op'])?(string)$_GET['op']:'ping';
-$dsw_base=rtrim(sys_get_temp_dir(),'/\\').DIRECTORY_SEPARATOR.'dsw_t_'.substr($dsw_tok_hash,0,24);
-header('Cache-Control: no-store'); header('X-Accel-Buffering: no');
 function dsw_qwrite($path,$data){$fp=@fopen($path,'ab');if(!$fp)return false;if(!@flock($fp,LOCK_EX)){@fclose($fp);return false;}$n=0;$len=strlen($data);while($n<$len){$w=@fwrite($fp,substr($data,$n));if($w===false||$w===0)break;$n+=$w;}@fflush($fp);@flock($fp,LOCK_UN);@fclose($fp);return $n===$len;}
 function dsw_qtake($path){$fp=@fopen($path,'c+b');if(!$fp)return '';if(!@flock($fp,LOCK_EX)){@fclose($fp);return '';}@rewind($fp);$data=@stream_get_contents($fp);@ftruncate($fp,0);@fflush($fp);@flock($fp,LOCK_UN);@fclose($fp);return is_string($data)?$data:'';}
 function dsw_enc($tid,$type,$sid,$seq,$payload){return chr(1).chr($type).chr(0).chr(0).$tid.pack('NNN',$sid,$seq,strlen($payload)).$payload;}
 function dsw_flush_out(&$out){if($out==='')return;echo $out;$out='';@flush();}
+function dsw_php_cli(){
+  $cands=array();
+  if(defined('PHP_BINARY') && PHP_BINARY!==''){
+    $b=strtolower(basename(PHP_BINARY));
+    if(strpos($b,'fpm')===false && strpos($b,'cgi')===false) $cands[]=PHP_BINARY;
+  }
+  if(defined('PHP_BINDIR')) $cands[]=rtrim(PHP_BINDIR,'/\\').DIRECTORY_SEPARATOR.'php';
+  $cands[]='/usr/bin/php'; $cands[]='/usr/local/bin/php';
+  foreach($cands as $c){ if($c!=='' && @is_file($c) && @is_executable($c)) return $c; }
+  return '';
+}
+function dsw_daemon_info($base){
+  $file=$base.'.daemon';
+  if(!@is_file($file)) return null;
+  $raw=@file_get_contents($file);
+  if($raw===false) return null;
+  $info=@json_decode($raw,true);
+  if(!is_array($info) || empty($info['port']) || empty($info['token'])) return null;
+  return $info;
+}
+function dsw_daemon_probe($info){
+  $sock=@stream_socket_client('tcp://127.0.0.1:'.(int)$info['port'],$en,$es,0.3);
+  if(!$sock) return false;
+  @stream_set_timeout($sock,1);
+  @fwrite($sock,"PING ".$info['token']."\n");
+  $line=@fgets($sock,128);
+  @fclose($sock);
+  return is_string($line) && trim($line)==='PONG';
+}
+function dsw_ensure_daemon($base){
+  $lock=@fopen($base.'.daemon.lock','c');
+  if($lock) @flock($lock,LOCK_EX);
+  $info=dsw_daemon_info($base);
+  if($info && dsw_daemon_probe($info)){
+    if($lock){@flock($lock,LOCK_UN);@fclose($lock);}
+    return array('ok'=>true,'persistent'=>true,'fresh'=>false);
+  }
+  @unlink($base.'.daemon');
+  if(!function_exists('exec')){
+    if($lock){@flock($lock,LOCK_UN);@fclose($lock);}
+    return array('ok'=>false,'error'=>'exec disabled');
+  }
+  $php=dsw_php_cli();
+  if($php===''){
+    if($lock){@flock($lock,LOCK_UN);@fclose($lock);}
+    return array('ok'=>false,'error'=>'php cli not found');
+  }
+  $cmd='nohup '.escapeshellarg($php).' '.escapeshellarg(__FILE__).' daemon '.escapeshellarg($base).' >/dev/null 2>&1 & echo $!';
+  $out=array();$code=0;@exec($cmd,$out,$code);
+  for($i=0;$i<60;$i++){
+    usleep(50000);
+    $info=dsw_daemon_info($base);
+    if($info && dsw_daemon_probe($info)){
+      if($lock){@flock($lock,LOCK_UN);@fclose($lock);}
+      return array('ok'=>true,'persistent'=>true,'fresh'=>true);
+    }
+  }
+  if($lock){@flock($lock,LOCK_UN);@fclose($lock);}
+  return array('ok'=>false,'error'=>'daemon start timeout');
+}
+function dsw_daemon_main($base){
+  @ini_set('display_errors','0');@error_reporting(0);@set_time_limit(0);
+  $stop_file=$base.'.daemon.stop';
+  @unlink($stop_file);
+  $server=@stream_socket_server('tcp://127.0.0.1:0',$errno,$errstr,STREAM_SERVER_BIND|STREAM_SERVER_LISTEN);
+  if(!$server) return;
+  @stream_set_blocking($server,false);
+  $name=(string)@stream_socket_get_name($server,false);
+  $port=(int)substr($name,strrpos($name,':')+1);
+  $token=bin2hex(random_bytes(16));
+  $tmp=$base.'.daemon.tmp';
+  @file_put_contents($tmp,json_encode(array('pid'=>getmypid(),'port'=>$port,'token'=>$token,'started'=>time())),LOCK_EX);
+  @chmod($tmp,0600);
+  @rename($tmp,$base.'.daemon');
+  $streams=array();$inbuf='';$outbox='';$out_base=0;
+  $puller=null;$pull_need_ok=false;$pull_ok_sent=0;$pull_sent=0;
+  $pending=array();$last_activity=microtime(true);
+  while(true){
+    if(@file_exists($stop_file)) break;
+    $data=dsw_qtake($base.'.q');
+    if($data!=='') $last_activity=microtime(true);
+    if($inbuf!==''){$data=$inbuf.$data;$inbuf='';}
+    $off=0;$len=strlen($data);
+    while($len-$off>=24){
+      if(ord($data[$off])!==1){$off=$len;break;}
+      $type=ord($data[$off+1]);
+      $tid=substr($data,$off+4,8);
+      $h=unpack('Nsid/Nseq/Nplen',substr($data,$off+12,12));
+      $plen=$h['plen'];
+      if($plen>65536 || $off+24+$plen>$len) break;
+      $payload=substr($data,$off+24,$plen);
+      $off+=24+$plen;
+      $sid=$h['sid'];
+      if($type===7){$outbox.=dsw_enc($tid,7,0,0,'');continue;}
+      if($type===1){
+        if(isset($streams[$sid]) || $plen<4){$outbox.=dsw_enc($tid,6,$sid,0,'');continue;}
+        $pw=unpack('N',substr($payload,0,4))[1];
+        $target=trim(substr($payload,4));
+        if($target==='' || preg_match('/[\s\x00-\x1f]/',$target)){$outbox.=dsw_enc($tid,6,$sid,0,'');continue;}
+        $errno2=0;$errstr2='';
+        $sock=@stream_socket_client('tcp://'.$target,$errno2,$errstr2,5.0,STREAM_CLIENT_CONNECT);
+        if(!$sock){$outbox.=dsw_enc($tid,6,$sid,0,'');continue;}
+        @stream_set_blocking($sock,false);
+        $streams[$sid]=array('sock'=>$sock,'tid'=>$tid,'seq'=>0,'send_window'=>$pw,'out'=>'','client_fin'=>false,'target_fin'=>false,'shut'=>false);
+        $outbox.=dsw_enc($tid,2,$sid,0,pack('N',262144));
+        continue;
+      }
+      if(!isset($streams[$sid])) continue;
+      if($type===3){$streams[$sid]['out'].=$payload;}
+      elseif($type===4){if($plen===4){$delta=unpack('N',$payload)[1];$streams[$sid]['send_window']+=$delta;}}
+      elseif($type===5){$streams[$sid]['client_fin']=true;}
+      elseif($type===6){@fclose($streams[$sid]['sock']);unset($streams[$sid]);}
+    }
+    if($off<$len)$inbuf=substr($data,$off);
+    foreach($streams as $sid=>$st){
+      if(!isset($streams[$sid])) continue;
+      if($streams[$sid]['out']!==''){
+        $n=@fwrite($streams[$sid]['sock'],$streams[$sid]['out']);
+        if($n===false){$outbox.=dsw_enc($streams[$sid]['tid'],6,$sid,0,'');@fclose($streams[$sid]['sock']);unset($streams[$sid]);continue;}
+        if($n>0)$streams[$sid]['out']=substr($streams[$sid]['out'],$n);
+      }
+      if($streams[$sid]['client_fin'] && $streams[$sid]['out']==='' && !$streams[$sid]['shut']){
+        @stream_socket_shutdown($streams[$sid]['sock'],STREAM_SHUT_WR);
+        $streams[$sid]['shut']=true;
+      }
+    }
+    $read=array();$write=array();
+    $read[]=$server;
+    foreach($pending as $p){$read[]=$p['sock'];}
+    foreach($streams as $sid=>$st){
+      if(!$st['target_fin'] && $st['send_window']>0)$read[]=$st['sock'];
+      if($st['out']!=='')$write[]=$st['sock'];
+    }
+    if($puller){
+      $read[]=$puller;
+      if($pull_need_ok || $pull_sent<strlen($outbox))$write[]=$puller;
+    }
+    $except=null;
+    $changed=@stream_select($read,$write,$except,0,20000);
+    if($changed!==false && $changed>0){
+      if(in_array($server,$read,true)){
+        while(($conn=@stream_socket_accept($server,0))!==false){
+          @stream_set_blocking($conn,false);
+          $pending[]=array('sock'=>$conn,'buf'=>'');
+        }
+      }
+      foreach($pending as $idx=>$p){
+        if(!isset($pending[$idx])) continue;
+        if(!in_array($p['sock'],$read,true)) continue;
+        $chunk=@fread($p['sock'],512);
+        if($chunk==='' || $chunk===false){
+          if(@feof($p['sock'])){@fclose($p['sock']);unset($pending[$idx]);}
+          continue;
+        }
+        $pending[$idx]['buf'].=$chunk;
+        $nl=strpos($pending[$idx]['buf'],"\n");
+        if($nl===false){
+          if(strlen($pending[$idx]['buf'])>256){@fclose($p['sock']);unset($pending[$idx]);}
+          continue;
+        }
+        $line=trim(substr($pending[$idx]['buf'],0,$nl));
+        $sock=$pending[$idx]['sock'];unset($pending[$idx]);
+        $parts=explode(' ',$line);
+        if(count($parts)>=2 && $parts[0]==='PING'){
+          if(hash_equals($token,$parts[1])){@stream_set_blocking($sock,true);@fwrite($sock,"PONG\n");}
+          @fclose($sock);$last_activity=microtime(true);continue;
+        }
+        if(count($parts)>=3 && $parts[0]==='PULL'){
+          if(!hash_equals($token,$parts[1]) || !preg_match('/^\d+$/',$parts[2])){@fwrite($sock,"ERR_AUTH\n");@fclose($sock);continue;}
+          $cursor=(int)$parts[2];
+          $end=$out_base+strlen($outbox);
+          if($cursor<$out_base){@fwrite($sock,"ERR_STALE\n");@fclose($sock);continue;}
+          if($cursor>$end){@fwrite($sock,"ERR_AHEAD\n");@fclose($sock);continue;}
+          $cut=$cursor-$out_base;
+          if($cut>0){$outbox=substr($outbox,$cut);$out_base=$cursor;}
+          if($puller){@fclose($puller);}
+          $puller=$sock;$pull_need_ok=true;$pull_ok_sent=0;$pull_sent=0;
+          $last_activity=microtime(true);
+          continue;
+        }
+        @fwrite($sock,"ERR_BAD\n");@fclose($sock);
+      }
+      if($puller && in_array($puller,$read,true)){
+        $tmpread=@fread($puller,1024);
+        if($tmpread==='' || $tmpread===false){
+          if(@feof($puller)){@fclose($puller);$puller=null;$last_activity=microtime(true);}
+        }
+      }
+      if($puller && in_array($puller,$write,true)){
+        if($pull_need_ok){
+          $n=@fwrite($puller,substr("OK\n",$pull_ok_sent));
+          if($n===false){@fclose($puller);$puller=null;}
+          elseif($n>0){$pull_ok_sent+=$n;if($pull_ok_sent>=3){$pull_need_ok=false;$pull_ok_sent=0;}}
+        }
+        if($puller && !$pull_need_ok && $pull_sent<strlen($outbox)){
+          $n=@fwrite($puller,substr($outbox,$pull_sent));
+          if($n===false){@fclose($puller);$puller=null;}
+          elseif($n>0){$pull_sent+=$n;}
+        }
+      }
+      foreach($read as $sock){
+        if(!is_resource($sock)) continue;
+        foreach($streams as $sid=>$st){
+          if($st['sock']!==$sock) continue;
+          $want=min(16384,$st['send_window']);
+          $chunk=@fread($sock,$want);
+          if($chunk==='' || $chunk===false){
+            if(@feof($sock) && !$streams[$sid]['target_fin']){
+              $outbox.=dsw_enc($streams[$sid]['tid'],5,$sid,$streams[$sid]['seq']++,'');
+              $streams[$sid]['target_fin']=true;
+            }
+          } elseif(strlen($chunk)>0){
+            $streams[$sid]['send_window']-=strlen($chunk);
+            $outbox.=dsw_enc($streams[$sid]['tid'],3,$sid,$streams[$sid]['seq']++,$chunk);
+          }
+          break;
+        }
+      }
+      foreach($write as $sock){
+        if($sock===$puller || $sock===$server) continue;
+        foreach($streams as $sid=>$st){
+          if($st['sock']!==$sock) continue;
+          if($streams[$sid]['out']!==''){
+            $n=@fwrite($sock,$streams[$sid]['out']);
+            if($n===false){$outbox.=dsw_enc($streams[$sid]['tid'],6,$sid,0,'');@fclose($sock);unset($streams[$sid]);}
+            elseif($n>0)$streams[$sid]['out']=substr($streams[$sid]['out'],$n);
+          }
+          break;
+        }
+      }
+      foreach($streams as $sid=>$st){
+        if($st['target_fin'] && $st['client_fin'] && $st['out']===''){
+          @fclose($st['sock']);unset($streams[$sid]);
+        }
+      }
+    }
+    if(count($streams)===0 && $puller===null && count($pending)===0 && microtime(true)-$last_activity>300) break;
+  }
+  if($puller)@fclose($puller);
+  foreach($pending as $p){@fclose($p['sock']);}
+  foreach($streams as $st){@fclose($st['sock']);}
+  @fclose($server);
+  $info=dsw_daemon_info($base);
+  if($info && isset($info['pid']) && (int)$info['pid']===getmypid())@unlink($base.'.daemon');
+  @unlink($stop_file);
+}
+if(PHP_SAPI==='cli' && isset($argv[1]) && $argv[1]==='daemon'){dsw_daemon_main(isset($argv[2])?$argv[2]:'');exit;}
+$dsw_tok_hash='__TOKEN_HASH__';
+$dsw_tk=isset($_SERVER['HTTP_X_DSW_TUNNEL_TOKEN'])?(string)$_SERVER['HTTP_X_DSW_TUNNEL_TOKEN']:'';
+if($dsw_tk==='' || !function_exists('hash_equals') || !hash_equals($dsw_tok_hash, hash('sha256', $dsw_tk))){http_response_code(403);echo 'AUTH_FAIL';exit;}
+$dsw_op=isset($_GET['op'])?(string)$_GET['op']:'ping';
+$dsw_base=rtrim(sys_get_temp_dir(),'/\\').DIRECTORY_SEPARATOR.'dsw_t_'.substr($dsw_tok_hash,0,24);
+header('Cache-Control: no-store');header('X-Accel-Buffering: no');
 if($dsw_op==='ping'){header('Content-Type: application/json');echo json_encode(array('ok'=>true,'php'=>PHP_VERSION,'sapi'=>PHP_SAPI));exit;}
+if($dsw_op==='start'){header('Content-Type: application/json');echo json_encode(dsw_ensure_daemon($dsw_base));exit;}
 if($dsw_op==='probe_stream'){@ini_set('output_buffering','0');@ini_set('zlib.output_compression','0');while(ob_get_level()>0){@ob_end_flush();}ob_implicit_flush(true);header('Content-Type: application/octet-stream');echo "DSW_PROBE:0\n";@flush();usleep(150000);echo "DSW_PROBE:1\n";@flush();exit;}
 if($dsw_op==='push'){header('Content-Type: application/json');if(($_SERVER['REQUEST_METHOD']??'')!=='POST'){echo json_encode(array('ok'=>false,'error'=>'POST required'));exit;}$raw=@file_get_contents('php://input');if($raw===false)$raw='';if(strlen($raw)>1048576){echo json_encode(array('ok'=>false,'error'=>'too large'));exit;}$ok=dsw_qwrite($dsw_base.'.q',$raw);echo json_encode(array('ok'=>$ok,'bytes'=>strlen($raw)));exit;}
 if($dsw_op==='stop'){header('Content-Type: application/json');@file_put_contents($dsw_base.'.stop','1');echo json_encode(array('ok'=>true));exit;}
-if($dsw_op==='destroy'){header('Content-Type: application/json');@unlink($dsw_base.'.q');@unlink($dsw_base.'.stop');echo json_encode(array('ok'=>true));exit;}
+if($dsw_op==='destroy'){header('Content-Type: application/json');$had=@file_exists($dsw_base.'.daemon');if($had){@file_put_contents($dsw_base.'.daemon.stop','1');for($i=0;$i<20;$i++){if(!@file_exists($dsw_base.'.daemon'))break;usleep(20000);}}@unlink($dsw_base.'.daemon');@unlink($dsw_base.'.daemon.lock');@unlink($dsw_base.'.q');@unlink($dsw_base.'.stop');echo json_encode(array('ok'=>true));exit;}
 if($dsw_op!=='pull'){http_response_code(400);echo 'BAD_OP';exit;}
+@unlink($dsw_base.'.stop');
+$max_ms=isset($_GET['max_ms'])?(int)$_GET['max_ms']:15000;
+if($max_ms<200)$max_ms=200; if($max_ms>30000)$max_ms=30000;
+$cursor=isset($_GET['cursor'])?(int)$_GET['cursor']:0; if($cursor<0)$cursor=0;
 @ini_set('output_buffering','0');@ini_set('zlib.output_compression','0');
 while(ob_get_level()>0){@ob_end_flush();}
 ob_implicit_flush(true);
+$dinfo=dsw_daemon_info($dsw_base);
+if($dinfo){
+  $dsock=@stream_socket_client('tcp://127.0.0.1:'.(int)$dinfo['port'],$den,$des,1.0);
+  if(!$dsock){http_response_code(503);header('Content-Type: text/plain');echo 'DAEMON_UNAVAILABLE';exit;}
+  @stream_set_timeout($dsock,2);
+  @fwrite($dsock,"PULL ".$dinfo['token'].' '.$cursor."\n");
+  $line=@fgets($dsock,128);
+  if(!is_string($line) || trim($line)!=='OK'){
+    @fclose($dsock);http_response_code(409);header('Content-Type: text/plain');echo 'DAEMON_CURSOR_ERR';exit;
+  }
+  @stream_set_blocking($dsock,false);
+  header('Content-Type: application/octet-stream');
+  $deadline=microtime(true)+($max_ms/1000.0);
+  while(microtime(true)<$deadline){
+    if(@file_exists($dsw_base.'.stop')) break;
+    if(connection_aborted()) break;
+    $r=array($dsock);$w=null;$e=null;
+    $n=@stream_select($r,$w,$e,0,20000);
+    if($n===false) break;
+    if($n>0){
+      $chunk=@fread($dsock,65536);
+      if($chunk==='' || $chunk===false){if(@feof($dsock))break;}
+      else{echo $chunk;@flush();}
+    }
+  }
+  @fclose($dsock);
+  exit;
+}
 header('Content-Type: application/octet-stream');
-$max_ms=isset($_GET['max_ms'])?(int)$_GET['max_ms']:15000;
-if($max_ms<200)$max_ms=200; if($max_ms>30000)$max_ms=30000;
 $deadline=microtime(true)+($max_ms/1000.0);
 $max_frame=16384; $streams=array(); $inbuf=''; $out=''; $saw_open=false;
-@unlink($dsw_base.'.stop');
 while(microtime(true)<$deadline){
   if(@file_exists($dsw_base.'.stop')){break;}
   $data=dsw_qtake($dsw_base.'.q');
@@ -168,8 +447,7 @@ while(microtime(true)<$deadline){
 }
 foreach($streams as $st){ @fclose($st['sock']); }
 @flush();
-exit;
-"##;
+exit;"##;
 
 /// 生成自包含 PHP 隧道端点载荷（令牌只以 SHA-256 哈希形式出现）。
 pub fn build_php_payload(token: &str) -> String {
@@ -198,6 +476,10 @@ pub struct PhpCarrierClient {
     endpoint_url: String,
     token: String,
     client: reqwest::blocking::Client,
+    /// 是否已启用常驻 PHP 端点（daemon 模式）。
+    persistent: Arc<AtomicBool>,
+    /// 常驻模式下服务端 outbox 的绝对字节游标（最后已处理完整帧的末尾偏移）。
+    cursor: Arc<AtomicU64>,
 }
 
 impl PhpCarrierClient {
@@ -210,7 +492,38 @@ impl PhpCarrierClient {
             endpoint_url: endpoint_url.into(),
             token: token.into(),
             client: crate::protocol::transport::build_client(settings),
+            persistent: Arc::new(AtomicBool::new(false)),
+            cursor: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// 启用常驻 PHP 端点（`?op=start` 拉起后台 CLI daemon）。
+    /// 返回是否处于常驻模式；失败时保持旧版每请求载体路径（`false`）。
+    pub fn ensure_persistent(&self) -> bool {
+        let response = self
+            .client
+            .get(self.op_url("start", &[]))
+            .header(TUNNEL_TOKEN_HEADER, &self.token)
+            .timeout(Duration::from_secs(10))
+            .send();
+        let ok = match response {
+            Ok(response) => match Self::read_json(response, "start") {
+                Ok(value) if value.get("persistent") == Some(&Value::Bool(true)) => {
+                    if value.get("fresh") == Some(&Value::Bool(true)) {
+                        self.cursor.store(0, Ordering::SeqCst);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        self.persistent.store(ok, Ordering::SeqCst);
+        ok
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.persistent.load(Ordering::SeqCst)
     }
 
     pub fn endpoint_url(&self) -> &str {
@@ -382,15 +695,27 @@ impl PhpCarrierClient {
     }
 
     /// 下行：流式读取服务端返回的帧，直到端点关闭 pull、回调返回 false 或超时。
+    ///
+    /// 常驻模式下携带并推进 outbox 游标：只有回调返回 `true`（帧已被处理）才把游标
+    /// 前移该帧的编码长度；下一次 `pull` 从游标处续读，未确认字节由服务端保留重发。
+    /// 网络中断/EOF 视为窗口结束（返回 `Ok`）以便调用方用同一游标重连；仅协议畸形
+    /// （`InvalidData`）才返回错误。
     pub fn pull_stream(
         &self,
         max_ms: u64,
         mut on_frame: impl FnMut(Frame) -> bool,
     ) -> Result<(), String> {
         let max_ms = max_ms.clamp(200, MAX_PULL_WINDOW_MS);
+        let mut cursor = self.cursor.load(Ordering::SeqCst);
         let response = self
             .client
-            .get(self.op_url("pull", &[("max_ms", max_ms.to_string())]))
+            .get(self.op_url(
+                "pull",
+                &[
+                    ("max_ms", max_ms.to_string()),
+                    ("cursor", cursor.to_string()),
+                ],
+            ))
             .header(TUNNEL_TOKEN_HEADER, &self.token)
             .timeout(Duration::from_millis(max_ms + 10_000))
             .send()
@@ -400,13 +725,20 @@ impl PhpCarrierClient {
         loop {
             match read_frame(&mut reader) {
                 Ok(Some(frame)) => {
+                    let frame_len = (FRAME_HEADER_LEN + frame.payload.len()) as u64;
                     if !on_frame(frame) {
                         break;
                     }
+                    cursor = cursor.saturating_add(frame_len);
+                    self.cursor.store(cursor, Ordering::SeqCst);
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    return Err(format!("隧道载体下行帧解析失败：{error}"));
+                    if error.kind() == io::ErrorKind::InvalidData {
+                        return Err(format!("隧道载体下行帧解析失败：{error}"));
+                    }
+                    // 连接被代理/窗口终止：当前帧未完成则游标未前移，下次重连重发。
+                    break;
                 }
             }
         }
@@ -572,6 +904,8 @@ pub struct DeployedCarrier {
     pub session_id: Option<String>,
     pub probe: CarrierProbe,
     pub decision: CarrierDecision,
+    /// 是否成功拉起常驻 PHP 端点（daemon 模式：目标 socket 跨 pull 窗口保留）。
+    pub persistent: bool,
 }
 
 /// 把 PHP 隧道端点上传到目标目录并完成连通性与载体能力探测。
@@ -632,7 +966,10 @@ pub fn deploy_php_carrier(
                 .to_string(),
         );
     }
+    // 尝试拉起常驻 PHP 端点；失败则继续用旧版每请求 pull 循环（短连接）。
+    let _ = client.ensure_persistent();
     Ok(DeployedCarrier {
+        persistent: client.is_persistent(),
         client,
         remote_path,
         endpoint_url,
@@ -717,6 +1054,10 @@ mod tests {
         )
         .expect("部署 PHP 隧道载体");
         assert_eq!(deployed.decision.mode, CarrierMode::DualChannel);
+        assert!(
+            deployed.persistent && deployed.client.is_persistent(),
+            "PHP CLI 可用时应拉起常驻端点"
+        );
         assert!(
             deployed
                 .endpoint_url
