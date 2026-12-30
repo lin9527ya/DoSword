@@ -7,6 +7,28 @@
 
 ## [未发布]
 
+### 新增（P5 BIND 期望对端 CIDR/端口范围策略，2026-12-30）
+
+- **BIND 入站对端策略**（`tunnel/socks5.rs` `BindPeerPolicy`）：
+  - `Socks5Options` / `tunnel_socks_start` 新增 `bind_allowed_cidrs` /
+    `bind_denied_cidrs`（对端 IP 白/黑名单）与 `bind_port_min` / `bind_port_max`
+    （对端源端口闭区间，可只给一端，另一端默认 1 / 65535）；`src/api.ts` 同步
+    `bindAllowedCidrs` / `bindDeniedCidrs` / `bindPortMin` / `bindPortMax`；
+  - `validate_bind_peer` 在校验 `TargetGuard` 后、期望对端匹配前执行策略，不满足回
+    `rep=0x02`；非法 CIDR、端口为 0 或 `bindPortMin > bindPortMax` 在启动时拒绝；
+  - 启动时解析并缓存策略，无运行期分配开销。
+- **测试**：
+  - `bind_peer_policy_enforces_cidr_and_port_ranges`：CIDR 白名单外/黑名单、端口低于
+    下限/高于上限、仅下限/仅上限边界、非法配置拒绝；
+  - `socks5_bind_peer_policy_rejects_disallowed_peer`：真实 PHP daemon，白名单仅
+    `10.0.0.0/8`、实际对端 `127.0.0.1`，第二应答 `rep=0x02`；
+  - 既有 BIND 集成测试开启 `bindAllowedCidrs=127.0.0.0/8` 与端口范围 `1-65535` 验证
+    策略内对端正常桥接；后端 `dosword` 单测 310 项通过，前端 72 项通过。
+- **边界**：策略为服务器级（启动时固定），不支持按 BIND 请求粒度覆盖；仍只接受
+  单个入站连接；见 `docs/15` 第 3 节。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
+
 ### 新增（P5 按用户名维度限速与手工解锁，2026-12-30）
 
 - **用户名维度限速**（`tunnel/socks5.rs`）：

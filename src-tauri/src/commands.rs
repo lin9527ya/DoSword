@@ -4539,6 +4539,10 @@ pub async fn tunnel_socks_start(
     auth_window_secs: Option<u64>,
     auth_lockout_secs: Option<u64>,
     auth_username_max_failures: Option<u32>,
+    bind_allowed_cidrs: Option<Vec<String>>,
+    bind_denied_cidrs: Option<Vec<String>>,
+    bind_port_min: Option<u16>,
+    bind_port_max: Option<u16>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let audit_app = app.clone();
@@ -4557,6 +4561,10 @@ pub async fn tunnel_socks_start(
             auth_lockout_secs: auth_lockout_secs.unwrap_or(defaults.auth_lockout_secs),
             auth_username_max_failures: auth_username_max_failures
                 .unwrap_or(defaults.auth_username_max_failures),
+            bind_allowed_cidrs: bind_allowed_cidrs.unwrap_or_default(),
+            bind_denied_cidrs: bind_denied_cidrs.unwrap_or_default(),
+            bind_port_min,
+            bind_port_max,
         };
         let gate = policy::GateRequest::new(
             "tunnel.socks_start",

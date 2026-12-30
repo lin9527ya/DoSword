@@ -250,6 +250,10 @@ export type TunnelSocksStartOptions = {
   authWindowSecs?: number | null;
   authLockoutSecs?: number | null;
   authUsernameMaxFailures?: number | null;
+  bindAllowedCidrs?: string[] | null;
+  bindDeniedCidrs?: string[] | null;
+  bindPortMin?: number | null;
+  bindPortMax?: number | null;
 };
 
 export type KgQuery = {
@@ -629,6 +633,10 @@ export const api = {
       authWindowSecs: options.authWindowSecs ?? null,
       authLockoutSecs: options.authLockoutSecs ?? null,
       authUsernameMaxFailures: options.authUsernameMaxFailures ?? null,
+      bindAllowedCidrs: options.bindAllowedCidrs ?? null,
+      bindDeniedCidrs: options.bindDeniedCidrs ?? null,
+      bindPortMin: options.bindPortMin ?? null,
+      bindPortMax: options.bindPortMax ?? null,
     }),
   tunnelSocksStop: (id: string) => invoke<void>("tunnel_socks_stop", { id }),
   tunnelSocksList: () => invoke<TunnelSocksInfo[]>("tunnel_socks_list"),

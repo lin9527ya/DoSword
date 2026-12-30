@@ -61,6 +61,14 @@ pub struct Socks5Options {
     pub auth_lockout_secs: u64,
     /// 按用户名维度限速：窗口内同一用户名允许的最大失败次数（0 关闭；默认 5）。
     pub auth_username_max_failures: u32,
+    /// BIND 入站对端 IP 白名单 CIDR（非空时只允许匹配的对端）。
+    pub bind_allowed_cidrs: Vec<String>,
+    /// BIND 入站对端 IP 黑名单 CIDR。
+    pub bind_denied_cidrs: Vec<String>,
+    /// BIND 入站对端端口范围下限（含；`None` 不限制）。
+    pub bind_port_min: Option<u16>,
+    /// BIND 入站对端端口范围上限（含；`None` 不限制）。
+    pub bind_port_max: Option<u16>,
 }
 
 impl Default for Socks5Options {
@@ -77,7 +85,88 @@ impl Default for Socks5Options {
             auth_window_secs: 60,
             auth_lockout_secs: 60,
             auth_username_max_failures: 5,
+            bind_allowed_cidrs: Vec::new(),
+            bind_denied_cidrs: Vec::new(),
+            bind_port_min: None,
+            bind_port_max: None,
         }
+    }
+}
+
+fn parse_cidr_list(items: &[String], label: &str) -> Result<Vec<IpNet>, String> {
+    items
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            item.parse::<IpNet>()
+                .map_err(|error| format!("{label} CIDR 非法（{item}）：{error}"))
+        })
+        .collect()
+}
+
+/// BIND 入站对端策略：CIDR 白/黑名单 + TCP 对端源端口范围（闭区间）。
+#[derive(Debug, Clone, Default)]
+struct BindPeerPolicy {
+    allow: Vec<IpNet>,
+    deny: Vec<IpNet>,
+    port_min: Option<u16>,
+    port_max: Option<u16>,
+}
+
+impl BindPeerPolicy {
+    fn new(
+        allowed_cidrs: &[String],
+        denied_cidrs: &[String],
+        port_min: Option<u16>,
+        port_max: Option<u16>,
+    ) -> Result<Self, String> {
+        let allow = parse_cidr_list(allowed_cidrs, "BIND 对端白名单")?;
+        let deny = parse_cidr_list(denied_cidrs, "BIND 对端黑名单")?;
+        if port_min == Some(0) {
+            return Err("bindPortMin 必须在 1-65535 之间".to_string());
+        }
+        if port_max == Some(0) {
+            return Err("bindPortMax 必须在 1-65535 之间".to_string());
+        }
+        let (port_min, port_max) = match (port_min, port_max) {
+            (None, None) => (None, None),
+            (Some(min), None) => (Some(min), Some(u16::MAX)),
+            (None, Some(max)) => (Some(1), Some(max)),
+            (Some(min), Some(max)) => {
+                if min > max {
+                    return Err(format!("bindPortMin（{min}）不能大于 bindPortMax（{max}）"));
+                }
+                (Some(min), Some(max))
+            }
+        };
+        Ok(Self {
+            allow,
+            deny,
+            port_min,
+            port_max,
+        })
+    }
+
+    fn check(&self, peer: SocketAddr) -> Result<(), u8> {
+        let ip = peer.ip();
+        if !self.allow.is_empty() && !self.allow.iter().any(|network| network.contains(&ip)) {
+            return Err(0x02);
+        }
+        if self.deny.iter().any(|network| network.contains(&ip)) {
+            return Err(0x02);
+        }
+        if let Some(min) = self.port_min
+            && peer.port() < min
+        {
+            return Err(0x02);
+        }
+        if let Some(max) = self.port_max
+            && peer.port() > max
+        {
+            return Err(0x02);
+        }
+        Ok(())
     }
 }
 
@@ -547,6 +636,7 @@ struct ConnectionContext {
     client: PhpCarrierClient,
     /// BIND 在目标侧监听的地址字面量。
     bind_host: String,
+    bind_peer_policy: BindPeerPolicy,
     tunnel_id: String,
     auth_limiter: Arc<AuthLimiter>,
     audit: Option<SocksAuditSink>,
@@ -645,6 +735,12 @@ impl Socks5TunnelServer {
         let pull_stop = Arc::clone(&stop);
         thread::spawn(move || pull_loop(pull_client, pull_inner, pull_stop, wire_id, window_ms));
 
+        let bind_peer_policy = BindPeerPolicy::new(
+            &options.bind_allowed_cidrs,
+            &options.bind_denied_cidrs,
+            options.bind_port_min,
+            options.bind_port_max,
+        )?;
         let auth_limiter = Arc::new(AuthLimiter::new(
             options.auth_max_failures,
             options.auth_username_max_failures,
@@ -659,6 +755,7 @@ impl Socks5TunnelServer {
             daemon_enabled,
             client: client.clone(),
             bind_host,
+            bind_peer_policy,
             tunnel_id: tunnel_id.clone(),
             auth_limiter: Arc::clone(&auth_limiter),
             audit,
@@ -1643,6 +1740,7 @@ fn validate_bind_peer(
     if ctx.guard.check(&peer.ip().to_string()).is_err() {
         return Err(0x02);
     }
+    ctx.bind_peer_policy.check(peer)?;
     if expected_port != 0 && peer.port() != expected_port {
         return Err(0x02);
     }
@@ -2399,6 +2497,7 @@ mod tests {
                 auth_window_secs: 60,
                 auth_lockout_secs: 1,
                 auth_username_max_failures: 5,
+                ..Socks5Options::default()
             },
             Some(sink),
         )
@@ -2541,6 +2640,9 @@ mod tests {
                 username: None,
                 password: None,
                 bind_host: "127.0.0.1".into(),
+                bind_allowed_cidrs: vec!["127.0.0.0/8".into()],
+                bind_port_min: Some(1),
+                bind_port_max: Some(65535),
                 ..Socks5Options::default()
             },
         )
@@ -2729,6 +2831,7 @@ mod tests {
                 auth_window_secs: 60,
                 auth_lockout_secs: 30,
                 auth_username_max_failures: 2,
+                ..Socks5Options::default()
             },
             Some(sink),
         )
@@ -2814,6 +2917,103 @@ mod tests {
             stream.read_exact(&mut echoed).unwrap();
             assert_eq!(&echoed, b"unlocked");
         }
+        socks.stop();
+        deployed.client.destroy();
+    }
+
+    #[test]
+    fn bind_peer_policy_enforces_cidr_and_port_ranges() {
+        let policy = BindPeerPolicy::new(
+            &["127.0.0.0/8".into()],
+            &["127.0.0.2/32".into()],
+            Some(1024),
+            Some(65535),
+        )
+        .unwrap();
+        assert!(policy.check("127.0.0.1:2000".parse().unwrap()).is_ok());
+        assert!(policy.check("127.0.0.2:2000".parse().unwrap()).is_err());
+        assert!(policy.check("10.0.0.1:2000".parse().unwrap()).is_err());
+        assert!(policy.check("127.0.0.1:80".parse().unwrap()).is_err());
+        assert!(policy.check("127.0.0.1:65535".parse().unwrap()).is_ok());
+
+        let min_only = BindPeerPolicy::new(&[], &[], Some(2000), None).unwrap();
+        assert!(min_only.check("192.0.2.1:1999".parse().unwrap()).is_err());
+        assert!(min_only.check("192.0.2.1:2000".parse().unwrap()).is_ok());
+        let max_only = BindPeerPolicy::new(&[], &[], None, Some(3000)).unwrap();
+        assert!(max_only.check("192.0.2.1:3000".parse().unwrap()).is_ok());
+        assert!(max_only.check("192.0.2.1:3001".parse().unwrap()).is_err());
+        let any = BindPeerPolicy::default();
+        assert!(any.check("192.0.2.1:1".parse().unwrap()).is_ok());
+
+        assert!(BindPeerPolicy::new(&["bad-cidr".into()], &[], None, None).is_err());
+        assert!(BindPeerPolicy::new(&[], &[], Some(0), None).is_err());
+        assert!(BindPeerPolicy::new(&[], &[], None, Some(0)).is_err());
+        assert!(BindPeerPolicy::new(&[], &[], Some(2000), Some(1000)).is_err());
+    }
+
+    #[test]
+    fn socks5_bind_peer_policy_rejects_disallowed_peer() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-socks5-bind-deny-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let server = PhpServer::start(dir.clone());
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", server.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 PHP 隧道载体");
+        let socks = Socks5TunnelServer::start(
+            "tun_socks_bind_deny".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 2000,
+                allowed_cidrs: Vec::new(),
+                denied_cidrs: Vec::new(),
+                username: None,
+                password: None,
+                bind_host: "127.0.0.1".into(),
+                // 只允许 10.0.0.0/8 对端，实际连入为 127.0.0.1 → 应拒绝
+                bind_allowed_cidrs: vec!["10.0.0.0/8".into()],
+                ..Socks5Options::default()
+            },
+        )
+        .expect("启动 SOCKS5");
+        let mut ctrl = TcpStream::connect(("127.0.0.1", socks.port())).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        ctrl.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        crate::proxy_chain::socks5_greet(&mut ctrl, None).unwrap();
+        ctrl.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut first = [0u8; 10];
+        ctrl.read_exact(&mut first).unwrap();
+        assert_eq!(first[1], 0x00);
+        let bound_port = u16::from_be_bytes([first[8], first[9]]);
+        let peer = std::thread::spawn(move || {
+            let _ = TcpStream::connect(("127.0.0.1", bound_port));
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let mut second = [0u8; 10];
+        ctrl.read_exact(&mut second).unwrap();
+        assert_eq!(second[0], 0x05);
+        assert_eq!(second[1], 0x02, "对端不在 BIND CIDR 白名单应回 rep=0x02");
+        peer.join().unwrap();
         socks.stop();
         deployed.client.destroy();
     }
