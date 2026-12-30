@@ -7,6 +7,33 @@
 
 ## [未发布]
 
+### 新增（P5 目标侧解析结果缓存与解析策略，2026-12-30）
+
+- **目标侧 DNS 解析缓存**（`tunnel/socks5.rs` `DnsResolver`）：
+  - 按归一化 host（trim / 小写 / 去尾点）缓存 PHP `?op=resolve` 结果，共享于
+    CONNECT / UDP ASSOCIATE / BIND 期望对端校验；
+  - 新增 `dnsCacheTtlSecs`（默认 60，0 关闭正向缓存）与
+    `dnsNegativeCacheTtlSecs`（默认 10，0 关闭失败/空结果负缓存）；
+  - 缓存上限 256 条，满时先清理过期项再淘汰最早到期项；缓存不绕过目标守卫，
+    每次使用仍对全部解析 IP 执行 `TargetGuard` 复检。
+- **多 IP 解析策略**：
+  - 新增 `dnsPrefer`：`any`（默认，解析顺序）/ `ipv4` / `ipv6`（优先族存在时
+    仅在该族内选，否则回退全部）；非法值启动时拒绝；
+  - 新增 `dnsRoundRobin`（默认 false）：为 true 时在候选族内按原子序号轮询固定 IP，
+    缓存命中时同样轮换；
+  - `Socks5Options`、`tunnel_socks_start` 与 `src/api.ts` 同步透传
+    `dnsCacheTtlSecs` / `dnsNegativeCacheTtlSecs` / `dnsPrefer` / `dnsRoundRobin`。
+- **测试**：
+  - 新增 `dns_resolver_caches_results_and_applies_resolution_policy`（本地假 resolve
+    端点计数：host 归一化正缓存命中、轮询切换 IP、空结果负缓存、TTL 过期重解析、
+    `dnsPrefer=ipv6` 选 `::1` 且任一解析 IP 未过 CIDR 复检仍拒绝）；
+  - 新增 `socks5_dns_prefer_validation_rejects_unknown_policy`；
+  - 扩展 `forbidden_targets_and_cidr_guard_are_enforced` 覆盖优选族/回退/轮询/非法值；
+  - 后端 `dosword` 单测 320 项通过，前端 72 项通过。
+- **边界**：缓存条目按 SOCKS5 服务实例隔离，随隧道监听器销毁；缓存只保存目标侧
+  解析结果，策略复检每次执行；多线程并发未命中可能重复解析一次。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 UDP 关联空闲超时与多目标流回收，2026-12-30）
 
 - **UDP ASSOCIATE 空闲超时**（`tunnel/socks5.rs`）：

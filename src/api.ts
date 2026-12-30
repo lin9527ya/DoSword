@@ -260,6 +260,10 @@ export type TunnelSocksStartOptions = {
   udpIdleTimeoutSecs?: number | null;
   udpTargetIdleTimeoutSecs?: number | null;
   udpMaxTargets?: number | null;
+  dnsCacheTtlSecs?: number | null;
+  dnsNegativeCacheTtlSecs?: number | null;
+  dnsPrefer?: string | null;
+  dnsRoundRobin?: boolean | null;
 };
 
 export type KgQuery = {
@@ -649,6 +653,10 @@ export const api = {
       udpIdleTimeoutSecs: options.udpIdleTimeoutSecs ?? null,
       udpTargetIdleTimeoutSecs: options.udpTargetIdleTimeoutSecs ?? null,
       udpMaxTargets: options.udpMaxTargets ?? null,
+      dnsCacheTtlSecs: options.dnsCacheTtlSecs ?? null,
+      dnsNegativeCacheTtlSecs: options.dnsNegativeCacheTtlSecs ?? null,
+      dnsPrefer: options.dnsPrefer ?? null,
+      dnsRoundRobin: options.dnsRoundRobin ?? null,
     }),
   tunnelSocksStop: (id: string) => invoke<void>("tunnel_socks_stop", { id }),
   tunnelSocksList: () => invoke<TunnelSocksInfo[]>("tunnel_socks_list"),

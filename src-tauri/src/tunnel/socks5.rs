@@ -20,7 +20,7 @@ use std::io::{self, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -80,6 +80,14 @@ pub struct Socks5Options {
     pub udp_target_idle_timeout_secs: u64,
     /// UDP ASSOCIATE 单一关联最多并发的目标伪流数（1–64，默认 32），超限按最久未活动目标回收。
     pub udp_max_targets: u32,
+    /// 目标侧域名解析正向结果缓存 TTL（秒，默认 60；0 关闭）。
+    pub dns_cache_ttl_secs: u64,
+    /// 目标侧域名解析失败/空结果负缓存 TTL（秒，默认 10；0 关闭）。
+    pub dns_negative_cache_ttl_secs: u64,
+    /// 多 IP 选择策略：`any`（默认，按解析顺序）/ `ipv4` / `ipv6`（优先族无结果时回退）。
+    pub dns_prefer: String,
+    /// 多 IP 时是否按解析列表轮询（默认 false，始终选策略排序后的首个 IP）。
+    pub dns_round_robin: bool,
 }
 
 impl Default for Socks5Options {
@@ -106,6 +114,10 @@ impl Default for Socks5Options {
             udp_idle_timeout_secs: 120,
             udp_target_idle_timeout_secs: 60,
             udp_max_targets: 32,
+            dns_cache_ttl_secs: 60,
+            dns_negative_cache_ttl_secs: 10,
+            dns_prefer: "any".to_string(),
+            dns_round_robin: false,
         }
     }
 }
@@ -847,8 +859,6 @@ struct ConnectionContext {
     credentials: Option<(String, String)>,
     /// 常驻 PHP daemon 可用时才开启 UDP ASSOCIATE / BIND（伪流由 daemon 实现）。
     daemon_enabled: bool,
-    /// 目标侧 PHP 端点客户端（用于域名解析后 IP 策略复检）。
-    client: PhpCarrierClient,
     /// BIND 在目标侧监听的地址字面量。
     bind_host: String,
     bind_peer_policy: BindPeerPolicy,
@@ -864,6 +874,8 @@ struct ConnectionContext {
     udp_target_idle_timeout: Option<Duration>,
     /// UDP ASSOCIATE 单关联最大目标伪流数（1–64）。
     udp_max_targets: u32,
+    /// 目标侧域名解析缓存与多 IP 选择策略。
+    dns: DnsResolver,
     tunnel_id: String,
     auth_limiter: Arc<AuthLimiter>,
     audit: Option<SocksAuditSink>,
@@ -933,6 +945,7 @@ impl Socks5TunnelServer {
         if options.udp_max_targets == 0 || options.udp_max_targets > 64 {
             return Err("udpMaxTargets 必须在 1-64 之间".to_string());
         }
+        let dns_prefer = DnsPrefer::parse(&options.dns_prefer)?;
         // 优先确保常驻 PHP 端点在线（跨 pull 窗口保持目标 socket）；失败则回落旧版。
         let _ = client.ensure_persistent();
         let daemon_enabled = client.is_persistent();
@@ -982,6 +995,15 @@ impl Socks5TunnelServer {
             .then(|| Duration::from_secs(options.udp_idle_timeout_secs));
         let udp_target_idle_timeout = (options.udp_target_idle_timeout_secs > 0)
             .then(|| Duration::from_secs(options.udp_target_idle_timeout_secs));
+        let dns = DnsResolver::new(
+            client.clone(),
+            (options.dns_cache_ttl_secs > 0)
+                .then(|| Duration::from_secs(options.dns_cache_ttl_secs)),
+            (options.dns_negative_cache_ttl_secs > 0)
+                .then(|| Duration::from_secs(options.dns_negative_cache_ttl_secs)),
+            dns_prefer,
+            options.dns_round_robin,
+        );
         let auth_limiter = Arc::new(AuthLimiter::new(
             options.auth_max_failures,
             options.auth_username_max_failures,
@@ -994,7 +1016,6 @@ impl Socks5TunnelServer {
             guard,
             credentials,
             daemon_enabled,
-            client: client.clone(),
             bind_host,
             bind_peer_policy,
             bind_idle_timeout,
@@ -1003,6 +1024,7 @@ impl Socks5TunnelServer {
             udp_idle_timeout,
             udp_target_idle_timeout,
             udp_max_targets: options.udp_max_targets,
+            dns,
             tunnel_id: tunnel_id.clone(),
             auth_limiter: Arc::clone(&auth_limiter),
             audit,
@@ -1580,34 +1602,188 @@ fn server_socks5_handshake(
     })
 }
 
+#[derive(Debug)]
 enum TargetReject {
     Policy,
     ResolveFailed,
 }
 
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
+
+/// 多 IP 解析选择策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DnsPrefer {
+    Any,
+    Ipv4,
+    Ipv6,
+}
+
+impl DnsPrefer {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "any" => Ok(Self::Any),
+            "ipv4" => Ok(Self::Ipv4),
+            "ipv6" => Ok(Self::Ipv6),
+            other => Err(format!(
+                "dnsPrefer 必须为 any / ipv4 / ipv6（当前：{other}）"
+            )),
+        }
+    }
+}
+
+struct DnsCacheEntry {
+    result: Result<Vec<IpAddr>, String>,
+    expires_at: Instant,
+}
+
+/// 目标侧域名解析器：带正/负结果 TTL 缓存（按归一化 host 键）与多 IP 选择策略。
+/// 缓存只保存目标侧解析结果；每次使用仍由 [`check_resolved_ips`] 对全部 IP 做策略复检。
+struct DnsResolver {
+    client: PhpCarrierClient,
+    cache: Mutex<HashMap<String, DnsCacheEntry>>,
+    positive_ttl: Option<Duration>,
+    negative_ttl: Option<Duration>,
+    prefer: DnsPrefer,
+    round_robin: bool,
+    next_index: AtomicU64,
+}
+
+impl DnsResolver {
+    fn new(
+        client: PhpCarrierClient,
+        positive_ttl: Option<Duration>,
+        negative_ttl: Option<Duration>,
+        prefer: DnsPrefer,
+        round_robin: bool,
+    ) -> Self {
+        Self {
+            client,
+            cache: Mutex::new(HashMap::new()),
+            positive_ttl,
+            negative_ttl,
+            prefer,
+            round_robin,
+            next_index: AtomicU64::new(0),
+        }
+    }
+
+    fn normalize_host(host: &str) -> String {
+        host.trim().trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    fn cached(&self, key: &str) -> Option<Result<Vec<IpAddr>, String>> {
+        if self.positive_ttl.is_none() && self.negative_ttl.is_none() {
+            return None;
+        }
+        let mut cache = self.cache.lock().ok()?;
+        let entry = cache.get(key)?;
+        if Instant::now() < entry.expires_at {
+            return Some(entry.result.clone());
+        }
+        cache.remove(key);
+        None
+    }
+
+    fn store(&self, key: &str, result: &Result<Vec<IpAddr>, String>) {
+        let negative = result.as_ref().map_or(true, |ips| ips.is_empty());
+        let ttl = if negative {
+            self.negative_ttl
+        } else {
+            self.positive_ttl
+        };
+        let Some(ttl) = ttl else {
+            return;
+        };
+        let Ok(mut cache) = self.cache.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if !cache.contains_key(key) && cache.len() >= DNS_CACHE_MAX_ENTRIES {
+            cache.retain(|_, entry| entry.expires_at > now);
+            if cache.len() >= DNS_CACHE_MAX_ENTRIES
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(host, _)| host.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            key.to_string(),
+            DnsCacheEntry {
+                result: result.clone(),
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        let key = Self::normalize_host(host);
+        if let Some(hit) = self.cached(&key) {
+            return hit;
+        }
+        let result = self.client.resolve_host(&key);
+        self.store(&key, &result);
+        result
+    }
+
+    fn pinned(&self, guard: &TargetGuard, host: &str) -> Result<String, TargetReject> {
+        let ips = self
+            .resolve_host(host)
+            .map_err(|_| TargetReject::ResolveFailed)?;
+        let index = if self.round_robin {
+            let seq = self.next_index.fetch_add(1, Ordering::Relaxed);
+            Some(usize::try_from(seq).unwrap_or(usize::MAX))
+        } else {
+            None
+        };
+        check_resolved_ips(guard, host, &ips, self.prefer, index).map_err(|_| TargetReject::Policy)
+    }
+}
+
 /// 对目标侧解析返回的 IP 列表逐个做策略复检（元数据/链路本地 + CIDR 白/黑名单）。
 /// 要求**所有**解析结果都通过，任一被拒绝即拒绝该域名，避免多 A 记录集合绕过；
-/// 通过后返回首个 IP 作为固定连接地址（消除 DNS rebinding / 二次解析差异）。
-fn check_resolved_ips(guard: &TargetGuard, host: &str, ips: &[IpAddr]) -> Result<String, String> {
+/// 通过后按 `prefer` 策略选择候选族（优选族为空时回退全部），再按
+/// `round_robin_index`（`None` 取首个）选出固定连接 IP。
+fn check_resolved_ips(
+    guard: &TargetGuard,
+    host: &str,
+    ips: &[IpAddr],
+    prefer: DnsPrefer,
+    round_robin_index: Option<usize>,
+) -> Result<String, String> {
     if ips.is_empty() {
         return Err(format!("域名 {host} 未解析到任何 IP"));
     }
-    let mut chosen: Option<String> = None;
     for ip in ips {
         let text = ip.to_string();
         guard
             .check(&text)
             .map_err(|reason| format!("域名 {host} 解析得到的 {text} 未通过策略复检：{reason}"))?;
-        if chosen.is_none() {
-            chosen = Some(text);
-        }
     }
-    Ok(chosen.expect("ips 非空"))
+    let preferred: Vec<IpAddr> = match prefer {
+        DnsPrefer::Any => ips.to_vec(),
+        DnsPrefer::Ipv4 => {
+            let v4: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv4()).collect();
+            if v4.is_empty() { ips.to_vec() } else { v4 }
+        }
+        DnsPrefer::Ipv6 => {
+            let v6: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv6()).collect();
+            if v6.is_empty() { ips.to_vec() } else { v6 }
+        }
+    };
+    let chosen = match round_robin_index {
+        Some(index) => preferred[index % preferred.len()],
+        None => preferred[0],
+    };
+    Ok(chosen.to_string())
 }
 
 /// 将 SOCKS5 请求目标解析为可固定连接的 IP：
 /// - IP 字面量直接走 `TargetGuard`；
-/// - 域名先由目标侧 PHP 端点解析，再对全部解析 IP 做策略复检，返回首个通过策略的 IP。
+/// - 域名先由目标侧 PHP 端点解析（经 TTL 缓存），再对全部解析 IP 做策略复检，
+///   按解析策略选出固定 IP。
 fn resolve_pinned_target(ctx: &ConnectionContext, host: &str) -> Result<String, TargetReject> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         ctx.guard
@@ -1618,11 +1794,7 @@ fn resolve_pinned_target(ctx: &ConnectionContext, host: &str) -> Result<String, 
     if is_forbidden_target(host) {
         return Err(TargetReject::Policy);
     }
-    let ips = ctx
-        .client
-        .resolve_host(host)
-        .map_err(|_| TargetReject::ResolveFailed)?;
-    check_resolved_ips(&ctx.guard, host, &ips).map_err(|_| TargetReject::Policy)
+    ctx.dns.pinned(&ctx.guard, host)
 }
 
 fn sanitize_username(raw: &str) -> Option<String> {
@@ -2102,7 +2274,7 @@ fn validate_bind_peer(
         }
         return Err(BindPeerReject::Mismatch(0x02));
     }
-    match ctx.client.resolve_host(expected_host) {
+    match ctx.dns.resolve_host(expected_host) {
         Ok(ips) if ips.iter().any(|ip| *ip == peer.ip()) => Ok(()),
         Ok(_) => Err(BindPeerReject::Mismatch(0x02)),
         Err(_) => Err(BindPeerReject::Mismatch(0x04)),
@@ -2685,6 +2857,7 @@ mod tests {
     use crate::tunnel::webshell::deploy_php_carrier;
     use dosword_sdk::domain::AppSettings;
     use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
 
     fn deploy_socks_test_carrier(
         label: &str,
@@ -2922,6 +3095,77 @@ mod tests {
             .unwrap();
     }
 
+    struct FakeResolveServer {
+        port: u16,
+        hits: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl FakeResolveServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_hits = Arc::clone(&hits);
+            let thread_stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 512];
+                            while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(count) => buf.extend_from_slice(&tmp[..count]),
+                                }
+                            }
+                            let request = String::from_utf8_lossy(&buf);
+                            let first_line = request.lines().next().unwrap_or("");
+                            let host = first_line
+                                .split_whitespace()
+                                .nth(1)
+                                .and_then(|target| target.split("host=").nth(1))
+                                .and_then(|rest| rest.split('&').next())
+                                .unwrap_or("");
+                            thread_hits.fetch_add(1, Ordering::SeqCst);
+                            let body = match host {
+                                "empty.test" => r#"{"ok":true,"ips":[]}"#,
+                                "v6.test" => r#"{"ok":true,"ips":["127.0.0.1","::1"]}"#,
+                                _ => r#"{"ok":true,"ips":["127.0.0.1","127.0.0.2"]}"#,
+                            };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self { port, hits, stop }
+        }
+
+        fn endpoint(&self) -> String {
+            format!("http://127.0.0.1:{}/shell.php", self.port)
+        }
+    }
+
+    impl Drop for FakeResolveServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn open_udp_association(socks_port: u16) -> (TcpStream, SocketAddr) {
         let mut control = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
         control
@@ -3004,13 +3248,88 @@ mod tests {
         let denied = ["10.1.2.3".parse::<IpAddr>().unwrap()];
         let metadata = ["169.254.169.254".parse::<IpAddr>().unwrap()];
         assert_eq!(
-            check_resolved_ips(&guard, "ok.example", &[IpAddr::V4(ip)]).unwrap(),
+            check_resolved_ips(
+                &guard,
+                "ok.example",
+                &[IpAddr::V4(ip)],
+                DnsPrefer::Any,
+                None
+            )
+            .unwrap(),
             "10.2.3.4"
         );
-        assert!(check_resolved_ips(&guard, "mixed.example", &mixed).is_err());
-        assert!(check_resolved_ips(&guard, "deny.example", &denied).is_err());
-        assert!(check_resolved_ips(&TargetGuard::default(), "meta.example", &metadata).is_err());
-        assert!(check_resolved_ips(&guard, "empty.example", &[]).is_err());
+        assert!(check_resolved_ips(&guard, "mixed.example", &mixed, DnsPrefer::Any, None).is_err());
+        assert!(check_resolved_ips(&guard, "deny.example", &denied, DnsPrefer::Any, None).is_err());
+        assert!(
+            check_resolved_ips(
+                &TargetGuard::default(),
+                "meta.example",
+                &metadata,
+                DnsPrefer::Any,
+                None
+            )
+            .is_err()
+        );
+        assert!(check_resolved_ips(&guard, "empty.example", &[], DnsPrefer::Any, None).is_err());
+
+        // 解析策略：优先族 / 多 IP 轮询 / 优选族为空时回退
+        let unrestricted = TargetGuard::default();
+        let v4a: IpAddr = "127.0.0.1".parse().unwrap();
+        let v4b: IpAddr = "127.0.0.2".parse().unwrap();
+        let v6a: IpAddr = "::1".parse().unwrap();
+        let v6b: IpAddr = "::2".parse().unwrap();
+        let all = [v4a, v6a, v4b, v6b];
+        assert_eq!(
+            check_resolved_ips(&unrestricted, "all.example", &all, DnsPrefer::Any, None).unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            check_resolved_ips(&unrestricted, "all.example", &all, DnsPrefer::Any, Some(2))
+                .unwrap(),
+            "127.0.0.2"
+        );
+        assert_eq!(
+            check_resolved_ips(&unrestricted, "all.example", &all, DnsPrefer::Ipv4, Some(1))
+                .unwrap(),
+            "127.0.0.2"
+        );
+        assert_eq!(
+            check_resolved_ips(&unrestricted, "all.example", &all, DnsPrefer::Ipv6, None).unwrap(),
+            "::1"
+        );
+        assert_eq!(
+            check_resolved_ips(&unrestricted, "all.example", &all, DnsPrefer::Ipv6, Some(1))
+                .unwrap(),
+            "::2"
+        );
+        assert_eq!(
+            check_resolved_ips(
+                &unrestricted,
+                "v4only.example",
+                &[v4a, v4b],
+                DnsPrefer::Ipv6,
+                None
+            )
+            .unwrap(),
+            "127.0.0.1",
+            "无 IPv6 时应回退 IPv4"
+        );
+        let policy_error = check_resolved_ips(
+            &TargetGuard::new(&["127.0.0.0/8".into()], &[]).unwrap(),
+            "mixed.example",
+            &[v4a, v6a],
+            DnsPrefer::Ipv6,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            policy_error.contains("::1") && policy_error.contains("白名单"),
+            "任一解析 IP 未通过策略复检即拒绝（即使不是最终选中的族）：{policy_error}"
+        );
+        assert_eq!(DnsPrefer::parse(" any ").unwrap(), DnsPrefer::Any);
+        assert_eq!(DnsPrefer::parse("IPv4").unwrap(), DnsPrefer::Ipv4);
+        assert_eq!(DnsPrefer::parse("ipv6").unwrap(), DnsPrefer::Ipv6);
+        assert!(DnsPrefer::parse("ipv5").is_err());
     }
 
     #[test]
@@ -4585,5 +4904,88 @@ mod tests {
             };
             assert!(error.contains("udpMaxTargets"), "{error}");
         }
+    }
+
+    #[test]
+    fn dns_resolver_caches_results_and_applies_resolution_policy() {
+        let server = FakeResolveServer::start();
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(server.endpoint(), "token", &settings);
+        let resolver = DnsResolver::new(
+            client,
+            Some(Duration::from_millis(300)),
+            Some(Duration::from_millis(300)),
+            DnsPrefer::Any,
+            true,
+        );
+        let expected = vec![
+            "127.0.0.1".parse::<IpAddr>().unwrap(),
+            "127.0.0.2".parse::<IpAddr>().unwrap(),
+        ];
+
+        // 1) 正缓存 + host 归一化（大小写/尾点命中同一缓存项）
+        assert_eq!(resolver.resolve_host("Example.Test.").unwrap(), expected);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(resolver.resolve_host("example.test").unwrap(), expected);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+
+        // 2) 多 IP 轮询：缓存命中时仍按顺序切换固定 IP
+        let guard = TargetGuard::default();
+        assert_eq!(
+            resolver.pinned(&guard, "example.test").unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            resolver.pinned(&guard, "example.test").unwrap(),
+            "127.0.0.2"
+        );
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
+
+        // 3) 负缓存：空结果在 TTL 内只请求一次
+        assert!(resolver.resolve_host("empty.test").unwrap().is_empty());
+        assert!(resolver.resolve_host("empty.test").unwrap().is_empty());
+        assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+
+        // 4) TTL 过期后重新请求目标侧解析
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(resolver.resolve_host("example.test").unwrap(), expected);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 3);
+
+        // 5) 优先 IPv6：只选 IPv6 候选；全部解析 IP 仍须通过策略复检
+        let resolver_v6 = DnsResolver::new(
+            PhpCarrierClient::new(server.endpoint(), "token", &settings),
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(30)),
+            DnsPrefer::Ipv6,
+            true,
+        );
+        assert_eq!(resolver_v6.pinned(&guard, "v6.test").unwrap(), "::1");
+        let v4_only = TargetGuard::new(&["127.0.0.0/8".into()], &[]).unwrap();
+        assert!(matches!(
+            resolver_v6.pinned(&v4_only, "v6.test"),
+            Err(TargetReject::Policy)
+        ));
+    }
+
+    #[test]
+    fn socks5_dns_prefer_validation_rejects_unknown_policy() {
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(
+            "http://127.0.0.1:1/.dsw_t_dns_validation.php",
+            "token",
+            &settings,
+        );
+        let result = Socks5TunnelServer::start(
+            "tun_socks_dns_bad".into(),
+            client,
+            Socks5Options {
+                dns_prefer: "ipv5".into(),
+                ..Socks5Options::default()
+            },
+        );
+        let Err(error) = result else {
+            panic!("dnsPrefer=ipv5 应被拒绝");
+        };
+        assert!(error.contains("dnsPrefer"), "{error}");
     }
 }

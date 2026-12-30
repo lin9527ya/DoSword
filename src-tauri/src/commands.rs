@@ -4549,6 +4549,10 @@ pub async fn tunnel_socks_start(
     udp_idle_timeout_secs: Option<u64>,
     udp_target_idle_timeout_secs: Option<u64>,
     udp_max_targets: Option<u32>,
+    dns_cache_ttl_secs: Option<u64>,
+    dns_negative_cache_ttl_secs: Option<u64>,
+    dns_prefer: Option<String>,
+    dns_round_robin: Option<bool>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let audit_app = app.clone();
@@ -4582,6 +4586,11 @@ pub async fn tunnel_socks_start(
             udp_target_idle_timeout_secs: udp_target_idle_timeout_secs
                 .unwrap_or(defaults.udp_target_idle_timeout_secs),
             udp_max_targets: udp_max_targets.unwrap_or(defaults.udp_max_targets),
+            dns_cache_ttl_secs: dns_cache_ttl_secs.unwrap_or(defaults.dns_cache_ttl_secs),
+            dns_negative_cache_ttl_secs: dns_negative_cache_ttl_secs
+                .unwrap_or(defaults.dns_negative_cache_ttl_secs),
+            dns_prefer: dns_prefer.unwrap_or(defaults.dns_prefer),
+            dns_round_robin: dns_round_robin.unwrap_or(defaults.dns_round_robin),
         };
         let gate = policy::GateRequest::new(
             "tunnel.socks_start",
