@@ -344,6 +344,7 @@ $dsw_base=rtrim(sys_get_temp_dir(),'/\\').DIRECTORY_SEPARATOR.'dsw_t_'.substr($d
 header('Cache-Control: no-store');header('X-Accel-Buffering: no');
 if($dsw_op==='ping'){header('Content-Type: application/json');echo json_encode(array('ok'=>true,'php'=>PHP_VERSION,'sapi'=>PHP_SAPI));exit;}
 if($dsw_op==='start'){header('Content-Type: application/json');echo json_encode(dsw_ensure_daemon($dsw_base));exit;}
+if($dsw_op==='resolve'){header('Content-Type: application/json');$host=isset($_GET['host'])?trim((string)$_GET['host']):'';if($host==='' || strlen($host)>253 || preg_match('/[\s\x00-\x1f]/',$host)){echo json_encode(array('ok'=>false,'error'=>'bad host'));exit;}$ips=array();$v4=@gethostbynamel($host);if(is_array($v4)){foreach($v4 as $ip){if(filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4))$ips[$ip]=true;}}$aaaa=@dns_get_record($host,DNS_AAAA);if(is_array($aaaa)){foreach($aaaa as $rec){if(isset($rec['ipv6']) && filter_var($rec['ipv6'],FILTER_VALIDATE_IP,FILTER_FLAG_IPV6))$ips[$rec['ipv6']]=true;}}if(filter_var($host,FILTER_VALIDATE_IP)){$ips[$host]=true;}echo json_encode(array('ok'=>true,'ips'=>array_keys($ips)));exit;}
 if($dsw_op==='probe_stream'){@ini_set('output_buffering','0');@ini_set('zlib.output_compression','0');while(ob_get_level()>0){@ob_end_flush();}ob_implicit_flush(true);header('Content-Type: application/octet-stream');echo "DSW_PROBE:0\n";@flush();usleep(150000);echo "DSW_PROBE:1\n";@flush();exit;}
 if($dsw_op==='push'){header('Content-Type: application/json');if(($_SERVER['REQUEST_METHOD']??'')!=='POST'){echo json_encode(array('ok'=>false,'error'=>'POST required'));exit;}$raw=@file_get_contents('php://input');if($raw===false)$raw='';if(strlen($raw)>1048576){echo json_encode(array('ok'=>false,'error'=>'too large'));exit;}$ok=dsw_qwrite($dsw_base.'.q',$raw);echo json_encode(array('ok'=>$ok,'bytes'=>strlen($raw)));exit;}
 if($dsw_op==='stop'){header('Content-Type: application/json');@file_put_contents($dsw_base.'.stop','1');echo json_encode(array('ok'=>true));exit;}
@@ -636,6 +637,31 @@ impl PhpCarrierClient {
             .send()
             .map_err(|error| format!("隧道载体不可达：{error}"))?;
         Self::read_json(response, "ping")
+    }
+
+    /// 在目标侧（PHP 端点所在主机）解析域名，返回去重后的 IP 列表。
+    /// 供本地 SOCKS5 入口做「解析后 IP 策略复检 + 固定 IP 连接」。
+    pub fn resolve_host(&self, host: &str) -> Result<Vec<std::net::IpAddr>, String> {
+        let response = self
+            .client
+            .get(self.op_url("resolve", &[("host", host.to_string())]))
+            .header(TUNNEL_TOKEN_HEADER, &self.token)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .map_err(|error| format!("目标侧域名解析请求失败：{error}"))?;
+        let value = Self::read_json(response, "resolve")?;
+        let mut ips = Vec::new();
+        if let Some(items) = value.get("ips").and_then(Value::as_array) {
+            for item in items {
+                if let Some(text) = item.as_str()
+                    && let Ok(ip) = text.parse::<std::net::IpAddr>()
+                    && !ips.contains(&ip)
+                {
+                    ips.push(ip);
+                }
+            }
+        }
+        Ok(ips)
     }
 
     /// 探测下行能否边写边 flush：端点间隔 150ms 输出两行标记，按客户端观察到的

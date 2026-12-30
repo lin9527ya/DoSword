@@ -7,6 +7,30 @@
 
 ## [未发布]
 
+### 新增（P5 域名解析后 IP 策略复检，2026-12-30）
+
+- **目标侧 DNS 解析端点**（`webshell.rs` PHP 模板）：新增 `?op=resolve&host=...`
+  （鉴权后）用 `gethostbynamel` + `dns_get_record(..., DNS_AAAA)` 在目标主机解析域名，
+  返回去重后的 IP 列表；`PhpCarrierClient::resolve_host` 封装调用并解析为 `IpAddr`。
+- **SOCKS5 解析后策略复检**（`socks5.rs`）：
+  - `resolve_pinned_target`：IP 字面量直接过 `TargetGuard`；域名先查元数据/链路本地
+    主机名黑名单，再调用目标侧 `resolve_host`；
+  - `check_resolved_ips`：对**全部**解析 IP 逐个调用 `TargetGuard.check`
+    （元数据/链路本地/未指定 IP + CIDR 白/黑名单），任一不通过即整体拒绝（防多 A
+    记录混入绕过）；通过后固定首个 IP 作为连接地址；
+  - TCP `CONNECT` 与 UDP `UDP ASSOCIATE` 的每个目标首次建流均走该流程：实际 OPEN
+    目标（`udp:` 伪流或 TCP）使用固定 IP 字面量，消除 DNS rebinding / 二次解析差异；
+    UDP 响应头仍保留客户端请求的原始域名地址；TCP 策略拒绝回 `0x02`、解析失败回
+    `0x04`，UDP 解析/策略失败直接丢弃；
+  - 配置 CIDR 白/黑名单时不再一律拒绝域名，而是按解析后 IP 逐项匹配。
+- **测试**：`socks5_auth_and_udp_associate_through_real_php_carrier` 增加域名
+  `localhost` 的 CONNECT 与 UDP 往返（响应头为 ATYP=3 域名）；`check_resolved_ips`
+  单测覆盖混合白名单外/黑名单/元数据/空解析结果；后端 `dosword` 单测 304 项通过。
+- **边界**：解析发生在 PHP 端点所在主机，解析失败按 fail-closed 处理；UDP 每个目标
+  首次建流时解析、暂未缓存；未做解析结果轮询/IPv6 优先级策略（见 `docs/15` 第 3 节）。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
+
 ### 新增（P5 SOCKS5 UDP 与认证，2026-12-30）
 
 - **SOCKS5 用户名密码认证（RFC 1929）**：

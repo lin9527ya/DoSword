@@ -193,6 +193,8 @@ struct ConnectionContext {
     credentials: Option<(String, String)>,
     /// 常驻 PHP daemon 可用时才开启 UDP ASSOCIATE（UDP 伪流由 daemon 实现）。
     udp_enabled: bool,
+    /// 目标侧 PHP 端点客户端（用于域名解析后 IP 策略复检）。
+    client: PhpCarrierClient,
 }
 
 /// 本地 SOCKS5 监听器（每条隧道一个）。`Drop` 时停止监听并通知载体退出。
@@ -275,6 +277,7 @@ impl Socks5TunnelServer {
             guard,
             credentials,
             udp_enabled,
+            client: client.clone(),
         });
         let accept_stop = Arc::clone(&stop);
         thread::spawn(move || accept_loop(listener, ctx, accept_stop));
@@ -746,6 +749,51 @@ fn server_socks5_handshake(
     Ok(SocksRequest { kind, host, port })
 }
 
+enum TargetReject {
+    Policy,
+    ResolveFailed,
+}
+
+/// 对目标侧解析返回的 IP 列表逐个做策略复检（元数据/链路本地 + CIDR 白/黑名单）。
+/// 要求**所有**解析结果都通过，任一被拒绝即拒绝该域名，避免多 A 记录集合绕过；
+/// 通过后返回首个 IP 作为固定连接地址（消除 DNS rebinding / 二次解析差异）。
+fn check_resolved_ips(guard: &TargetGuard, host: &str, ips: &[IpAddr]) -> Result<String, String> {
+    if ips.is_empty() {
+        return Err(format!("域名 {host} 未解析到任何 IP"));
+    }
+    let mut chosen: Option<String> = None;
+    for ip in ips {
+        let text = ip.to_string();
+        guard
+            .check(&text)
+            .map_err(|reason| format!("域名 {host} 解析得到的 {text} 未通过策略复检：{reason}"))?;
+        if chosen.is_none() {
+            chosen = Some(text);
+        }
+    }
+    Ok(chosen.expect("ips 非空"))
+}
+
+/// 将 SOCKS5 请求目标解析为可固定连接的 IP：
+/// - IP 字面量直接走 `TargetGuard`；
+/// - 域名先由目标侧 PHP 端点解析，再对全部解析 IP 做策略复检，返回首个通过策略的 IP。
+fn resolve_pinned_target(ctx: &ConnectionContext, host: &str) -> Result<String, TargetReject> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        ctx.guard
+            .check(&ip.to_string())
+            .map_err(|_| TargetReject::Policy)?;
+        return Ok(ip.to_string());
+    }
+    if is_forbidden_target(host) {
+        return Err(TargetReject::Policy);
+    }
+    let ips = ctx
+        .client
+        .resolve_host(host)
+        .map_err(|_| TargetReject::ResolveFailed)?;
+    check_resolved_ips(&ctx.guard, host, &ips).map_err(|_| TargetReject::Policy)
+}
+
 fn handle_client(mut client: TcpStream, ctx: Arc<ConnectionContext>) {
     let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
@@ -764,11 +812,22 @@ fn handle_client(mut client: TcpStream, ctx: Arc<ConnectionContext>) {
 }
 
 fn handle_connect(mut client: TcpStream, ctx: Arc<ConnectionContext>, host: String, port: u16) {
-    if port == 0 || ctx.guard.check(&host).is_err() {
+    if port == 0 {
         let _ = send_socks_reply(&mut client, 0x02);
         return;
     }
-    let target = target_address(&host, port);
+    let connect_host = match resolve_pinned_target(&ctx, &host) {
+        Ok(ip) => ip,
+        Err(TargetReject::Policy) => {
+            let _ = send_socks_reply(&mut client, 0x02);
+            return;
+        }
+        Err(TargetReject::ResolveFailed) => {
+            let _ = send_socks_reply(&mut client, 0x04);
+            return;
+        }
+    };
+    let target = target_address(&connect_host, port);
     let (stream_id, generation, rx) = match open_pump_stream(&ctx.inner, &target) {
         Ok(value) => value,
         Err(_) => {
@@ -1070,12 +1129,17 @@ fn handle_udp_associate(mut control: TcpStream, ctx: Arc<ConnectionContext>) {
                     let Some((host, port, payload)) = parse_udp_datagram(&buf[..count]) else {
                         continue;
                     };
-                    if port == 0 || ctx.guard.check(&host).is_err() {
+                    if port == 0 {
                         continue;
                     }
+                    let connect_host = match resolve_pinned_target(&ctx, &host) {
+                        Ok(ip) => ip,
+                        Err(_) => continue,
+                    };
                     let target = target_address(&host, port);
                     if !streams.contains_key(&target) {
-                        match open_pump_stream(&ctx.inner, &format!("udp:{target}")) {
+                        let stream_target = format!("udp:{}", target_address(&connect_host, port));
+                        match open_pump_stream(&ctx.inner, &stream_target) {
                             Ok((stream_id, generation, rx)) => {
                                 streams.insert(
                                     target.clone(),
@@ -1229,6 +1293,23 @@ mod tests {
         assert!(!is_loopback_bind("192.168.1.10:1080"));
         assert_eq!(target_address("127.0.0.1", 80), "127.0.0.1:80");
         assert_eq!(target_address("::1", 443), "[::1]:443");
+
+        // 域名解析后 IP 策略复检
+        let ip: Ipv4Addr = "10.2.3.4".parse().unwrap();
+        let mixed = [
+            "10.2.3.4".parse::<IpAddr>().unwrap(),
+            "192.168.1.1".parse::<IpAddr>().unwrap(),
+        ];
+        let denied = ["10.1.2.3".parse::<IpAddr>().unwrap()];
+        let metadata = ["169.254.169.254".parse::<IpAddr>().unwrap()];
+        assert_eq!(
+            check_resolved_ips(&guard, "ok.example", &[IpAddr::V4(ip)]).unwrap(),
+            "10.2.3.4"
+        );
+        assert!(check_resolved_ips(&guard, "mixed.example", &mixed).is_err());
+        assert!(check_resolved_ips(&guard, "deny.example", &denied).is_err());
+        assert!(check_resolved_ips(&TargetGuard::default(), "meta.example", &metadata).is_err());
+        assert!(check_resolved_ips(&guard, "empty.example", &[]).is_err());
     }
 
     #[test]
@@ -1305,8 +1386,9 @@ mod tests {
                 .unwrap();
             let good = ("alice".to_string(), "s3cret!".to_string());
             crate::proxy_chain::socks5_greet(&mut stream, Some(&good)).unwrap();
-            crate::proxy_chain::socks5_connect(&mut stream, "127.0.0.1", tcp_echo.port())
-                .expect("认证后 CONNECT 应成功");
+            // 通过域名目标触发「目标侧解析 + IP 策略复检 + 固定 IP 连接」
+            crate::proxy_chain::socks5_connect(&mut stream, "localhost", tcp_echo.port())
+                .expect("认证后经域名解析 CONNECT 应成功");
             stream.write_all(b"tcp-auth-ok").unwrap();
             let mut echoed = [0u8; 11];
             stream.read_exact(&mut echoed).unwrap();
@@ -1345,6 +1427,27 @@ mod tests {
             packet
         };
         let mut recv_buf = [0u8; 1024];
+        // 第一枚走域名（ATYP=3 localhost）：目标侧解析为 127.0.0.1 并通过 CIDR 复检，
+        // 响应头保留原始目标域名；第二枚走 IP 字面量。
+        {
+            let host = b"localhost";
+            let mut packet = vec![0u8, 0u8, 0u8, 0x03, host.len() as u8];
+            packet.extend_from_slice(host);
+            packet.extend_from_slice(&udp_echo.port().to_be_bytes());
+            packet.extend_from_slice(b"udp-domain");
+            client_udp.send_to(&packet, relay).unwrap();
+            let (count, source) = client_udp.recv_from(&mut recv_buf).unwrap();
+            assert_eq!(source, relay);
+            assert_eq!(&recv_buf[..4], &[0, 0, 0, 0x03]);
+            assert_eq!(recv_buf[4] as usize, host.len());
+            assert_eq!(&recv_buf[5..5 + host.len()], host);
+            let port_offset = 5 + host.len();
+            assert_eq!(
+                u16::from_be_bytes([recv_buf[port_offset], recv_buf[port_offset + 1]]),
+                udp_echo.port()
+            );
+            assert_eq!(&recv_buf[port_offset + 2..count], b"udp-domain");
+        }
         for payload in [b"udp-one".as_slice(), b"udp-two-longer".as_slice()] {
             let packet = build_packet([127, 0, 0, 1], udp_echo.port(), payload);
             client_udp.send_to(&packet, relay).unwrap();
