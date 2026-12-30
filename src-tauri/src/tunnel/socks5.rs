@@ -60,6 +60,13 @@ pub struct Socks5Options {
     pub auth_lockout_secs: u64,
     /// 按用户名维度限速：窗口内同一用户名允许的最大失败次数（0 关闭；默认 5）。
     pub auth_username_max_failures: u32,
+    /// 认证失败渐进退避基数（毫秒，默认 100；0 关闭）：下一次认证延迟按
+    /// `min(max, base * 2^(已有失败次数-1))` 递增，IP/用户名维度取较大值。
+    pub auth_backoff_base_ms: u64,
+    /// 认证失败渐进退避上限（毫秒，默认 5000；开启退避时不得小于基数）。
+    pub auth_backoff_max_ms: u64,
+    /// 全局限速阈值：窗口内所有来源认证失败总数达到阈值后全局锁定认证（0 关闭；默认 30）。
+    pub auth_global_max_failures: u32,
     /// BIND 入站对端 IP 白名单 CIDR（非空时只允许匹配的对端）。
     pub bind_allowed_cidrs: Vec<String>,
     /// BIND 入站对端 IP 黑名单 CIDR。
@@ -104,6 +111,9 @@ impl Default for Socks5Options {
             auth_window_secs: 60,
             auth_lockout_secs: 60,
             auth_username_max_failures: 5,
+            auth_backoff_base_ms: 100,
+            auth_backoff_max_ms: 5000,
+            auth_global_max_failures: 30,
             bind_allowed_cidrs: Vec::new(),
             bind_denied_cidrs: Vec::new(),
             bind_port_min: None,
@@ -524,11 +534,12 @@ pub enum SocksAuditKind {
     AuthLockout,
 }
 
-/// 限速/审计告警的维度：源 IP 或用户名。
+/// 限速/审计告警的维度：源 IP、用户名或全局阈值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocksAuditScope {
     Ip,
     Username,
+    Global,
 }
 
 /// 认证失败 / 锁定的审计告警事件（由命令层写入审计日志并推送前端提醒）。
@@ -555,12 +566,16 @@ pub struct AuthAttemptOutcome {
     pub username_attempts: u32,
     pub username_max: u32,
     pub username_locked: bool,
+    pub global_attempts: u32,
+    pub global_max: u32,
+    pub global_locked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthUnlockCounts {
     pub ips: u32,
     pub usernames: u32,
+    pub global: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -581,6 +596,8 @@ struct AuthFailureState {
 struct AuthLimiterState {
     ips: HashMap<IpAddr, AuthFailureState>,
     usernames: HashMap<String, AuthFailureState>,
+    global_failures: VecDeque<Instant>,
+    global_locked_until: Option<Instant>,
 }
 
 const MAX_USERNAME_STATES: usize = 2048;
@@ -591,6 +608,9 @@ struct AuthLimiter {
     username_max_failures: u32,
     window: Duration,
     lockout: Duration,
+    backoff_base_ms: u64,
+    backoff_max_ms: u64,
+    global_max_failures: u32,
     states: Mutex<AuthLimiterState>,
 }
 
@@ -624,6 +644,36 @@ fn record_state_failure(
     }
 }
 
+fn record_global_failure(
+    state: &mut AuthLimiterState,
+    max_failures: u32,
+    now: Instant,
+    window: Duration,
+    lockout: Duration,
+) -> (u32, bool) {
+    if max_failures == 0 {
+        return (0, false);
+    }
+    if let Some(until) = state.global_locked_until {
+        if until > now {
+            return (state.global_failures.len() as u32, true);
+        }
+        state.global_locked_until = None;
+    }
+    state
+        .global_failures
+        .retain(|at| now.duration_since(*at) <= window);
+    state.global_failures.push_back(now);
+    let attempts = state.global_failures.len() as u32;
+    if attempts >= max_failures {
+        state.global_failures.clear();
+        state.global_locked_until = Some(now + lockout);
+        (attempts, true)
+    } else {
+        (attempts, false)
+    }
+}
+
 fn state_is_active(state: &AuthFailureState, now: Instant, window: Duration) -> bool {
     state.locked_until.map(|until| until > now).unwrap_or(false)
         || state
@@ -651,18 +701,84 @@ impl AuthLimiter {
         username_max_failures: u32,
         window_secs: u64,
         lockout_secs: u64,
+        backoff_base_ms: u64,
+        backoff_max_ms: u64,
+        global_max_failures: u32,
     ) -> Self {
         Self {
             ip_max_failures,
             username_max_failures,
             window: Duration::from_secs(window_secs.max(1)),
             lockout: Duration::from_secs(lockout_secs.max(1)),
+            backoff_base_ms,
+            backoff_max_ms: backoff_max_ms.max(backoff_base_ms),
+            global_max_failures,
             states: Mutex::new(AuthLimiterState::default()),
         }
     }
 
     fn lockout_secs(&self) -> u64 {
         self.lockout.as_secs()
+    }
+
+    fn globally_locked(&self) -> Option<Duration> {
+        let mut states = self.states.lock().ok()?;
+        let now = Instant::now();
+        if let Some(until) = states.global_locked_until {
+            if until > now {
+                return Some(until - now);
+            }
+            states.global_locked_until = None;
+        }
+        states
+            .global_failures
+            .retain(|at| now.duration_since(*at) <= self.window);
+        None
+    }
+
+    fn backoff_for_attempts(&self, attempts: u32) -> Duration {
+        if self.backoff_base_ms == 0 || attempts == 0 {
+            return Duration::ZERO;
+        }
+        let exponent = attempts.saturating_sub(1).min(20);
+        let delay_ms = self
+            .backoff_base_ms
+            .saturating_mul(1u64 << exponent)
+            .min(self.backoff_max_ms);
+        Duration::from_millis(delay_ms)
+    }
+
+    /// 计算本次认证应施加的渐进退避延迟（IP 与用户名维度取较大值）。
+    fn backoff_delay(&self, ip: Option<IpAddr>, username: Option<&str>) -> Duration {
+        if self.backoff_base_ms == 0 {
+            return Duration::ZERO;
+        }
+        let Ok(states) = self.states.lock() else {
+            return Duration::ZERO;
+        };
+        let now = Instant::now();
+        let mut attempts = 0u32;
+        if let Some(ip) = ip
+            && let Some(state) = states.ips.get(&ip)
+        {
+            let count = state
+                .failures
+                .iter()
+                .filter(|at| now.duration_since(**at) <= self.window)
+                .count() as u32;
+            attempts = attempts.max(count);
+        }
+        if let Some(name) = username.filter(|value| !value.is_empty())
+            && let Some(state) = states.usernames.get(name)
+        {
+            let count = state
+                .failures
+                .iter()
+                .filter(|at| now.duration_since(**at) <= self.window)
+                .count() as u32;
+            attempts = attempts.max(count);
+        }
+        self.backoff_for_attempts(attempts)
     }
 
     fn locked_for_ip(&self, ip: IpAddr) -> Option<Duration> {
@@ -717,6 +833,9 @@ impl AuthLimiter {
                     username_attempts: 0,
                     username_max: self.username_max_failures,
                     username_locked: false,
+                    global_attempts: 0,
+                    global_max: self.global_max_failures,
+                    global_locked: false,
                 };
             }
         };
@@ -758,6 +877,13 @@ impl AuthLimiter {
             }
             _ => (0, false),
         };
+        let (global_attempts, global_locked) = record_global_failure(
+            &mut states,
+            self.global_max_failures,
+            now,
+            self.window,
+            self.lockout,
+        );
         AuthAttemptOutcome {
             ip_attempts,
             ip_max: self.ip_max_failures,
@@ -765,6 +891,9 @@ impl AuthLimiter {
             username_attempts,
             username_max: self.username_max_failures,
             username_locked,
+            global_attempts,
+            global_max: self.global_max_failures,
+            global_locked,
         }
     }
 
@@ -785,15 +914,23 @@ impl AuthLimiter {
                 return AuthUnlockCounts {
                     ips: 0,
                     usernames: 0,
+                    global: false,
                 };
             }
         };
         if ip.is_none() && username.map(str::is_empty).unwrap_or(true) {
             let ips = states.ips.len() as u32;
             let usernames = states.usernames.len() as u32;
+            let global =
+                states.global_locked_until.take().is_some() || !states.global_failures.is_empty();
+            states.global_failures.clear();
             states.ips.clear();
             states.usernames.clear();
-            return AuthUnlockCounts { ips, usernames };
+            return AuthUnlockCounts {
+                ips,
+                usernames,
+                global,
+            };
         }
         let mut ips = 0;
         let mut usernames = 0;
@@ -807,7 +944,11 @@ impl AuthLimiter {
         {
             usernames = 1;
         }
-        AuthUnlockCounts { ips, usernames }
+        AuthUnlockCounts {
+            ips,
+            usernames,
+            global: false,
+        }
     }
 
     fn locked_summary(&self) -> Vec<AuthLockInfo> {
@@ -816,6 +957,21 @@ impl AuthLimiter {
         };
         let now = Instant::now();
         let mut out = Vec::new();
+        if let Some(until) = states.global_locked_until {
+            if until > now {
+                out.push(AuthLockInfo {
+                    scope: "global",
+                    target: "*".to_string(),
+                    remaining_secs: ((until - now).as_millis().saturating_add(999) / 1000).max(1)
+                        as u64,
+                });
+            } else {
+                states.global_locked_until = None;
+            }
+        }
+        states
+            .global_failures
+            .retain(|at| now.duration_since(*at) <= self.window);
         states
             .ips
             .retain(|_, state| state_is_active(state, now, self.window));
@@ -933,6 +1089,11 @@ impl Socks5TunnelServer {
                 return Err("SOCKS5 认证需同时提供 username 与 password".to_string());
             }
         };
+        if options.auth_backoff_base_ms > 0
+            && options.auth_backoff_max_ms < options.auth_backoff_base_ms
+        {
+            return Err("authBackoffMaxMs 不能小于 authBackoffBaseMs".to_string());
+        }
         let bind_host = if options.bind_host.trim().is_empty() {
             "127.0.0.1".to_string()
         } else {
@@ -1009,6 +1170,9 @@ impl Socks5TunnelServer {
             options.auth_username_max_failures,
             options.auth_window_secs,
             options.auth_lockout_secs,
+            options.auth_backoff_base_ms,
+            options.auth_backoff_max_ms,
+            options.auth_global_max_failures,
         ));
         let ctx = Arc::new(ConnectionContext {
             inner,
@@ -1475,6 +1639,7 @@ fn server_socks5_handshake(
     stream: &mut TcpStream,
     credentials: Option<&(String, String)>,
     limiter: &AuthLimiter,
+    source_ip: Option<IpAddr>,
 ) -> Result<SocksRequest, SocksHandshakeError> {
     let mut greeting = [0u8; 2];
     stream
@@ -1524,7 +1689,20 @@ fn server_socks5_handshake(
             .read_exact(&mut passwd)
             .map_err(|error| SocksHandshakeError::Other(error.to_string()))?;
         let username_text = String::from_utf8_lossy(&uname).into_owned();
-        if limiter.locked_for_username(&username_text).is_some() {
+        if limiter.globally_locked().is_some()
+            || limiter.locked_for_username(&username_text).is_some()
+        {
+            let _ = stream.write_all(&[0x01, 0x01]);
+            return Err(SocksHandshakeError::AuthLocked);
+        }
+        // 渐进退避：连续认证失败后按 IP/用户名维度中较大的延迟阻塞本次认证。
+        let backoff = limiter.backoff_delay(source_ip, Some(&username_text));
+        if !backoff.is_zero() {
+            thread::sleep(backoff);
+        }
+        if limiter.globally_locked().is_some()
+            || limiter.locked_for_username(&username_text).is_some()
+        {
             let _ = stream.write_all(&[0x01, 0x01]);
             return Err(SocksHandshakeError::AuthLocked);
         }
@@ -1835,6 +2013,10 @@ fn emit_auth_alert(
 
 fn handle_client(mut client: TcpStream, ctx: Arc<ConnectionContext>) {
     let peer = client.peer_addr().ok();
+    if ctx.auth_limiter.globally_locked().is_some() {
+        // 全局阈值锁定期间所有新连接直接断开，不再消耗认证负载也不重复刷审计。
+        return;
+    }
     if let Some(addr) = peer
         && ctx.auth_limiter.locked_for_ip(addr.ip()).is_some()
     {
@@ -1843,94 +2025,131 @@ fn handle_client(mut client: TcpStream, ctx: Arc<ConnectionContext>) {
     }
     let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
-    let request =
-        match server_socks5_handshake(&mut client, ctx.credentials.as_ref(), &ctx.auth_limiter) {
-            Ok(request) => {
-                if let Some(addr) = peer {
-                    ctx.auth_limiter
-                        .record_success(addr.ip(), request.authenticated_username.as_deref());
-                }
-                request
+    let request = match server_socks5_handshake(
+        &mut client,
+        ctx.credentials.as_ref(),
+        &ctx.auth_limiter,
+        peer.map(|addr| addr.ip()),
+    ) {
+        Ok(request) => {
+            if let Some(addr) = peer {
+                ctx.auth_limiter
+                    .record_success(addr.ip(), request.authenticated_username.as_deref());
             }
-            Err(SocksHandshakeError::AuthFailed { reason, username }) => {
-                if let Some(addr) = peer {
-                    let source = addr.to_string();
-                    let display_username = username.as_deref().and_then(sanitize_username);
-                    let outcome = ctx
-                        .auth_limiter
-                        .record_failure(addr.ip(), username.as_deref());
-                    let (scope, attempts, max_attempts) = if outcome.ip_max > 0 {
-                        (SocksAuditScope::Ip, outcome.ip_attempts, outcome.ip_max)
-                    } else if outcome.username_max > 0 && username.is_some() {
-                        (
-                            SocksAuditScope::Username,
-                            outcome.username_attempts,
-                            outcome.username_max,
-                        )
-                    } else {
-                        (SocksAuditScope::Ip, 0, 0)
-                    };
-                    let message = if max_attempts == 0 {
-                        format!("SOCKS5 认证失败：{reason}（限速已关闭）")
-                    } else if scope == SocksAuditScope::Ip {
-                        format!("SOCKS5 认证失败：{reason}（IP 第 {attempts}/{max_attempts} 次）")
-                    } else {
-                        format!(
+            request
+        }
+        Err(SocksHandshakeError::AuthFailed { reason, username }) => {
+            if let Some(addr) = peer {
+                let source = addr.to_string();
+                let display_username = username.as_deref().and_then(sanitize_username);
+                let outcome = ctx
+                    .auth_limiter
+                    .record_failure(addr.ip(), username.as_deref());
+                let (scope, attempts, max_attempts) = if outcome.ip_max > 0 {
+                    (SocksAuditScope::Ip, outcome.ip_attempts, outcome.ip_max)
+                } else if outcome.username_max > 0 && username.is_some() {
+                    (
+                        SocksAuditScope::Username,
+                        outcome.username_attempts,
+                        outcome.username_max,
+                    )
+                } else if outcome.global_max > 0 {
+                    (
+                        SocksAuditScope::Global,
+                        outcome.global_attempts,
+                        outcome.global_max,
+                    )
+                } else {
+                    (SocksAuditScope::Ip, 0, 0)
+                };
+                let message = if max_attempts == 0 {
+                    format!("SOCKS5 认证失败：{reason}（限速已关闭）")
+                } else {
+                    match scope {
+                        SocksAuditScope::Ip => format!(
+                            "SOCKS5 认证失败：{reason}（IP 第 {attempts}/{max_attempts} 次）"
+                        ),
+                        SocksAuditScope::Username => format!(
                             "SOCKS5 认证失败：{reason}（用户名 第 {attempts}/{max_attempts} 次）"
-                        )
+                        ),
+                        SocksAuditScope::Global => format!(
+                            "SOCKS5 认证失败：{reason}（全局第 {attempts}/{max_attempts} 次）"
+                        ),
+                    }
+                };
+                emit_auth_alert(
+                    &ctx,
+                    SocksAuditKind::AuthFailed,
+                    scope,
+                    source.clone(),
+                    display_username.clone(),
+                    attempts,
+                    max_attempts,
+                    0,
+                    message,
+                );
+                let lockout_secs = ctx.auth_limiter.lockout_secs();
+                if outcome.ip_locked {
+                    emit_auth_alert(
+                        &ctx,
+                        SocksAuditKind::AuthLockout,
+                        SocksAuditScope::Ip,
+                        source.clone(),
+                        display_username.clone(),
+                        outcome.ip_attempts,
+                        outcome.ip_max,
+                        lockout_secs,
+                        format!(
+                            "SOCKS5 认证失败达到阈值 {}/{} 次，源 IP 已临时锁定 {}s",
+                            outcome.ip_attempts, outcome.ip_max, lockout_secs
+                        ),
+                    );
+                }
+                if outcome.global_locked {
+                    let attempts = if outcome.global_attempts == 0 {
+                        outcome.global_max
+                    } else {
+                        outcome.global_attempts
                     };
                     emit_auth_alert(
                         &ctx,
-                        SocksAuditKind::AuthFailed,
-                        scope,
+                        SocksAuditKind::AuthLockout,
+                        SocksAuditScope::Global,
                         source.clone(),
                         display_username.clone(),
                         attempts,
-                        max_attempts,
-                        0,
+                        outcome.global_max,
+                        lockout_secs,
+                        format!(
+                            "SOCKS5 全局认证失败达到阈值 {}/{} 次，已全局锁定认证 {}s",
+                            attempts, outcome.global_max, lockout_secs
+                        ),
+                    );
+                }
+                if outcome.username_locked {
+                    let label = display_username.clone().unwrap_or_else(|| "-".to_string());
+                    let message = format!(
+                        "用户名 {label} 认证失败达到阈值 {}/{} 次，该用户名已临时锁定 {}s",
+                        outcome.username_attempts, outcome.username_max, lockout_secs
+                    );
+                    emit_auth_alert(
+                        &ctx,
+                        SocksAuditKind::AuthLockout,
+                        SocksAuditScope::Username,
+                        source,
+                        display_username,
+                        outcome.username_attempts,
+                        outcome.username_max,
+                        lockout_secs,
                         message,
                     );
-                    let lockout_secs = ctx.auth_limiter.lockout_secs();
-                    if outcome.ip_locked {
-                        emit_auth_alert(
-                            &ctx,
-                            SocksAuditKind::AuthLockout,
-                            SocksAuditScope::Ip,
-                            source.clone(),
-                            display_username.clone(),
-                            outcome.ip_attempts,
-                            outcome.ip_max,
-                            lockout_secs,
-                            format!(
-                                "SOCKS5 认证失败达到阈值 {}/{} 次，源 IP 已临时锁定 {}s",
-                                outcome.ip_attempts, outcome.ip_max, lockout_secs
-                            ),
-                        );
-                    }
-                    if outcome.username_locked {
-                        let label = display_username.clone().unwrap_or_else(|| "-".to_string());
-                        let message = format!(
-                            "用户名 {label} 认证失败达到阈值 {}/{} 次，该用户名已临时锁定 {}s",
-                            outcome.username_attempts, outcome.username_max, lockout_secs
-                        );
-                        emit_auth_alert(
-                            &ctx,
-                            SocksAuditKind::AuthLockout,
-                            SocksAuditScope::Username,
-                            source,
-                            display_username,
-                            outcome.username_attempts,
-                            outcome.username_max,
-                            lockout_secs,
-                            message,
-                        );
-                    }
                 }
-                return;
             }
-            Err(SocksHandshakeError::AuthLocked) => return,
-            Err(SocksHandshakeError::Other(_)) => return,
-        };
+            return;
+        }
+        Err(SocksHandshakeError::AuthLocked) => return,
+        Err(SocksHandshakeError::Other(_)) => return,
+    };
     match request.kind {
         SocksCommandKind::Connect => {
             handle_connect(client, ctx, request.host, request.port);
@@ -3543,6 +3762,8 @@ mod tests {
                 auth_window_secs: 60,
                 auth_lockout_secs: 1,
                 auth_username_max_failures: 5,
+                auth_backoff_base_ms: 0,
+                auth_global_max_failures: 0,
                 ..Socks5Options::default()
             },
             Some(sink),
@@ -3785,7 +4006,7 @@ mod tests {
 
     #[test]
     fn auth_limiter_separates_ip_and_username_and_unlocks() {
-        let limiter = AuthLimiter::new(3, 2, 60, 30);
+        let limiter = AuthLimiter::new(3, 2, 60, 30, 0, 0, 0);
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let first = limiter.record_failure(ip, Some("alice"));
         assert_eq!((first.ip_attempts, first.username_attempts), (1, 1));
@@ -3809,7 +4030,8 @@ mod tests {
             counts,
             AuthUnlockCounts {
                 ips: 0,
-                usernames: 1
+                usernames: 1,
+                global: false
             }
         );
         assert!(limiter.locked_for_username("alice").is_none());
@@ -3836,6 +4058,72 @@ mod tests {
         limiter.record_success(ip, Some("carol"));
         assert!(limiter.locked_for_username("carol").is_none());
         assert!(limiter.locked_for_ip(ip).is_none());
+    }
+
+    #[test]
+    fn auth_limiter_progressive_backoff_and_global_threshold() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let other: IpAddr = "127.0.0.2".parse().unwrap();
+
+        // 渐进退避：base=100ms、max=250ms；IP/用户名维度取较大值，成功认证清零。
+        let limiter = AuthLimiter::new(10, 10, 60, 30, 100, 250, 0);
+        assert_eq!(limiter.backoff_delay(Some(ip), None), Duration::ZERO);
+        let _ = limiter.record_failure(ip, Some("alice"));
+        assert_eq!(
+            limiter.backoff_delay(Some(ip), None),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            limiter.backoff_delay(None, Some("alice")),
+            Duration::from_millis(100)
+        );
+        let _ = limiter.record_failure(ip, Some("alice"));
+        assert_eq!(
+            limiter.backoff_delay(Some(ip), None),
+            Duration::from_millis(200)
+        );
+        let _ = limiter.record_failure(ip, Some("alice"));
+        assert_eq!(
+            limiter.backoff_delay(Some(ip), None),
+            Duration::from_millis(250),
+            "退避延迟应封顶于 max"
+        );
+        limiter.record_success(ip, Some("alice"));
+        assert_eq!(
+            limiter.backoff_delay(Some(ip), Some("alice")),
+            Duration::ZERO,
+            "认证成功后退避计数清零"
+        );
+
+        // 全局阈值：不同 IP/用户名累计达到阈值触发全局锁定，出现在锁清单，仅全部解锁可清除。
+        let limiter = AuthLimiter::new(10, 10, 60, 30, 0, 0, 3);
+        let first = limiter.record_failure(ip, Some("u1"));
+        assert_eq!(
+            (first.global_attempts, first.global_max, first.global_locked),
+            (1, 3, false)
+        );
+        let second = limiter.record_failure(other, Some("u2"));
+        assert_eq!((second.global_attempts, second.global_locked), (2, false));
+        let third = limiter.record_failure("127.0.0.3".parse().unwrap(), Some("u3"));
+        assert_eq!(
+            (third.global_attempts, third.global_max, third.global_locked),
+            (3, 3, true)
+        );
+        assert!(limiter.globally_locked().is_some());
+        let locks = limiter.locked_summary();
+        assert!(
+            locks
+                .iter()
+                .any(|lock| lock.scope == "global" && lock.target == "*")
+        );
+        assert_eq!(locks[0].scope, "global");
+        let partial = limiter.unlock(Some(ip), None);
+        assert!(!partial.global);
+        assert!(limiter.globally_locked().is_some());
+        let all = limiter.unlock(None, None);
+        assert!(all.global);
+        assert!(limiter.globally_locked().is_none());
+        assert!(limiter.locked_summary().is_empty());
     }
 
     #[test]
@@ -3885,6 +4173,8 @@ mod tests {
                 auth_window_secs: 60,
                 auth_lockout_secs: 30,
                 auth_username_max_failures: 2,
+                auth_backoff_base_ms: 0,
+                auth_global_max_failures: 0,
                 ..Socks5Options::default()
             },
             Some(sink),
@@ -4987,5 +5277,175 @@ mod tests {
             panic!("dnsPrefer=ipv5 应被拒绝");
         };
         assert!(error.contains("dnsPrefer"), "{error}");
+    }
+
+    #[test]
+    fn socks5_progressive_backoff_and_global_threshold_lockout() {
+        let Some((_server, deployed)) = deploy_socks_test_carrier("auth-backoff-global") else {
+            return;
+        };
+        let alerts: Arc<Mutex<Vec<SocksAuditAlert>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_alerts = Arc::clone(&alerts);
+        let sink: SocksAuditSink = Arc::new(move |alert| {
+            sink_alerts.lock().unwrap().push(alert);
+        });
+        let socks = Socks5TunnelServer::start_with_audit(
+            "tun_socks_backoff_global".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 2000,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                username: Some("alice".into()),
+                password: Some("s3cret!".into()),
+                auth_max_failures: 10,
+                auth_username_max_failures: 10,
+                auth_window_secs: 60,
+                auth_lockout_secs: 1,
+                auth_backoff_base_ms: 120,
+                auth_backoff_max_ms: 200,
+                auth_global_max_failures: 3,
+                ..Socks5Options::default()
+            },
+            Some(sink),
+        )
+        .expect("启动带渐进退避与全局阈值的 SOCKS5");
+        let socks_port = socks.port();
+        let bad = ("alice".to_string(), "wrong".to_string());
+        let attempt = |label: &str| -> Duration {
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let started = Instant::now();
+            let error = crate::proxy_chain::socks5_greet(&mut stream, Some(&bad)).unwrap_err();
+            assert!(
+                error.contains("密码") || error.contains("认证"),
+                "{label}: {error}"
+            );
+            started.elapsed()
+        };
+        let _first = attempt("第一次失败无退避");
+        let second = attempt("第二次失败应退避 120ms");
+        assert!(
+            second >= Duration::from_millis(100),
+            "第二次认证失败应施加渐进退避，实际 {second:?}"
+        );
+        let third = attempt("第三次失败应退避封顶 200ms");
+        assert!(
+            third >= Duration::from_millis(180),
+            "第三次认证失败应按指数退避并封顶 200ms，实际 {third:?}"
+        );
+
+        let wait_for_alerts = |min: usize| {
+            for _ in 0..100 {
+                if alerts.lock().unwrap().len() >= min {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!(
+                "等待审计告警超时（当前 {} 条）",
+                alerts.lock().unwrap().len()
+            );
+        };
+        wait_for_alerts(4);
+        {
+            let got = alerts.lock().unwrap();
+            let failed: Vec<&SocksAuditAlert> = got
+                .iter()
+                .filter(|alert| alert.kind == SocksAuditKind::AuthFailed)
+                .collect();
+            assert_eq!(failed.len(), 3);
+            assert_eq!(
+                failed
+                    .iter()
+                    .map(|alert| alert.attempts)
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+            let lockouts: Vec<&SocksAuditAlert> = got
+                .iter()
+                .filter(|alert| alert.kind == SocksAuditKind::AuthLockout)
+                .collect();
+            assert_eq!(lockouts.len(), 1);
+            assert_eq!(lockouts[0].scope, SocksAuditScope::Global);
+            assert_eq!(lockouts[0].attempts, 3);
+            assert_eq!(lockouts[0].max_attempts, 3);
+            assert_eq!(lockouts[0].lockout_secs, 1);
+        }
+        let locks = socks.auth_locks();
+        assert!(
+            locks
+                .iter()
+                .any(|lock| lock.scope == "global" && lock.target == "*"),
+            "全局锁应出现在锁定清单：{locks:?}"
+        );
+
+        // 全局锁期间正确凭据也被直接拒绝，且不重复刷审计。
+        {
+            let good = ("alice".to_string(), "s3cret!".to_string());
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let error = crate::proxy_chain::socks5_greet(&mut stream, Some(&good)).unwrap_err();
+            assert!(!error.is_empty());
+        }
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(alerts.lock().unwrap().len(), 4, "全局锁定期不应新增审计");
+
+        // 全局锁过期后正确凭据恢复可用，并清除失败计数/锁状态。
+        thread::sleep(Duration::from_millis(1000));
+        let echo = StreamEcho::start();
+        {
+            let good = ("alice".to_string(), "s3cret!".to_string());
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            crate::proxy_chain::socks5_greet(&mut stream, Some(&good)).unwrap();
+            crate::proxy_chain::socks5_connect(&mut stream, "127.0.0.1", echo.port()).unwrap();
+            stream.write_all(b"ok").unwrap();
+            let mut echoed = [0u8; 2];
+            stream.read_exact(&mut echoed).unwrap();
+            assert_eq!(&echoed, b"ok");
+        }
+        assert!(socks.auth_locks().is_empty());
+
+        // 全部解锁可手工清除全局锁与失败计数。
+        let _ = attempt("重新记录一次失败");
+        let counts = socks.unlock_auth(None, None);
+        assert!(counts.global || counts.ips > 0 || counts.usernames > 0);
+        assert!(socks.auth_locks().is_empty());
+
+        socks.stop();
+        deployed.client.destroy();
+    }
+
+    #[test]
+    fn socks5_auth_backoff_validation_rejects_inverted_limits() {
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(
+            "http://127.0.0.1:1/.dsw_t_auth_validation.php",
+            "token",
+            &settings,
+        );
+        let result = Socks5TunnelServer::start(
+            "tun_socks_auth_bad".into(),
+            client,
+            Socks5Options {
+                auth_backoff_base_ms: 200,
+                auth_backoff_max_ms: 100,
+                ..Socks5Options::default()
+            },
+        );
+        let Err(error) = result else {
+            panic!("authBackoffMaxMs < authBackoffBaseMs 应被拒绝");
+        };
+        assert!(error.contains("authBackoffMaxMs"), "{error}");
     }
 }

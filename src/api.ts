@@ -216,7 +216,7 @@ export type TunnelOpenRequest = {
 };
 
 export type TunnelSocksAuthLock = {
-  /** "ip" | "username" */
+  /** "ip" | "username" | "global" */
   scope: string;
   target: string;
   remainingSecs: number;
@@ -235,6 +235,7 @@ export type TunnelSocksUnlockResult = {
   tunnelId: string;
   unlockedIps: number;
   unlockedUsernames: number;
+  unlockedGlobal?: boolean;
   locks: TunnelSocksAuthLock[];
 };
 
@@ -250,6 +251,9 @@ export type TunnelSocksStartOptions = {
   authWindowSecs?: number | null;
   authLockoutSecs?: number | null;
   authUsernameMaxFailures?: number | null;
+  authBackoffBaseMs?: number | null;
+  authBackoffMaxMs?: number | null;
+  authGlobalMaxFailures?: number | null;
   bindAllowedCidrs?: string[] | null;
   bindDeniedCidrs?: string[] | null;
   bindPortMin?: number | null;
@@ -643,6 +647,9 @@ export const api = {
       authWindowSecs: options.authWindowSecs ?? null,
       authLockoutSecs: options.authLockoutSecs ?? null,
       authUsernameMaxFailures: options.authUsernameMaxFailures ?? null,
+      authBackoffBaseMs: options.authBackoffBaseMs ?? null,
+      authBackoffMaxMs: options.authBackoffMaxMs ?? null,
+      authGlobalMaxFailures: options.authGlobalMaxFailures ?? null,
       bindAllowedCidrs: options.bindAllowedCidrs ?? null,
       bindDeniedCidrs: options.bindDeniedCidrs ?? null,
       bindPortMin: options.bindPortMin ?? null,

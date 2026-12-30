@@ -7,6 +7,37 @@
 
 ## [未发布]
 
+### 新增（P5 本地 SOCKS5 渐进退避与全局阈值，2026-12-30）
+
+- **渐进退避**（`tunnel/socks5.rs` `AuthLimiter` + `server_socks5_handshake`）：
+  - 新增 `authBackoffBaseMs`（默认 100ms，0 关闭）与 `authBackoffMaxMs`
+    （默认 5000ms，开启时不得小于基数，否则启动拒绝）；
+  - 下一次认证延迟 = `min(max, base * 2^(窗口内已有失败次数-1))`，IP 与用户名维度取
+    较大值；在锁定检查通过后、校验凭据前 `sleep` 施加，睡眠后再次复查锁定；认证
+    成功清零计数。
+- **全局阈值**：
+  - 新增 `authGlobalMaxFailures`（默认 30，0 关闭）：`authWindowSecs` 内跨 IP/用户名
+    累计所有认证失败，达到阈值即全局锁定 `authLockoutSecs` 并清空全局失败计数；
+  - 全局锁期间新连接握手前直接断开、握手阶段回 `[1,1]`，不重复刷审计；
+  - `SocksAuditScope` 新增 `Global`：全局锁定写入 `AuthLockout(scope=global)` 审计并
+    推送 `dosword://audit-alert`；锁清单返回 `{scope:"global", target:"*"}`；
+  - `AuthUnlockCounts` 新增 `global`，`tunnel_socks_unlock` 全部解锁时清除全局锁并
+    返回 `unlockedGlobal`；定向解锁 IP/用户名不清除全局锁；
+  - `tunnel_socks_start` 与 `src/api.ts` 透传 `authBackoffBaseMs` / `authBackoffMaxMs` /
+    `authGlobalMaxFailures`。
+- **测试**：
+  - 新增 `auth_limiter_progressive_backoff_and_global_threshold`（退避递增/封顶/成功
+    清零；跨源累计全局阈值、锁清单 global、定向解锁保留全局锁、全部解锁清除）；
+  - 新增 `socks5_progressive_backoff_and_global_threshold_lockout`（真实 PHP daemon：
+    第 2/3 次失败耗时递增并封顶，第 3 次触发全局锁与审计，锁定期间正确凭据被拒且
+    无新审计，过期恢复，全部解锁）；
+  - 新增 `socks5_auth_backoff_validation_rejects_inverted_limits`；
+  - 后端 `dosword` 单测 323 项通过，前端 72 项通过。
+- **边界**：渐进退避通过握手中线程睡眠实现，最大阻塞受 `authBackoffMaxMs` 限制；
+  全局锁与 IP/用户名锁共享 `authLockoutSecs` 与 `authWindowSecs`；无认证模式仍可被
+  全局锁拦截。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 目标侧解析结果缓存与解析策略，2026-12-30）
 
 - **目标侧 DNS 解析缓存**（`tunnel/socks5.rs` `DnsResolver`）：

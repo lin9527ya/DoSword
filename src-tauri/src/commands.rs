@@ -4539,6 +4539,9 @@ pub async fn tunnel_socks_start(
     auth_window_secs: Option<u64>,
     auth_lockout_secs: Option<u64>,
     auth_username_max_failures: Option<u32>,
+    auth_backoff_base_ms: Option<u64>,
+    auth_backoff_max_ms: Option<u64>,
+    auth_global_max_failures: Option<u32>,
     bind_allowed_cidrs: Option<Vec<String>>,
     bind_denied_cidrs: Option<Vec<String>>,
     bind_port_min: Option<u16>,
@@ -4571,6 +4574,10 @@ pub async fn tunnel_socks_start(
             auth_lockout_secs: auth_lockout_secs.unwrap_or(defaults.auth_lockout_secs),
             auth_username_max_failures: auth_username_max_failures
                 .unwrap_or(defaults.auth_username_max_failures),
+            auth_backoff_base_ms: auth_backoff_base_ms.unwrap_or(defaults.auth_backoff_base_ms),
+            auth_backoff_max_ms: auth_backoff_max_ms.unwrap_or(defaults.auth_backoff_max_ms),
+            auth_global_max_failures: auth_global_max_failures
+                .unwrap_or(defaults.auth_global_max_failures),
             bind_allowed_cidrs: bind_allowed_cidrs.unwrap_or_default(),
             bind_denied_cidrs: bind_denied_cidrs.unwrap_or_default(),
             bind_port_min,
@@ -4637,6 +4644,7 @@ pub async fn tunnel_socks_start(
                     let scope = match alert.scope {
                         crate::tunnel::socks5::SocksAuditScope::Ip => "ip",
                         crate::tunnel::socks5::SocksAuditScope::Username => "username",
+                        crate::tunnel::socks5::SocksAuditScope::Global => "global",
                     };
                     let detail = format!(
                         "socks={} tunnel={} scope={} source={} username={} attempts={}/{} lockout={}s {}",
@@ -4784,11 +4792,12 @@ pub async fn tunnel_socks_unlock(
                 "tunnel.socks.unlock",
                 "success",
                 &format!(
-                    "id={id} tunnel={tunnel_id} sourceIp={} username={} unlockedIps={} unlockedUsernames={}",
+                    "id={id} tunnel={tunnel_id} sourceIp={} username={} unlockedIps={} unlockedUsernames={} unlockedGlobal={}",
                     ip.map(|ip| ip.to_string()).unwrap_or_else(|| "*".to_string()),
                     username.as_deref().unwrap_or("*"),
                     counts.ips,
-                    counts.usernames
+                    counts.usernames,
+                    counts.global
                 ),
             );
         }
@@ -4797,6 +4806,7 @@ pub async fn tunnel_socks_unlock(
             "tunnelId": tunnel_id,
             "unlockedIps": counts.ips,
             "unlockedUsernames": counts.usernames,
+            "unlockedGlobal": counts.global,
             "locks": locks,
         }))
     })
