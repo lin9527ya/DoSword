@@ -70,6 +70,8 @@ pub struct Socks5Options {
     pub bind_port_max: Option<u16>,
     /// BIND 空闲超时（秒，默认 120；0 表示关闭）：涵盖等待入站对端与桥接期间无流量。
     pub bind_idle_timeout_secs: u64,
+    /// BIND 入站并发候选队列上限（1–64，默认 8）。
+    pub bind_max_pending_peers: u32,
 }
 
 impl Default for Socks5Options {
@@ -91,6 +93,7 @@ impl Default for Socks5Options {
             bind_port_min: None,
             bind_port_max: None,
             bind_idle_timeout_secs: 120,
+            bind_max_pending_peers: 8,
         }
     }
 }
@@ -197,12 +200,15 @@ struct BindPolicyOverride {
     port_max: Option<u16>,
     #[serde(default)]
     idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    max_pending_peers: Option<u32>,
 }
 
 struct EffectiveBindPolicy {
     bind_host: String,
     peer_policy: BindPeerPolicy,
     idle_timeout: Option<Duration>,
+    max_pending_peers: u32,
 }
 
 fn intersect_cidrs(server: &[IpNet], request: &[IpNet]) -> Vec<IpNet> {
@@ -227,6 +233,7 @@ fn merge_bind_policy(
     server_policy: &BindPeerPolicy,
     server_idle_timeout: Option<Duration>,
     server_bind_host: &str,
+    server_max_pending: u32,
     over: Option<&BindPolicyOverride>,
 ) -> Result<EffectiveBindPolicy, String> {
     let Some(over) = over else {
@@ -234,6 +241,7 @@ fn merge_bind_policy(
             bind_host: server_bind_host.to_string(),
             peer_policy: server_policy.clone(),
             idle_timeout: server_idle_timeout,
+            max_pending_peers: server_max_pending,
         });
     };
 
@@ -307,6 +315,17 @@ fn merge_bind_policy(
         (None, Some(requested)) => Some(Duration::from_secs(requested)),
     };
 
+    let max_pending_peers = match over.max_pending_peers {
+        None => server_max_pending,
+        Some(0) => return Err("BIND 请求 maxPendingPeers 必须在 1-64 之间".to_string()),
+        Some(requested) => {
+            if requested > 64 {
+                return Err("BIND 请求 maxPendingPeers 必须在 1-64 之间".to_string());
+            }
+            std::cmp::min(server_max_pending, requested)
+        }
+    };
+
     Ok(EffectiveBindPolicy {
         bind_host,
         peer_policy: BindPeerPolicy {
@@ -317,6 +336,7 @@ fn merge_bind_policy(
             port_max,
         },
         idle_timeout,
+        max_pending_peers,
     })
 }
 
@@ -789,6 +809,8 @@ struct ConnectionContext {
     bind_peer_policy: BindPeerPolicy,
     /// BIND 空闲超时；`None` 表示不启用（配置为 0）。
     bind_idle_timeout: Option<Duration>,
+    /// BIND 入站并发候选队列上限（1–64）。
+    bind_max_pending_peers: u32,
     tunnel_id: String,
     auth_limiter: Arc<AuthLimiter>,
     audit: Option<SocksAuditSink>,
@@ -895,6 +917,9 @@ impl Socks5TunnelServer {
         )?;
         let bind_idle_timeout = (options.bind_idle_timeout_secs > 0)
             .then(|| Duration::from_secs(options.bind_idle_timeout_secs));
+        if options.bind_max_pending_peers == 0 || options.bind_max_pending_peers > 64 {
+            return Err("bindMaxPendingPeers 必须在 1-64 之间".to_string());
+        }
         let auth_limiter = Arc::new(AuthLimiter::new(
             options.auth_max_failures,
             options.auth_username_max_failures,
@@ -911,6 +936,7 @@ impl Socks5TunnelServer {
             bind_host,
             bind_peer_policy,
             bind_idle_timeout,
+            bind_max_pending_peers: options.bind_max_pending_peers,
             tunnel_id: tunnel_id.clone(),
             auth_limiter: Arc::clone(&auth_limiter),
             audit,
@@ -1960,6 +1986,23 @@ fn parse_bind_addr(payload: &[u8]) -> Option<SocketAddr> {
         .ok()
 }
 
+fn parse_bind_peer(payload: &[u8]) -> Option<(u32, SocketAddr)> {
+    let text = std::str::from_utf8(payload).ok()?.trim();
+    let (candidate, addr) = text.split_once(' ')?;
+    Some((
+        candidate.parse::<u32>().ok()?,
+        addr.trim().parse::<SocketAddr>().ok()?,
+    ))
+}
+
+fn bind_decision(tag: u8, candidate_id: u32) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[0] = tag;
+    out[4] = 4;
+    out[5..9].copy_from_slice(&candidate_id.to_be_bytes());
+    out
+}
+
 enum BindPeerReject {
     /// 守卫/对端 CIDR/端口策略拒绝：该候选对端被关闭，监听继续等待后续入站连接。
     Policy,
@@ -2021,6 +2064,7 @@ fn handle_bind(
         &ctx.bind_peer_policy,
         ctx.bind_idle_timeout,
         &ctx.bind_host,
+        ctx.bind_max_pending_peers,
         bind_override.as_ref(),
     ) {
         Ok(effective) => effective,
@@ -2029,7 +2073,11 @@ fn handle_bind(
             return;
         }
     };
-    let bind_target = format!("bind:{}", target_address(&effective.bind_host, 0));
+    let bind_target = format!(
+        "bind:{}:{}",
+        target_address(&effective.bind_host, 0),
+        effective.max_pending_peers
+    );
     let (stream_id, generation, rx) = match open_pump_stream(&ctx.inner, &bind_target) {
         Ok(value) => value,
         Err(_) => {
@@ -2120,7 +2168,7 @@ fn handle_bind(
     let peer = 'wait_peer: loop {
         match take_bind_record(&mut recv_buf) {
             Ok(Some((2, payload))) => {
-                if let Some(addr) = parse_bind_addr(&payload) {
+                if let Some((candidate_id, addr)) = parse_bind_peer(&payload) {
                     match validate_bind_peer(
                         &ctx,
                         &effective.peer_policy,
@@ -2130,8 +2178,13 @@ fn handle_bind(
                     ) {
                         Ok(()) => {
                             // 通知 daemon 接受该候选对端，开始将其 socket 作为桥接端
-                            if pump_send(&ctx.inner, stream_id, generation, &[1, 0, 0, 0, 0])
-                                .is_err()
+                            if pump_send(
+                                &ctx.inner,
+                                stream_id,
+                                generation,
+                                &bind_decision(1, candidate_id),
+                            )
+                            .is_err()
                             {
                                 cleanup_stream(&ctx.inner, stream_id, generation);
                                 return;
@@ -2139,9 +2192,14 @@ fn handle_bind(
                             break 'wait_peer addr;
                         }
                         Err(BindPeerReject::Policy) => {
-                            // 策略拒绝该候选：关闭它并继续监听后续入站连接
-                            if pump_send(&ctx.inner, stream_id, generation, &[2, 0, 0, 0, 0])
-                                .is_err()
+                            // 策略拒绝该候选：关闭它并继续等待队列中的后续候选
+                            if pump_send(
+                                &ctx.inner,
+                                stream_id,
+                                generation,
+                                &bind_decision(2, candidate_id),
+                            )
+                            .is_err()
                             {
                                 cleanup_stream(&ctx.inner, stream_id, generation);
                                 return;
@@ -2522,6 +2580,7 @@ mod tests {
     use crate::tunnel::test_util::*;
     use crate::tunnel::webshell::deploy_php_carrier;
     use dosword_sdk::domain::AppSettings;
+    use std::sync::Barrier;
 
     #[test]
     fn forbidden_targets_and_cidr_guard_are_enforced() {
@@ -3286,6 +3345,7 @@ mod tests {
                 // 只允许 10.0.0.0/8 对端，实际连入为 127.0.0.1 → 应逐个拒绝
                 bind_allowed_cidrs: vec!["10.0.0.0/8".into()],
                 bind_idle_timeout_secs: 1,
+                bind_max_pending_peers: 2,
                 ..Socks5Options::default()
             },
         )
@@ -3303,19 +3363,29 @@ mod tests {
         assert_eq!(first[1], 0x00);
         let bound_port = u16::from_be_bytes([first[8], first[9]]);
 
-        // 连续两个入站对端都不在白名单：每个都被关闭，监听器继续保持
-        for attempt in 0..2 {
-            let peer = std::thread::spawn(move || {
-                let mut stream = TcpStream::connect(("127.0.0.1", bound_port))
-                    .expect("对端连接目标侧 BIND 监听端口");
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(3)))
-                    .unwrap();
-                let mut end = [0u8; 1];
-                matches!(stream.read(&mut end), Ok(0) | Err(_))
-            });
+        // 两个不符合白名单的入站对端并发连入：同时进入并发候选队列（上限 2），
+        // 客户端逐个检出并带候选 id 拒绝，每个都被关闭且监听器保持打开。
+        let barrier = Arc::new(Barrier::new(2));
+        let peers: Vec<_> = (0..2)
+            .map(|attempt| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut stream = TcpStream::connect(("127.0.0.1", bound_port))
+                        .expect("对端连接目标侧 BIND 监听端口");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    barrier.wait();
+                    let mut end = [0u8; 1];
+                    let closed = matches!(stream.read(&mut end), Ok(0) | Err(_));
+                    (attempt, closed)
+                })
+            })
+            .collect();
+        for peer in peers {
+            let (attempt, closed) = peer.join().unwrap();
             assert!(
-                peer.join().unwrap(),
+                closed,
                 "第 {} 个不符合 BIND 策略的对端应被关闭",
                 attempt + 1
             );
@@ -3342,8 +3412,9 @@ mod tests {
         .unwrap();
         let server_idle = Some(Duration::from_secs(120));
 
-        let plain = merge_bind_policy(&server, server_idle, "127.0.0.1", None).unwrap();
+        let plain = merge_bind_policy(&server, server_idle, "127.0.0.1", 8, None).unwrap();
         assert_eq!(plain.bind_host, "127.0.0.1");
+        assert_eq!(plain.max_pending_peers, 8);
         assert!(
             plain
                 .peer_policy
@@ -3358,12 +3429,13 @@ mod tests {
         );
 
         let narrow: BindPolicyOverride = serde_json::from_str(
-            r#"{"allowedCidrs":["127.0.0.1/32"],"portMin":2000,"portMax":3000,"idleTimeoutSecs":2}"#,
+            r#"{"allowedCidrs":["127.0.0.1/32"],"portMin":2000,"portMax":3000,"idleTimeoutSecs":2,"maxPendingPeers":3}"#,
         )
         .unwrap();
         let effective =
-            merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&narrow)).unwrap();
+            merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&narrow)).unwrap();
         assert_eq!(effective.idle_timeout, Some(Duration::from_secs(2)));
+        assert_eq!(effective.max_pending_peers, 3);
         assert!(
             effective
                 .peer_policy
@@ -3393,17 +3465,19 @@ mod tests {
         let idle_off: BindPolicyOverride =
             serde_json::from_str(r#"{"idleTimeoutSecs":0}"#).unwrap();
         let same_idle =
-            merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&idle_off)).unwrap();
+            merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&idle_off)).unwrap();
         assert_eq!(same_idle.idle_timeout, Some(Duration::from_secs(120)));
         let open_server = BindPeerPolicy::default();
         let idle_on: BindPolicyOverride = serde_json::from_str(r#"{"idleTimeoutSecs":3}"#).unwrap();
-        let with_idle = merge_bind_policy(&open_server, None, "127.0.0.1", Some(&idle_on)).unwrap();
+        let with_idle =
+            merge_bind_policy(&open_server, None, "127.0.0.1", 8, Some(&idle_on)).unwrap();
         assert_eq!(with_idle.idle_timeout, Some(Duration::from_secs(3)));
 
         // 白名单交集为空 → 拒绝所有对端；请求不能清除服务器白名单
         let disjoint: BindPolicyOverride =
             serde_json::from_str(r#"{"allowedCidrs":["10.0.0.0/8"]}"#).unwrap();
-        let denied = merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&disjoint)).unwrap();
+        let denied =
+            merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&disjoint)).unwrap();
         assert!(
             denied
                 .peer_policy
@@ -3417,7 +3491,8 @@ mod tests {
                 .is_err()
         );
         let empty: BindPolicyOverride = serde_json::from_str(r#"{"allowedCidrs":[]}"#).unwrap();
-        let inherited = merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&empty)).unwrap();
+        let inherited =
+            merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&empty)).unwrap();
         assert!(
             inherited
                 .peer_policy
@@ -3426,7 +3501,7 @@ mod tests {
         );
         // 服务器无白名单时请求白名单生效
         let request_only =
-            merge_bind_policy(&open_server, None, "127.0.0.1", Some(&narrow)).unwrap();
+            merge_bind_policy(&open_server, None, "127.0.0.1", 8, Some(&narrow)).unwrap();
         assert!(
             request_only
                 .peer_policy
@@ -3444,7 +3519,7 @@ mod tests {
         let deny_add: BindPolicyOverride =
             serde_json::from_str(r#"{"deniedCidrs":["127.0.0.1/32"]}"#).unwrap();
         let denied_peer =
-            merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&deny_add)).unwrap();
+            merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&deny_add)).unwrap();
         assert!(
             denied_peer
                 .peer_policy
@@ -3461,21 +3536,60 @@ mod tests {
         // bindHost：回环服务器不允许放宽为非回环；非法/端口逆序拒绝
         let external: BindPolicyOverride =
             serde_json::from_str(r#"{"bindHost":"0.0.0.0"}"#).unwrap();
-        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&external)).is_err());
+        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&external)).is_err());
         let loopback: BindPolicyOverride =
             serde_json::from_str(r#"{"bindHost":"127.0.0.2"}"#).unwrap();
         assert_eq!(
-            merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&loopback))
+            merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&loopback))
                 .unwrap()
                 .bind_host,
             "127.0.0.2"
         );
         let bad_port: BindPolicyOverride =
             serde_json::from_str(r#"{"portMin":3000,"portMax":2000}"#).unwrap();
-        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&bad_port)).is_err());
+        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&bad_port)).is_err());
         let bad_cidr: BindPolicyOverride =
             serde_json::from_str(r#"{"allowedCidrs":["oops"]}"#).unwrap();
-        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&bad_cidr)).is_err());
+        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&bad_cidr)).is_err());
+
+        // maxPendingPeers：请求只能收紧队列上限，非法值直接拒绝
+        let wider: BindPolicyOverride = serde_json::from_str(r#"{"maxPendingPeers":16}"#).unwrap();
+        assert_eq!(
+            merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&wider))
+                .unwrap()
+                .max_pending_peers,
+            8
+        );
+        let tighter: BindPolicyOverride = serde_json::from_str(r#"{"maxPendingPeers":2}"#).unwrap();
+        assert_eq!(
+            merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&tighter))
+                .unwrap()
+                .max_pending_peers,
+            2
+        );
+        let zero_queue: BindPolicyOverride =
+            serde_json::from_str(r#"{"maxPendingPeers":0}"#).unwrap();
+        assert!(
+            merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&zero_queue)).is_err()
+        );
+        let too_many: BindPolicyOverride =
+            serde_json::from_str(r#"{"maxPendingPeers":65}"#).unwrap();
+        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", 8, Some(&too_many)).is_err());
+    }
+
+    #[test]
+    fn bind_peer_record_and_decision_encoding() {
+        let addr: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert_eq!(parse_bind_peer(b"7 127.0.0.1:54321"), Some((7, addr)));
+        assert_eq!(parse_bind_peer(b" 7   127.0.0.1:54321 "), Some((7, addr)));
+        assert!(parse_bind_peer(b"127.0.0.1:54321").is_none());
+        assert!(parse_bind_peer(b"x 127.0.0.1:54321").is_none());
+        assert_eq!(
+            bind_decision(1, 0x01020304),
+            [1, 0, 0, 0, 4, 1, 2, 3, 4],
+            "ACCEPT 载荷为 4 字节大端候选 id"
+        );
+        assert_eq!(bind_decision(2, 7), [2, 0, 0, 0, 4, 0, 0, 0, 7]);
     }
 
     #[test]

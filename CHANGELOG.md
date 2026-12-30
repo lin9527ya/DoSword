@@ -7,6 +7,33 @@
 
 ## [未发布]
 
+### 新增（P5 BIND 多入站并发队列，2026-12-30）
+
+- **BIND 并发候选队列**（`tunnel/webshell.rs` + `tunnel/socks5.rs`）：
+  - PHP daemon 监听侧改为批量 `stream_socket_accept`，并发入站连接进入有界 FIFO
+    候选队列（上限经 OPEN 目标 `bind:<host>:<port>:<maxPendingPeers>` 传入，默认 8，
+    范围 1–64）；队列满时立即关闭新连接，监听不再因等待客户端决定而暂停；
+  - daemon 一次只向客户端呈现队首候选：`Peer` 控制记录载荷扩展为
+    `"<cid> <ip:port>"`；客户端按序列校验，策略拒绝时发送带 4 字节大端候选 id 的
+    `REJECT(2)` 控制记录（`tag+len(4)+cid(4)`）关闭该候选并呈现下一个；接受时发送
+    `ACCEPT(1)+cid`，daemon 关闭监听与其余排队候选，仅将选中的 socket 转为桥接；
+  - 新增 `Socks5Options.bind_max_pending_peers`（默认 8）与
+    `tunnel_socks_start.bindMaxPendingPeers` / `src/api.ts` 的
+    `bindMaxPendingPeers` 透传；非法值（0 或 >64）启动时拒绝；
+  - 请求级策略扩展 `BindPolicyOverride` 新增 `maxPendingPeers`：按
+    `min(服务器上限, 请求值)` 只收紧不放宽，0 或 >64 首应答回 `rep=0x01`。
+- **测试**：
+  - 更新 `socks5_bind_peer_policy_rejects_disallowed_peer` 为 `bindMaxPendingPeers=2`
+    下两个对端并发入队、按候选 id 逐个拒绝并关闭的场景；
+  - `bind_request_policy_override_only_tightens_server_policy` 覆盖
+    `maxPendingPeers` 收紧/不放宽/非法值拒绝；
+  - 新增 `bind_peer_record_and_decision_encoding` 覆盖 Peer 载荷与带候选 id 的
+    ACCEPT/REJECT 编码；
+  - 后端 `dosword` 单测 313 项通过，前端 72 项通过。
+- **边界**：同一 BIND 关联最终只桥接一个合格对端；队列满时新连接直关不回到监听；
+  daemon 关闭其余候选后不会发送额外通知。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 BIND 按请求粒度策略覆盖，2026-12-30）
 
 - **BIND 请求级策略扩展**（`tunnel/socks5.rs`）：
