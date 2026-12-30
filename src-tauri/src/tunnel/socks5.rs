@@ -1247,6 +1247,223 @@ impl Drop for Socks5TunnelServer {
     }
 }
 
+/// C2 透明 TCP 中继配置（固定目标，本地回环监听，经隧道逻辑流双向桥接）。
+#[derive(Debug, Clone)]
+pub struct TransparentRelayOptions {
+    /// 本地回环监听地址（默认 `127.0.0.1:0` 随机端口）。
+    pub bind: String,
+    /// 固定目标 `host:port`（域名在启动时经目标侧解析并固定 IP）。
+    pub target: String,
+    /// 单条 pull 窗口（毫秒，clamp 500–30000）。
+    pub window_ms: u64,
+    /// 单条中继连接空闲超时（秒，默认 300；0 关闭）。
+    pub idle_timeout_secs: u64,
+    /// 可选目标 CIDR 白名单。
+    pub allowed_cidrs: Vec<String>,
+    /// 可选目标 CIDR 黑名单。
+    pub denied_cidrs: Vec<String>,
+}
+
+impl Default for TransparentRelayOptions {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:0".to_string(),
+            target: String::new(),
+            window_ms: super::webshell::DEFAULT_PULL_WINDOW_MS,
+            idle_timeout_secs: 300,
+            allowed_cidrs: Vec::new(),
+            denied_cidrs: Vec::new(),
+        }
+    }
+}
+
+/// 本地透明 TCP C2 中继（单一固定目标；与 SOCKS5 入口共享同一套 Mux pump 语义）。
+pub struct TransparentTcpRelay {
+    tunnel_id: String,
+    target: String,
+    local_addr: String,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    client: PhpCarrierClient,
+}
+
+impl TransparentTcpRelay {
+    pub fn start(
+        tunnel_id: String,
+        client: PhpCarrierClient,
+        options: TransparentRelayOptions,
+    ) -> Result<Self, String> {
+        let bind = if options.bind.trim().is_empty() {
+            "127.0.0.1:0"
+        } else {
+            options.bind.trim()
+        };
+        if !is_loopback_bind(bind) {
+            return Err("C2 透明中继仅允许绑定回环地址（127.0.0.1 / ::1 / localhost）".to_string());
+        }
+        let (host, port) = super::c2::parse_host_port(&options.target)?;
+        let guard = TargetGuard::new(&options.allowed_cidrs, &options.denied_cidrs)?;
+        let window_ms = options.window_ms.clamp(MIN_WINDOW_MS, MAX_PULL_WINDOW_MS);
+        let idle_timeout =
+            (options.idle_timeout_secs > 0).then(|| Duration::from_secs(options.idle_timeout_secs));
+
+        let connect_host = if let Ok(ip) = host.parse::<IpAddr>() {
+            guard
+                .check(&ip.to_string())
+                .map_err(|reason| format!("C2 中继目标被拦截：{reason}"))?;
+            ip.to_string()
+        } else {
+            if is_forbidden_target(&host) {
+                return Err("C2 中继目标被确定性策略拦截".to_string());
+            }
+            let ips = client
+                .resolve_host(&host)
+                .map_err(|error| format!("C2 中继目标域名解析失败：{error}"))?;
+            check_resolved_ips(&guard, &host, &ips, DnsPrefer::Any, None)
+                .map_err(|reason| format!("C2 中继目标策略复检失败：{reason}"))?
+        };
+        let target = target_address(&connect_host, port);
+
+        let _ = client.ensure_persistent();
+        client
+            .ping()
+            .map_err(|error| format!("隧道载体不可用：{error}"))?;
+        let listener = TcpListener::bind(bind)
+            .map_err(|error| format!("C2 中继本地监听 {bind} 失败：{error}"))?;
+        let actual = listener.local_addr().map_err(|error| error.to_string())?;
+        let local_port = actual.port();
+        let local_addr = format!("c2relay://{actual}");
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+
+        let wire_id = client.wire_id();
+        let inner = Arc::new(Mutex::new(PumpInner {
+            client: client.clone(),
+            engine: MuxEngine::new(wire_id, Role::Client, MuxConfig::default()),
+            routes: HashMap::new(),
+            generation: 0,
+            closed: false,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let dns = DnsResolver::new(client.clone(), None, None, DnsPrefer::Any, false);
+        let auth_limiter = Arc::new(AuthLimiter::new(0, 0, 1, 1, 0, 0, 0));
+        let bind_peer_policy = BindPeerPolicy::new(&[], &[], None, None)?;
+        let ctx = Arc::new(ConnectionContext {
+            inner: Arc::clone(&inner),
+            stop: Arc::clone(&stop),
+            guard,
+            credentials: None,
+            daemon_enabled: false,
+            bind_host: "127.0.0.1".to_string(),
+            bind_peer_policy,
+            bind_idle_timeout: None,
+            bind_max_pending_peers: 1,
+            bind_candidate_timeout: None,
+            udp_idle_timeout: None,
+            udp_target_idle_timeout: None,
+            udp_max_targets: 1,
+            dns,
+            tunnel_id: tunnel_id.clone(),
+            auth_limiter,
+            audit: None,
+        });
+        let pull_client = client.clone();
+        let pull_inner = Arc::clone(&inner);
+        let pull_stop = Arc::clone(&stop);
+        thread::spawn(move || pull_loop(pull_client, pull_inner, pull_stop, wire_id, window_ms));
+        let accept_stop = Arc::clone(&stop);
+        let accept_ctx = Arc::clone(&ctx);
+        let accept_target = target.clone();
+        thread::spawn(move || {
+            while !accept_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let ctx = Arc::clone(&accept_ctx);
+                        let target = accept_target.clone();
+                        thread::spawn(move || {
+                            handle_transparent_relay_client(stream, ctx, target, idle_timeout);
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            tunnel_id,
+            target,
+            local_addr,
+            port: local_port,
+            stop,
+            client,
+        })
+    }
+
+    pub fn tunnel_id(&self) -> &str {
+        &self.tunnel_id
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub fn local_addr(&self) -> &str {
+        &self.local_addr
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn stop(&self) {
+        if self.stop.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.client.stop_pull();
+    }
+}
+
+impl Drop for TransparentTcpRelay {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn handle_transparent_relay_client(
+    client: TcpStream,
+    ctx: Arc<ConnectionContext>,
+    target: String,
+    idle_timeout: Option<Duration>,
+) {
+    let (stream_id, generation, rx) = match open_pump_stream(&ctx.inner, &target) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    let events = match wait_for_open(&rx, OPEN_TIMEOUT, &ctx.stop) {
+        Ok(prelude) => prelude,
+        Err(_) => {
+            cleanup_stream(&ctx.inner, stream_id, generation);
+            return;
+        }
+    };
+    bridge_stream(
+        client,
+        &ctx,
+        stream_id,
+        generation,
+        rx,
+        events,
+        BridgeOptions {
+            from_tunnel: Vec::new(),
+            to_tunnel: Vec::new(),
+            idle_timeout,
+        },
+    );
+}
+
 fn accept_loop(listener: TcpListener, ctx: Arc<ConnectionContext>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {

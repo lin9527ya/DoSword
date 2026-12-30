@@ -12,9 +12,11 @@
 //! 尚未接线：真实 WebShell 载体（stub 侧需新增隧道端点）与本地 SOCKS5 入口。
 //! 当前通过 [`MuxEngine`] 帧交换测试完整语义；载体层就绪后直接复用本模块。
 
+pub mod c2;
 pub mod carrier;
 mod endpoints;
 pub mod frame;
+mod lb;
 pub mod mux;
 pub mod socks5;
 pub mod webshell;
@@ -301,6 +303,7 @@ impl TunnelSession {
     /// 关闭隧道并写账本 `tunnel.close`（含流量统计与残留流数量）。
     pub fn close(self, state: &AppState) -> Result<TunnelStats, String> {
         stop_socks_servers_for_tunnel(state, &self.tunnel_id);
+        c2::stop_c2_relays_for_tunnel(state, &self.tunnel_id);
         if let Some(carrier) = &self.carrier {
             carrier.client.destroy();
             webshell::cleanup_remote_payload(state, carrier);
@@ -489,6 +492,14 @@ pub fn forward_once(
         .unwrap_or(false)
     {
         return Err("该隧道正在运行本地 SOCKS5 入口，请先停止后再执行单次转发".to_string());
+    }
+    if state
+        .tunnel_c2
+        .lock()
+        .map(|relays| relays.values().any(|relay| relay.tunnel_id() == tunnel_id))
+        .unwrap_or(false)
+    {
+        return Err("该隧道正在运行 C2 中继，请先停止后再执行单次转发".to_string());
     }
     let client = carrier_client(state, tunnel_id)?
         .ok_or_else(|| "该隧道未部署 WebShell 载体：打开时请提供 sessionId".to_string())?;

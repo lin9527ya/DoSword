@@ -76,6 +76,8 @@ pub struct AppState {
     /// P5 本地 SOCKS5 入口（socks_id → 本地监听器；绑定到某条活跃隧道）。
     tunnel_socks:
         Mutex<std::collections::HashMap<String, crate::tunnel::socks5::Socks5TunnelServer>>,
+    /// P5 C2 透明 TCP 中继（relay_id → 本地监听器；绑定到某条活跃隧道）。
+    tunnel_c2: Mutex<std::collections::HashMap<String, crate::tunnel::socks5::TransparentTcpRelay>>,
 }
 
 /// W4 断点续传：上传检查点。
@@ -313,6 +315,7 @@ pub fn build_app_state(
         jobs: ops::jobs::JobRegistry::new(),
         tunnels: Mutex::new(std::collections::HashMap::new()),
         tunnel_socks: Mutex::new(std::collections::HashMap::new()),
+        tunnel_c2: Mutex::new(std::collections::HashMap::new()),
     };
     // 启动对账：上次进程中断遗留的 PENDING 记录追加 IN_DOUBT 标记；
     // queued/running 任务标记为 interrupted。
@@ -482,6 +485,12 @@ pub fn run() {
             commands::tunnel_socks_stop,
             commands::tunnel_socks_list,
             commands::tunnel_socks_unlock,
+            commands::tunnel_c2_relay_start,
+            commands::tunnel_c2_relay_stop,
+            commands::tunnel_c2_relay_list,
+            commands::tunnel_c2_mailbox_put,
+            commands::tunnel_c2_mailbox_get,
+            commands::tunnel_c2_mailbox_clear,
             commands::kg_upsert_fact,
             commands::kg_add_hypothesis,
             commands::kg_promote_hypothesis,

@@ -15,11 +15,20 @@ use dosword_sdk::domain::AppSettings;
 /// TLS 校验由 `settings.tls_verify` 控制（默认关闭：被测目标常用自签名证书，
 /// 关闭意味着无法防御中间人；SECURITY.md 已记录该取舍）。
 pub fn build_client(settings: &AppSettings) -> Client {
+    build_client_inner(settings, true)
+}
+
+/// 不启用 reqwest 内置 Cookie 存储的 HTTP 客户端（供隧道载体显式管理 LB 亲和 Cookie）。
+pub fn build_client_without_cookie_store(settings: &AppSettings) -> Client {
+    build_client_inner(settings, false)
+}
+
+fn build_client_inner(settings: &AppSettings, cookie_store: bool) -> Client {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(settings.default_timeout_secs))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("DoSword/1.0")
-        .cookie_store(true)
+        .cookie_store(cookie_store)
         .danger_accept_invalid_certs(!settings.tls_verify);
     if let Some(proxy) = settings.proxy.as_deref().filter(|value| !value.is_empty())
         && let Ok(proxy) = reqwest::Proxy::all(proxy)

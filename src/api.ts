@@ -239,6 +239,25 @@ export type TunnelSocksUnlockResult = {
   locks: TunnelSocksAuthLock[];
 };
 
+export type C2RelayInfo = {
+  id: string;
+  tunnelId: string;
+  localAddr: string;
+  port: number;
+  target: string;
+};
+
+export type C2MailboxMessage = {
+  id: number;
+  dataB64: string;
+};
+
+export type C2MailboxBatch = {
+  tunnelId: string;
+  messages: C2MailboxMessage[];
+  nextId: number;
+};
+
 export type TunnelSocksStartOptions = {
   bind?: string | null;
   windowMs?: number | null;
@@ -676,6 +695,45 @@ export const api = {
       sourceIp: options.sourceIp ?? null,
       username: options.username ?? null,
     }),
+  tunnelC2RelayStart: (
+    tunnelId: string,
+    options: {
+      target: string;
+      bind?: string | null;
+      windowMs?: number | null;
+      idleTimeoutSecs?: number | null;
+      allowedCidrs?: string[] | null;
+      deniedCidrs?: string[] | null;
+    },
+  ) =>
+    invoke<C2RelayInfo>("tunnel_c2_relay_start", {
+      tunnelId,
+      target: options.target,
+      bind: options.bind ?? null,
+      windowMs: options.windowMs ?? null,
+      idleTimeoutSecs: options.idleTimeoutSecs ?? null,
+      allowedCidrs: options.allowedCidrs ?? null,
+      deniedCidrs: options.deniedCidrs ?? null,
+    }),
+  tunnelC2RelayStop: (id: string) => invoke<void>("tunnel_c2_relay_stop", { id }),
+  tunnelC2RelayList: () => invoke<C2RelayInfo[]>("tunnel_c2_relay_list"),
+  tunnelC2MailboxPut: (tunnelId: string, payloadB64: string) =>
+    invoke<{ tunnelId: string; id: number; bytes: number }>("tunnel_c2_mailbox_put", {
+      tunnelId,
+      payloadB64,
+    }),
+  tunnelC2MailboxGet: (
+    tunnelId: string,
+    afterId?: number | null,
+    limit?: number | null,
+  ) =>
+    invoke<C2MailboxBatch>("tunnel_c2_mailbox_get", {
+      tunnelId,
+      afterId: afterId ?? null,
+      limit: limit ?? null,
+    }),
+  tunnelC2MailboxClear: (tunnelId: string) =>
+    invoke<{ tunnelId: string; ok: boolean }>("tunnel_c2_mailbox_clear", { tunnelId }),
 
   // --- P7 目标知识图谱 ---
   kgQuery: (query: KgQuery) => invoke<KgGraph>("kg_query", { query }),

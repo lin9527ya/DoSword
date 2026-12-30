@@ -4626,6 +4626,21 @@ pub async fn tunnel_socks_start(
                     ));
                 }
             }
+            {
+                let relays = state
+                    .tunnel_c2
+                    .lock()
+                    .map_err(|_| "C2 中继注册表锁异常".to_string())?;
+                if let Some((existing_id, existing)) = relays
+                    .iter()
+                    .find(|(_, relay)| relay.tunnel_id() == tunnel_id)
+                {
+                    return Err(format!(
+                        "该隧道正在运行 C2 中继：{existing_id}（{}）",
+                        existing.local_addr()
+                    ));
+                }
+            }
             let client = crate::tunnel::carrier_client(state, &tunnel_id)?
                 .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
             let id = uuid::Uuid::new_v4().to_string();
@@ -4833,6 +4848,272 @@ pub async fn tunnel_socks_list(app: AppHandle) -> Result<Vec<serde_json::Value>,
                 })
             })
             .collect())
+    })
+    .await
+}
+
+/// 启动绑定到某条隧道的本地透明 TCP C2 中继（固定目标，仅回环监听）。
+#[allow(clippy::too_many_arguments)] // Tauri IPC 参数是扁平命名参数，无法收进结构体
+#[tauri::command]
+pub async fn tunnel_c2_relay_start(
+    tunnel_id: String,
+    target: String,
+    bind: Option<String>,
+    window_ms: Option<u64>,
+    idle_timeout_secs: Option<u64>,
+    allowed_cidrs: Option<Vec<String>>,
+    denied_cidrs: Option<Vec<String>>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let (host, _port) = crate::tunnel::c2::parse_host_port(&target)?;
+        let gate = policy::GateRequest::new(
+            "tunnel.c2_relay_start",
+            policy::Caller::Human,
+            serde_json::json!({
+                "tunnel_id": tunnel_id,
+                "target": target,
+                "bind": bind,
+                "window_ms": window_ms,
+                "idle_timeout_secs": idle_timeout_secs,
+                "allowed_cidrs": allowed_cidrs,
+                "denied_cidrs": denied_cidrs,
+            }),
+        )
+        .target(&host);
+        policy::run(state, gate, || {
+            {
+                let servers = state
+                    .tunnel_socks
+                    .lock()
+                    .map_err(|_| "SOCKS5 注册表锁异常".to_string())?;
+                if servers
+                    .values()
+                    .any(|server| server.tunnel_id() == tunnel_id)
+                {
+                    return Err(
+                        "该隧道正在运行本地 SOCKS5 入口，请先停止后再启动 C2 中继".to_string()
+                    );
+                }
+            }
+            {
+                let relays = state
+                    .tunnel_c2
+                    .lock()
+                    .map_err(|_| "C2 中继注册表锁异常".to_string())?;
+                if let Some((existing_id, existing)) = relays
+                    .iter()
+                    .find(|(_, relay)| relay.tunnel_id() == tunnel_id)
+                {
+                    return Err(format!(
+                        "该隧道已启动 C2 中继：{existing_id}（{}）",
+                        existing.local_addr()
+                    ));
+                }
+            }
+            let client = crate::tunnel::carrier_client(state, &tunnel_id)?
+                .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
+            let options = crate::tunnel::socks5::TransparentRelayOptions {
+                bind: bind.unwrap_or_else(|| "127.0.0.1:0".to_string()),
+                target: target.clone(),
+                window_ms: window_ms.unwrap_or(crate::tunnel::webshell::DEFAULT_PULL_WINDOW_MS),
+                idle_timeout_secs: idle_timeout_secs.unwrap_or(300),
+                allowed_cidrs: allowed_cidrs.unwrap_or_default(),
+                denied_cidrs: denied_cidrs.unwrap_or_default(),
+            };
+            let relay = crate::tunnel::socks5::TransparentTcpRelay::start(
+                tunnel_id.clone(),
+                client,
+                options,
+            )?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let local_addr = relay.local_addr().to_string();
+            let port = relay.port();
+            let resolved_target = relay.target().to_string();
+            {
+                let mut relays = state
+                    .tunnel_c2
+                    .lock()
+                    .map_err(|_| "C2 中继注册表锁异常".to_string())?;
+                relays.insert(id.clone(), relay);
+            }
+            if let Ok(database) = state.database.lock() {
+                let _ = database.record_audit(
+                    None,
+                    None,
+                    "tunnel.c2.relay_start",
+                    "success",
+                    &format!(
+                        "id={id} tunnel={tunnel_id} addr={local_addr} target={resolved_target}"
+                    ),
+                );
+            }
+            Ok(serde_json::json!({
+                "id": id,
+                "tunnelId": tunnel_id,
+                "localAddr": local_addr,
+                "port": port,
+                "target": resolved_target,
+            }))
+        })
+    })
+    .await
+}
+
+/// 停止指定的 C2 透明中继并记录审计。
+#[tauri::command]
+pub async fn tunnel_c2_relay_stop(id: String, app: AppHandle) -> Result<(), String> {
+    blocking(app, move |state| {
+        let relay = {
+            let mut relays = state
+                .tunnel_c2
+                .lock()
+                .map_err(|_| "C2 中继注册表锁异常".to_string())?;
+            relays
+                .remove(&id)
+                .ok_or_else(|| format!("C2 中继不存在：{id}"))?
+        };
+        relay.stop();
+        let tunnel_id = relay.tunnel_id().to_string();
+        if let Ok(database) = state.database.lock() {
+            let _ = database.record_audit(
+                None,
+                None,
+                "tunnel.c2.relay_stop",
+                "success",
+                &format!("id={id} tunnel={tunnel_id}"),
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// 列出当前本地 C2 透明中继。
+#[tauri::command]
+pub async fn tunnel_c2_relay_list(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    blocking(app, |state| {
+        let relays = state
+            .tunnel_c2
+            .lock()
+            .map_err(|_| "C2 中继注册表锁异常".to_string())?;
+        Ok(relays
+            .iter()
+            .map(|(id, relay)| {
+                serde_json::json!({
+                    "id": id,
+                    "tunnelId": relay.tunnel_id(),
+                    "localAddr": relay.local_addr(),
+                    "port": relay.port(),
+                    "target": relay.target(),
+                })
+            })
+            .collect())
+    })
+    .await
+}
+
+/// C2 邮箱：投递一条不透明消息（Base64 传入）。
+#[tauri::command]
+pub async fn tunnel_c2_mailbox_put(
+    tunnel_id: String,
+    payload_b64: String,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    let input = base64::engine::general_purpose::STANDARD
+        .decode(payload_b64.trim())
+        .map_err(|error| format!("C2 消息 Base64 解码失败：{error}"))?;
+    let size = input.len();
+    blocking(app, move |state| {
+        let gate = policy::GateRequest::new(
+            "tunnel.c2_mailbox_put",
+            policy::Caller::Human,
+            serde_json::json!({
+                "tunnel_id": tunnel_id,
+                "bytes": size,
+            }),
+        );
+        policy::run(state, gate, || {
+            let client = crate::tunnel::carrier_client(state, &tunnel_id)?
+                .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
+            let id = client.c2_mailbox_put(&input)?;
+            Ok(serde_json::json!({
+                "tunnelId": tunnel_id,
+                "id": id,
+                "bytes": size,
+            }))
+        })
+    })
+    .await
+}
+
+/// C2 邮箱：拉取 `id > after_id` 的新消息（返回 Base64 载荷，不自动确认）。
+#[tauri::command]
+pub async fn tunnel_c2_mailbox_get(
+    tunnel_id: String,
+    after_id: Option<u64>,
+    limit: Option<u32>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    let after = after_id.unwrap_or(0);
+    blocking(app, move |state| {
+        let gate = policy::GateRequest::new(
+            "tunnel.c2_mailbox_get",
+            policy::Caller::Human,
+            serde_json::json!({
+                "tunnel_id": tunnel_id,
+                "after_id": after,
+                "limit": limit,
+            }),
+        );
+        policy::run(state, gate, || {
+            let client = crate::tunnel::carrier_client(state, &tunnel_id)?
+                .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
+            let batch = client.c2_mailbox_get(
+                after,
+                limit.unwrap_or(crate::tunnel::c2::DEFAULT_C2_POLL_LIMIT),
+            )?;
+            let messages: Vec<serde_json::Value> = batch
+                .messages
+                .iter()
+                .map(|message| {
+                    serde_json::json!({
+                        "id": message.id,
+                        "dataB64": base64::engine::general_purpose::STANDARD.encode(&message.data),
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "tunnelId": tunnel_id,
+                "messages": messages,
+                "nextId": batch.next_id,
+            }))
+        })
+    })
+    .await
+}
+
+/// C2 邮箱：清空消息（保留单调递增 id 计数）。
+#[tauri::command]
+pub async fn tunnel_c2_mailbox_clear(
+    tunnel_id: String,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let gate = policy::GateRequest::new(
+            "tunnel.c2_mailbox_clear",
+            policy::Caller::Human,
+            serde_json::json!({ "tunnel_id": tunnel_id }),
+        );
+        policy::run(state, gate, || {
+            let client = crate::tunnel::carrier_client(state, &tunnel_id)?
+                .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
+            client.c2_mailbox_clear()?;
+            Ok(serde_json::json!({
+                "tunnelId": tunnel_id,
+                "ok": true,
+            }))
+        })
     })
     .await
 }
@@ -6488,6 +6769,7 @@ mod tests {
             jobs: crate::ops::jobs::JobRegistry::new(),
             tunnels: Mutex::new(std::collections::HashMap::new()),
             tunnel_socks: Mutex::new(std::collections::HashMap::new()),
+            tunnel_c2: Mutex::new(std::collections::HashMap::new()),
         }
     }
 

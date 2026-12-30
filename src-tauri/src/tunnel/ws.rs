@@ -447,6 +447,7 @@ impl WsSession {
         endpoint_url: &str,
         token: &str,
         config: &WsConfig,
+        affinity: &super::lb::LbAffinity,
     ) -> Result<Arc<Self>, String> {
         if !config.allowed {
             return Err("配置了上游代理，WebSocket 直连不可用".to_string());
@@ -497,8 +498,12 @@ impl WsSession {
         } else {
             format!("{host}:{port}")
         };
+        let mut extra_headers = String::new();
+        for (name, value) in affinity.header_pairs() {
+            extra_headers.push_str(&format!("{name}: {value}\r\n"));
+        }
         let request = format!(
-            "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nX-DSW-Tunnel-Token: {token}\r\n\r\n"
+            "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nX-DSW-Tunnel-Token: {token}\r\n{extra_headers}\r\n"
         );
         stream
             .write_all(request.as_bytes())
@@ -541,15 +546,18 @@ impl WsSession {
         let text = String::from_utf8_lossy(&response);
         let mut lines = text.split("\r\n");
         let status = lines.next().unwrap_or("");
+        let header_pairs: Vec<(String, String)> = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+            .collect();
+        affinity.capture_pairs(&header_pairs);
         if !status.contains(" 101") {
             return Err(format!("WebSocket Upgrade 被拒绝：{status}"));
         }
         let mut accept_header: Option<String> = None;
-        for line in lines {
-            if let Some((name, value)) = line.split_once(':')
-                && name.trim().eq_ignore_ascii_case("sec-websocket-accept")
-            {
-                accept_header = Some(value.trim().to_string());
+        for (name, value) in &header_pairs {
+            if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                accept_header = Some(value.clone());
             }
         }
         let expected = ws_accept(&key);

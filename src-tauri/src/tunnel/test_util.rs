@@ -273,6 +273,134 @@ impl Drop for BufferingProxy {
     }
 }
 
+/// 模拟 LB 粘性亲和的流式反代：
+/// 首个请求允许无 Cookie 并返回 `Set-Cookie: SERVERID=node-A` + `X-LB-Route: pod-1`；
+/// 之后缺少该 Cookie 或路由头的请求一律返回 503（模拟漂移到其它副本被拒）。
+/// `/__stats` 返回转发/命中计数，供测试核对客户端确实回带了亲和标记。
+pub(crate) struct StickyProxy {
+    child: Child,
+    pub(crate) port: u16,
+}
+
+impl StickyProxy {
+    pub(crate) fn start(upstream_port: u16) -> Self {
+        let port = free_port();
+        let script = r#"
+import http.server, http.client, sys, threading, json
+UP = int(sys.argv[2])
+LOCK = threading.Lock()
+STATE = {"issued": False, "forwarded": 0, "with_cookie": 0, "with_route": 0, "missing": 0}
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    wbufsize = 0
+    def log_message(self, *a): pass
+    def do_GET(self): self.proxy()
+    def do_POST(self): self.proxy()
+    def proxy(self):
+        if self.path == '/__stats':
+            with LOCK:
+                data = json.dumps(STATE).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        cookie = self.headers.get('Cookie') or ''
+        route = self.headers.get('X-LB-Route') or ''
+        has_cookie = 'SERVERID=node-A' in cookie
+        has_route = route == 'pod-1'
+        with LOCK:
+            if not STATE['issued']:
+                STATE['issued'] = True
+                allowed = True
+            else:
+                allowed = has_cookie and has_route
+            if allowed:
+                STATE['forwarded'] += 1
+                if has_cookie:
+                    STATE['with_cookie'] += 1
+                if has_route:
+                    STATE['with_route'] += 1
+            else:
+                STATE['missing'] += 1
+        if not allowed:
+            body = b'AFFINITY_MISSING'
+            self.send_response(503)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        length = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(length) if length > 0 else None
+        headers = {}
+        for key, value in self.headers.items():
+            if key.lower() in ('host', 'connection', 'accept-encoding', 'content-length'):
+                continue
+            headers[key] = value
+        if body is not None:
+            headers['Content-Length'] = str(len(body))
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', UP, timeout=20)
+            conn.request(self.command, self.path,
+                         body=body if body is not None else None, headers=headers)
+            resp = conn.getresponse()
+        except Exception as exc:
+            data = ('proxy error: ' + str(exc)).encode()
+            self.send_response(502)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.send_response(resp.status)
+        for key, value in resp.getheaders():
+            if key.lower() in ('transfer-encoding', 'connection', 'content-length', 'set-cookie'):
+                continue
+            self.send_header(key, value)
+        self.send_header('Set-Cookie', 'SERVERID=node-A; Path=/')
+        self.send_header('X-LB-Route', 'pod-1')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        try:
+            while True:
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        finally:
+            conn.close()
+http.server.ThreadingHTTPServer.allow_reuse_address = True
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)
+srv.daemon_threads = True
+srv.serve_forever()
+"#;
+        let child = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(port.to_string())
+            .arg(upstream_port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动粘性 LB 反代测试夹具");
+        let proxy = Self { child, port };
+        if !crate::protocol::wait_tcp_ready(port, 10_000) {
+            panic!("粘性 LB 反代测试夹具未在预期时间内就绪");
+        }
+        proxy
+    }
+}
+
+impl Drop for StickyProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// 一次性 TCP 目标：读完全部输入后回 `prefix + input` 并关闭连接。
 pub(crate) struct EchoTarget {
     pub(crate) port: u16,

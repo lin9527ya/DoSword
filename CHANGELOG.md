@@ -7,6 +7,51 @@
 
 ## [未发布]
 
+### 新增（P5 C2 中继与 LB 亲和，2026-12-30）
+
+- **LB 亲和锁定**（新增 `src-tauri/src/tunnel/lb.rs`）：
+  - `LbAffinity` 捕获 HTTP 响应与 WebSocket 101 握手响应中的粘性 Cookie（JSESSIONID /
+    SERVERID / AWSALB(CORS) / INGRESSCOOKIE / ROUTEID / BIGipServer* / NSC_* 等，最多
+    32 条）与路由响应头（`X-LB-Route` / `X-Route` / `X-Server-Id` / `X-Backend*` /
+    `X-Upstream` / `X-Affinity` / `X-DSW-Route`，最多 8 条）；
+  - `PhpCarrierClient` 改用不启用 reqwest 内置 cookie store 的 HTTP 客户端
+    （`transport::build_client_without_cookie_store`），所有载体请求（ping / resolve /
+    probe_stream / push / pull / start / stop / destroy / C2 邮箱）与 WebSocket Upgrade
+    均通过 `LbAffinity` 显式回带 Cookie 与路由 Header；新增 `lb_affinity()` 快照；
+  - WebSocket 握手新增 `affinity: &LbAffinity` 参数，回带亲和头并捕获 101 响应头。
+- **C2 邮箱（Mailbox）**：
+  - PHP 端点新增 `?op=c2_put` / `c2_get` / `c2_clear`：文件邮箱 + `flock` 串行化 +
+    临时文件 `rename` 原子替换；上限 64 条 / 总计 1MiB / 单条 256KiB，TTL 300s，
+    单调递增 id 且清空/清理后不回退；
+  - `PhpCarrierClient::{c2_mailbox_put, c2_mailbox_get, c2_mailbox_clear}` 与
+    `tunnel::c2::{C2MailboxMessage, C2MailboxBatch, parse_host_port}`；
+  - Tauri 命令 `tunnel_c2_mailbox_put/get/clear`（策略网关 `tunnel.c2_mailbox_*` L2）
+    与 `src/api.ts` 的 `tunnelC2Mailbox*` 封装。
+- **C2 透明 TCP 中继（Passthrough）**：
+  - `socks5::TransparentTcpRelay` / `TransparentRelayOptions`：本地回环监听 → 固定目标
+    透明 TCP 双向桥接（复用共享 `MuxEngine` pump / `pull_loop` / `bridge_stream`）；
+    启动前经 `TargetGuard`（云元数据/链路本地 + 可选 CIDR）与目标侧域名全 IP 复检；
+    单连接空闲超时默认 300s；与本地 SOCKS5 入口 / `tunnel_forward_once` 互斥；
+  - Tauri 命令 `tunnel_c2_relay_start/stop/list`（策略门禁 `tunnel.c2_relay_start` L2，
+    审计 `tunnel.c2.relay_start/stop`），隧道关闭/TTL 回收时自动停止全部 C2 中继；
+  - `AppState` 新增 `tunnel_c2` 注册表；`policy` 新增 4 个 tunnel.c2_* OpSpec；
+    `src/api.ts` 新增 `tunnelC2Relay*` 封装；`c2::stop_c2_relays_for_tunnel`。
+- **测试**：
+  - 新增 `lb::tests::captures_only_sticky_cookies_and_route_headers`、
+    `cookie_capacity_is_bounded`；
+  - 新增 `webshell::tests::lb_affinity_cookie_and_route_header_are_pinned`（`StickyProxy`
+    强制 Cookie + 路由头，部署 + transact 成功且 missing=0）；
+  - 新增 `webshell::tests::c2_mailbox_round_trip_and_monotonic_ids`；
+  - 新增 `webshell::tests::transparent_c2_relay_bridges_fixed_target_and_blocks_metadata`；
+  - 新增 `c2::tests::parses_host_port_and_rejects_bad_targets`；测试夹具新增 `StickyProxy`；
+  - 后端 `dosword` 单测 337 项通过，前端 76 项通过；`pnpm check` / `lint` /
+    `check:ipc`（116 前端调用 / 133 后端命令）通过。
+- **边界**：LB 亲和仅锁定粘性 Cookie 与路由 Header，不实现跨 Pod Mesh Relay 或专用
+  INSTANCE_LOST 节点失联错误；C2 邮箱仅 PHP 端点支持；C2 透明中继为固定目标单流
+  透传，无邮箱模式监听器（邮箱通过命令/API 收发）；WebSocket 通道在配置上游代理时
+  不启用。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 WebSocket FullDuplex 与 ShortPoll 降级，2026-12-30）
 
 - **WebSocket FullDuplex 载体**（新增 `src-tauri/src/tunnel/ws.rs` + `PhpCarrierClient` 集成）：
