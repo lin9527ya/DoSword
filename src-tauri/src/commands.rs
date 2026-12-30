@@ -4510,6 +4510,21 @@ pub async fn tunnel_list(app: AppHandle) -> Result<Vec<crate::tunnel::TunnelSumm
     blocking(app, crate::tunnel::registry_list).await
 }
 
+/// 载体健康检查：实时 ping 延迟、当前传输模式、WebSocket 存活、LB 亲和与轮换/失败统计。
+#[tauri::command]
+pub async fn tunnel_carrier_health(
+    tunnel_id: String,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let client = crate::tunnel::carrier_client(state, &tunnel_id)?
+            .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
+        serde_json::to_value(client.health_check())
+            .map_err(|error| format!("序列化载体健康状态失败：{error}"))
+    })
+    .await
+}
+
 /// 关闭指定隧道并写 `tunnel.close` 账本。
 #[tauri::command]
 pub async fn tunnel_close(

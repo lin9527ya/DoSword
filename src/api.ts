@@ -258,6 +258,32 @@ export type C2MailboxBatch = {
   nextId: number;
 };
 
+export type CarrierHealth = {
+  healthy: boolean;
+  ok: boolean;
+  latencyMs: number;
+  mode: "dual_channel" | "short_poll" | "full_duplex" | string;
+  persistent: boolean;
+  fullDuplex: boolean;
+  shortPoll: boolean;
+  wsClosed: boolean | null;
+  affinity: {
+    cookies: Record<string, string>;
+    routeHeaders: Record<string, string>;
+    captures: number;
+  };
+  metrics: {
+    requests: number;
+    failures: number;
+    consecutiveFailures: number;
+    pullWindows: number;
+    rollovers: number;
+    lastLatencyMs: number;
+  };
+  error: string | null;
+  checkedAt: number;
+};
+
 export type TunnelSocksStartOptions = {
   bind?: string | null;
   windowMs?: number | null;
@@ -695,6 +721,8 @@ export const api = {
       sourceIp: options.sourceIp ?? null,
       username: options.username ?? null,
     }),
+  tunnelCarrierHealth: (tunnelId: string) =>
+    invoke<CarrierHealth>("tunnel_carrier_health", { tunnelId }),
   tunnelC2RelayStart: (
     tunnelId: string,
     options: {

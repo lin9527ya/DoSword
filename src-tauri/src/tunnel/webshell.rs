@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use reqwest::blocking::Response;
+use serde::Serialize;
 use serde_json::Value;
 
 use dosword_sdk::domain::AppSettings;
@@ -635,6 +636,83 @@ pub fn derive_endpoint_url(shell_endpoint: &str, filename: &str) -> Result<Strin
     Ok(url.to_string())
 }
 
+/// 载体请求/连接轮换统计快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarrierMetricsSnapshot {
+    pub requests: u64,
+    pub failures: u64,
+    pub consecutive_failures: u64,
+    pub pull_windows: u64,
+    pub rollovers: u64,
+    pub last_latency_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct CarrierMetrics {
+    requests: AtomicU64,
+    failures: AtomicU64,
+    consecutive_failures: AtomicU64,
+    pull_windows: AtomicU64,
+    rollovers: AtomicU64,
+    last_latency_ms: AtomicU64,
+}
+
+impl CarrierMetrics {
+    fn begin(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn ok(&self, latency_ms: u64) {
+        self.consecutive_failures.store(0, Ordering::SeqCst);
+        self.last_latency_ms.store(latency_ms, Ordering::Relaxed);
+    }
+
+    fn fail(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        self.consecutive_failures.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn begin_pull_window(&self, persistent: bool) {
+        let previous = self.pull_windows.fetch_add(1, Ordering::Relaxed);
+        if persistent && previous > 0 {
+            self.rollovers.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> CarrierMetricsSnapshot {
+        CarrierMetricsSnapshot {
+            requests: self.requests.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+            consecutive_failures: self.consecutive_failures.load(Ordering::SeqCst),
+            pull_windows: self.pull_windows.load(Ordering::Relaxed),
+            rollovers: self.rollovers.load(Ordering::Relaxed),
+            last_latency_ms: self.last_latency_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// 载体健康检查结果（`tunnel_carrier_health` 返回体）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarrierHealth {
+    /// 综合健康：ping 成功、连续失败 < 3，且 WebSocket 未意外关闭。
+    pub healthy: bool,
+    pub ok: bool,
+    pub latency_ms: u64,
+    /// `dual_channel` / `short_poll` / `full_duplex`
+    pub mode: &'static str,
+    pub persistent: bool,
+    pub full_duplex: bool,
+    pub short_poll: bool,
+    /// 仅 WebSocket 全双工模式有值：底层 WS 会话是否已关闭。
+    pub ws_closed: Option<bool>,
+    pub affinity: super::lb::LbAffinitySnapshot,
+    pub metrics: CarrierMetricsSnapshot,
+    pub error: Option<String>,
+    pub checked_at: u64,
+}
+
 /// 目标端点上的 HTTP 载体客户端（只依赖 endpoint/token，可跨线程克隆）。
 #[derive(Clone)]
 pub struct PhpCarrierClient {
@@ -655,6 +733,8 @@ pub struct PhpCarrierClient {
     pull_stop: Arc<AtomicBool>,
     /// LB 亲和：捕获并回带粘性 Cookie / 路由 Header。
     affinity: Arc<super::lb::LbAffinity>,
+    /// 请求/拉取窗口/轮换/失败统计。
+    metrics: Arc<CarrierMetrics>,
 }
 
 impl PhpCarrierClient {
@@ -674,6 +754,7 @@ impl PhpCarrierClient {
             short_poll: Arc::new(AtomicBool::new(false)),
             pull_stop: Arc::new(AtomicBool::new(false)),
             affinity: Arc::new(super::lb::LbAffinity::new()),
+            metrics: Arc::new(CarrierMetrics::default()),
         }
     }
 
@@ -744,6 +825,48 @@ impl PhpCarrierClient {
     /// 启用/关闭 ShortPoll 降级（部署器在探测到反代强制缓冲时开启）。
     pub fn set_short_poll(&self, enabled: bool) {
         self.short_poll.store(enabled, Ordering::SeqCst);
+    }
+
+    /// 当前载体统计快照（请求/失败/拉取窗口/轮换）。
+    pub fn carrier_metrics(&self) -> CarrierMetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// 主动健康检查：实测 ping 延迟、模式、WebSocket 存活、LB 亲和与轮换/失败统计。
+    pub fn health_check(&self) -> CarrierHealth {
+        let started = Instant::now();
+        let ping_result = self.ping();
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let full_duplex = self.is_full_duplex();
+        let short_poll = self.is_short_poll();
+        let ws_closed = self.ws_session().map(|session| session.is_closed());
+        let metrics = self.metrics.snapshot();
+        let ok = ping_result.is_ok();
+        let mut healthy = ok && metrics.consecutive_failures < 3;
+        if full_duplex && ws_closed == Some(true) {
+            healthy = false;
+        }
+        let mode = if full_duplex {
+            "full_duplex"
+        } else if short_poll {
+            "short_poll"
+        } else {
+            "dual_channel"
+        };
+        CarrierHealth {
+            healthy,
+            ok,
+            latency_ms,
+            mode,
+            persistent: self.is_persistent(),
+            full_duplex,
+            short_poll,
+            ws_closed,
+            affinity: self.affinity.snapshot(),
+            metrics,
+            error: ping_result.err(),
+            checked_at: chrono::Utc::now().timestamp().max(0) as u64,
+        }
     }
 
     /// 启用常驻 PHP 端点（`?op=start` 拉起后台 CLI daemon）。
@@ -843,13 +966,26 @@ impl PhpCarrierClient {
 
     /// 轻量探活 + 鉴权检查。
     pub fn ping(&self) -> Result<Value, String> {
-        let response = self
+        self.metrics.begin();
+        let started = Instant::now();
+        let response = match self
             .affinity_get("ping", &[])
             .timeout(Duration::from_secs(10))
             .send()
-            .map_err(|error| format!("隧道载体不可达：{error}"))?;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                self.metrics.fail();
+                return Err(format!("隧道载体不可达：{error}"));
+            }
+        };
         self.capture_response_affinity(&response);
-        Self::read_json(response, "ping")
+        let result = Self::read_json(response, "ping");
+        match &result {
+            Ok(_) => self.metrics.ok(started.elapsed().as_millis() as u64),
+            Err(_) => self.metrics.fail(),
+        }
+        result
     }
 
     /// 在目标侧（PHP 端点所在主机）解析域名，返回去重后的 IP 列表。
@@ -1051,9 +1187,19 @@ impl PhpCarrierClient {
                 body.len()
             ));
         }
+        self.metrics.begin();
+        let started = Instant::now();
         if let Some(session) = self.ws_session() {
-            session.send_binary(&body)?;
-            return Ok(body.len());
+            match session.send_binary(&body) {
+                Ok(()) => {
+                    self.metrics.ok(started.elapsed().as_millis() as u64);
+                    return Ok(body.len());
+                }
+                Err(error) => {
+                    self.metrics.fail();
+                    return Err(error);
+                }
+            }
         }
         let builder = self
             .client
@@ -1062,20 +1208,30 @@ impl PhpCarrierClient {
             .header("Content-Type", "application/octet-stream")
             .timeout(Duration::from_secs(10))
             .body(body.clone());
-        let response = self
-            .apply_affinity(builder)
-            .send()
-            .map_err(|error| format!("隧道载体上行失败：{error}"))?;
+        let response = match self.apply_affinity(builder).send() {
+            Ok(response) => response,
+            Err(error) => {
+                self.metrics.fail();
+                return Err(format!("隧道载体上行失败：{error}"));
+            }
+        };
         self.capture_response_affinity(&response);
-        let value = Self::read_json(response, "push")?;
-        let queued = value.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let queued = match Self::read_json(response, "push") {
+            Ok(value) => value.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+            Err(error) => {
+                self.metrics.fail();
+                return Err(error);
+            }
+        };
         if queued as usize != body.len() {
+            self.metrics.fail();
             return Err(format!(
                 "隧道载体上行写入不完整（{} / {} 字节）",
                 queued,
                 body.len()
             ));
         }
+        self.metrics.ok(started.elapsed().as_millis() as u64);
         Ok(queued as usize)
     }
 
@@ -1123,8 +1279,11 @@ impl PhpCarrierClient {
         max_ms: u64,
         on_frame: &mut impl FnMut(Frame) -> bool,
     ) -> Result<bool, String> {
+        self.metrics.begin();
+        self.metrics.begin_pull_window(self.is_persistent());
+        let started = Instant::now();
         let mut cursor = self.cursor.load(Ordering::SeqCst);
-        let response = self
+        let response = match self
             .affinity_get(
                 "pull",
                 &[
@@ -1134,26 +1293,41 @@ impl PhpCarrierClient {
             )
             .timeout(Duration::from_millis(max_ms + 10_000))
             .send()
-            .map_err(|error| format!("隧道载体下行失败：{error}"))?;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                self.metrics.fail();
+                return Err(format!("隧道载体下行失败：{error}"));
+            }
+        };
         self.capture_response_affinity(&response);
-        Self::check_status(&response, "pull")?;
+        if let Err(error) = Self::check_status(&response, "pull") {
+            self.metrics.fail();
+            return Err(error);
+        }
         let mut reader = response;
         loop {
             match read_frame(&mut reader) {
                 Ok(Some(frame)) => {
                     let frame_len = (FRAME_HEADER_LEN + frame.payload.len()) as u64;
                     if !on_frame(frame) {
+                        self.metrics.ok(started.elapsed().as_millis() as u64);
                         return Ok(true);
                     }
                     cursor = cursor.saturating_add(frame_len);
                     self.cursor.store(cursor, Ordering::SeqCst);
                 }
-                Ok(None) => return Ok(false),
+                Ok(None) => {
+                    self.metrics.ok(started.elapsed().as_millis() as u64);
+                    return Ok(false);
+                }
                 Err(error) => {
                     if error.kind() == io::ErrorKind::InvalidData {
+                        self.metrics.fail();
                         return Err(format!("隧道载体下行帧解析失败：{error}"));
                     }
                     // 连接被代理/窗口终止：当前帧未完成则游标未前移，下次重连重发。
+                    self.metrics.ok(started.elapsed().as_millis() as u64);
                     return Ok(false);
                 }
             }
@@ -1758,6 +1932,11 @@ mod tests {
             .enable_full_duplex()
             .expect("建立 WebSocket 全双工会话");
         assert!(client.is_full_duplex());
+        let health = client.health_check();
+        assert!(health.healthy && health.ok, "WS 健康检查应通过：{health:?}");
+        assert_eq!(health.mode, "full_duplex");
+        assert!(health.full_duplex);
+        assert_eq!(health.ws_closed, Some(false));
 
         let target = EchoTarget::start(b"WS:");
         let reply = client
@@ -1875,6 +2054,16 @@ mod tests {
             .transact(&target.addr(), b"sticky request", 5000)
             .expect("固定亲和后经 LB 反代往返成功");
         assert_eq!(reply, b"LB:sticky request");
+
+        let health = deployed.client.health_check();
+        assert!(health.healthy && health.ok, "健康检查应通过：{health:?}");
+        assert_eq!(health.mode, "dual_channel");
+        assert!(health.persistent);
+        assert_eq!(
+            health.affinity.cookies.get("SERVERID").map(String::as_str),
+            Some("node-A")
+        );
+        assert!(health.metrics.requests >= 1);
 
         let stats_text = reqwest::blocking::Client::new()
             .get(format!("http://127.0.0.1:{}/__stats", proxy.port))
@@ -2028,6 +2217,82 @@ mod tests {
         assert_eq!(response, b"C2:opaque-c2-beacon");
 
         relay.stop();
+        deployed.client.destroy();
+        drop(php);
+    }
+
+    #[test]
+    fn carrier_health_tracks_rollovers_and_failures() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-health-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let php = PhpServer::start(dir.clone());
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", php.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 PHP 载体");
+
+        let initial = deployed.client.health_check();
+        assert!(initial.healthy && initial.ok, "{initial:?}");
+        assert_eq!(initial.mode, "dual_channel");
+        assert!(initial.persistent);
+        assert_eq!(initial.ws_closed, None);
+        assert_eq!(initial.metrics.failures, 0);
+
+        let target1 = EchoTarget::start(b"H1:");
+        assert_eq!(
+            deployed
+                .client
+                .transact(&target1.addr(), b"first window", 5000)
+                .unwrap(),
+            b"H1:first window"
+        );
+        let target2 = EchoTarget::start(b"H2:");
+        assert_eq!(
+            deployed
+                .client
+                .transact(&target2.addr(), b"second window", 5000)
+                .unwrap(),
+            b"H2:second window"
+        );
+        let after = deployed.client.health_check();
+        assert!(after.healthy && after.ok, "{after:?}");
+        assert!(
+            after.metrics.pull_windows >= 2,
+            "应统计至少两个 pull 窗口：{after:?}"
+        );
+        assert!(
+            after.metrics.rollovers >= 1,
+            "常驻载体后续窗口应计入连接轮换：{after:?}"
+        );
+        assert_eq!(after.metrics.failures, 0);
+
+        let broken = PhpCarrierClient::new(
+            "http://127.0.0.1:1/.dsw_t_unreachable.php",
+            "token",
+            &settings,
+        );
+        let failed = broken.health_check();
+        assert!(!failed.healthy && !failed.ok);
+        assert!(failed.error.is_some());
+        assert!(failed.metrics.failures >= 1);
+        assert!(failed.metrics.consecutive_failures >= 1);
+
         deployed.client.destroy();
         drop(php);
     }

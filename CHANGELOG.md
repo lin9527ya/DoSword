@@ -7,6 +7,28 @@
 
 ## [未发布]
 
+### 新增（P5 载体健康检查与 Rollover 统计，2026-12-30）
+
+- **载体统计与健康检查**（`tunnel/webshell.rs` + `commands.rs` + `src/api.ts`）：
+  - `PhpCarrierClient` 新增 `CarrierMetrics`/`CarrierMetricsSnapshot`：统计请求数、失败数、
+    连续失败数、`pull` 窗口数、常驻载体后续窗口的轮换计数（`rollovers`）与最近延迟；
+    `push_frames`（HTTP/WS）、`ping` 与 `pull_http_once` 成功/失败均更新计数，
+    `pull_http_once` 在常驻模式的后续窗口递增 rollover；
+  - 新增 `CarrierHealth` 与 `PhpCarrierClient::health_check()`：实测 ping 延迟，返回
+    `healthy`（ping 成功 && 连续失败 < 3 && WS 未关闭）、`mode`
+    （`dual_channel`/`short_poll`/`full_duplex`）、`persistent`、WebSocket 是否关闭、
+    LB 亲和快照、统计快照、错误与检查时间；
+  - 新增 Tauri 命令 `tunnel_carrier_health(tunnelId)` 与前端 `tunnelCarrierHealth` 封装。
+- **测试**：
+  - 新增 `webshell::tests::carrier_health_tracks_rollovers_and_failures`（真实 PHP 载体：
+    初始健康检查、两次 transact 后 `pullWindows >= 2`/`rollovers >= 1`/`failures=0`，
+    不可达端点 `healthy=false` 且失败计数递增）；
+  - 扩展 LB 亲和测试与 Node WebSocket 测试对健康快照（亲和、`full_duplex`、`wsClosed`）的断言；
+  - 后端 `dosword` 单测 338 项通过，前端 76 项通过，IPC 契约 117 前端调用 / 134 后端命令。
+- **边界**：当前仅统计既有 pull 窗口/短轮询的底层连接切换，未实现按代理最大存活时间
+  提前平滑切换的主动 Connection Rollover；WebSocket 会话关闭后健康检查标为不健康但不自动重连。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 C2 中继与 LB 亲和，2026-12-30）
 
 - **LB 亲和锁定**（新增 `src-tauri/src/tunnel/lb.rs`）：
