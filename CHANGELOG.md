@@ -7,6 +7,33 @@
 
 ## [未发布]
 
+### 新增（P5 BIND 按请求粒度策略覆盖，2026-12-30）
+
+- **BIND 请求级策略扩展**（`tunnel/socks5.rs`）：
+  - `CMD=0x02` 支持私有地址类型 `ATYP=0xF0`：`len(4, 大端) + JSON(1–4096B)`，字段
+    `expectHost`/`expectPort`/`bindHost`/`allowedCidrs`/`deniedCidrs`/`portMin`/
+    `portMax`/`idleTimeoutSecs`（`deny_unknown_fields`，非 BIND 命令使用回 `0x08`）；
+  - 新增 `BindPolicyOverride` / `EffectiveBindPolicy` / `merge_bind_policy`：
+    **只收紧不放宽**服务器策略——CIDR 白名单取交集（交集为空表示拒绝所有对端；空数组
+    不追加限制且不能清除服务器白名单）、黑名单取并集、端口范围取交集、空闲超时取
+    更短正值（请求 0 不能关闭服务器超时）；`bindHost` 必须为 IP 字面量，服务器回环
+    监听时请求不能改为非回环地址；
+  - 非法 CIDR/端口/逆序范围/未知 JSON 字段等假配置在首应答回 `rep=0x01`；
+  - `SocksRequest` 携带 `bind_override`，`handle_bind` 用合并后的有效策略进行
+    `bind:` 目标监听、对端校验与等待/桥接空闲超时。
+- **测试**：
+  - `bind_request_policy_override_only_tightens_server_policy`：白名单交集为空/空数组
+    继承/请求白名单生效、黑名单并集、端口范围交集、空闲超时取短且 0 不能关闭、
+    bindHost 回环保护、非法 CIDR/端口逆序/未知字段拒绝；
+  - `socks5_bind_request_policy_extension_is_enforced`：真实 PHP daemon，`ATYP=0xF0`
+    请求白名单 127/8 接受并双向桥接；请求白名单 10/8 + idle=1s 拒绝 127 对端并在
+    超时后回 `rep=0x04`；请求 `bindHost=0.0.0.0` 首应答 `rep=0x01`；
+  - 后端 `dosword` 单测 312 项通过，前端 72 项通过。
+- **边界**：策略覆盖仅支持 BIND；语义为只收紧，不能扩权或清除服务器限制；JSON
+  扩展为非标准地址类型，需客户端显式发送 `ATYP=0xF0`。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
+
 ### 新增（P5 BIND 多入站连接与空闲超时，2026-12-30）
 
 - **BIND 多入站候选**（`tunnel/socks5.rs` + PHP daemon）：

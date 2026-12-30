@@ -108,12 +108,26 @@ fn parse_cidr_list(items: &[String], label: &str) -> Result<Vec<IpNet>, String> 
 }
 
 /// BIND 入站对端策略：CIDR 白/黑名单 + TCP 对端源端口范围（闭区间）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct BindPeerPolicy {
     allow: Vec<IpNet>,
+    /// 是否启用白名单；启用但 `allow` 为空表示「无任何对端可通过」（交集为空）。
+    allow_configured: bool,
     deny: Vec<IpNet>,
-    port_min: Option<u16>,
-    port_max: Option<u16>,
+    port_min: u16,
+    port_max: u16,
+}
+
+impl Default for BindPeerPolicy {
+    fn default() -> Self {
+        Self {
+            allow: Vec::new(),
+            allow_configured: false,
+            deny: Vec::new(),
+            port_min: 1,
+            port_max: u16::MAX,
+        }
+    }
 }
 
 impl BindPeerPolicy {
@@ -124,6 +138,7 @@ impl BindPeerPolicy {
         port_max: Option<u16>,
     ) -> Result<Self, String> {
         let allow = parse_cidr_list(allowed_cidrs, "BIND 对端白名单")?;
+        let allow_configured = !allow.is_empty();
         let deny = parse_cidr_list(denied_cidrs, "BIND 对端黑名单")?;
         if port_min == Some(0) {
             return Err("bindPortMin 必须在 1-65535 之间".to_string());
@@ -131,45 +146,178 @@ impl BindPeerPolicy {
         if port_max == Some(0) {
             return Err("bindPortMax 必须在 1-65535 之间".to_string());
         }
-        let (port_min, port_max) = match (port_min, port_max) {
-            (None, None) => (None, None),
-            (Some(min), None) => (Some(min), Some(u16::MAX)),
-            (None, Some(max)) => (Some(1), Some(max)),
-            (Some(min), Some(max)) => {
-                if min > max {
-                    return Err(format!("bindPortMin（{min}）不能大于 bindPortMax（{max}）"));
-                }
-                (Some(min), Some(max))
-            }
-        };
+        let min = port_min.unwrap_or(1);
+        let max = port_max.unwrap_or(u16::MAX);
+        if min > max {
+            return Err(format!("bindPortMin（{min}）不能大于 bindPortMax（{max}）"));
+        }
         Ok(Self {
             allow,
+            allow_configured,
             deny,
-            port_min,
-            port_max,
+            port_min: min,
+            port_max: max,
         })
     }
 
     fn check(&self, peer: SocketAddr) -> Result<(), u8> {
         let ip = peer.ip();
-        if !self.allow.is_empty() && !self.allow.iter().any(|network| network.contains(&ip)) {
+        if self.allow_configured && !self.allow.iter().any(|network| network.contains(&ip)) {
             return Err(0x02);
         }
         if self.deny.iter().any(|network| network.contains(&ip)) {
             return Err(0x02);
         }
-        if let Some(min) = self.port_min
-            && peer.port() < min
-        {
-            return Err(0x02);
-        }
-        if let Some(max) = self.port_max
-            && peer.port() > max
-        {
+        if peer.port() < self.port_min || peer.port() > self.port_max {
             return Err(0x02);
         }
         Ok(())
     }
+}
+
+/// 单个 BIND 请求携带的策略覆盖扩展（ATYP=0xF0，长度前缀 JSON）。
+/// 语义为**只收紧不放宽**服务器级策略：CIDR 白名单取交集、黑名单取并集、
+/// 端口范围取交集、空闲超时取更短值；`bindHost` 不能把回环监听放宽为非回环地址。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BindPolicyOverride {
+    #[serde(default)]
+    expect_host: Option<String>,
+    #[serde(default)]
+    expect_port: Option<u16>,
+    #[serde(default)]
+    bind_host: Option<String>,
+    #[serde(default)]
+    allowed_cidrs: Option<Vec<String>>,
+    #[serde(default)]
+    denied_cidrs: Option<Vec<String>>,
+    #[serde(default)]
+    port_min: Option<u16>,
+    #[serde(default)]
+    port_max: Option<u16>,
+    #[serde(default)]
+    idle_timeout_secs: Option<u64>,
+}
+
+struct EffectiveBindPolicy {
+    bind_host: String,
+    peer_policy: BindPeerPolicy,
+    idle_timeout: Option<Duration>,
+}
+
+fn intersect_cidrs(server: &[IpNet], request: &[IpNet]) -> Vec<IpNet> {
+    let mut out = Vec::new();
+    for left in server {
+        for right in request {
+            if left.addr().is_ipv4() != right.addr().is_ipv4() {
+                continue;
+            }
+            if left.contains(&right.network()) && left.prefix_len() <= right.prefix_len() {
+                out.push(*right);
+            } else if right.contains(&left.network()) && right.prefix_len() <= left.prefix_len() {
+                out.push(*left);
+            }
+        }
+    }
+    out
+}
+
+/// 将服务器级 BIND 策略与请求级覆盖合并（只允许收紧，不允许放宽）。
+fn merge_bind_policy(
+    server_policy: &BindPeerPolicy,
+    server_idle_timeout: Option<Duration>,
+    server_bind_host: &str,
+    over: Option<&BindPolicyOverride>,
+) -> Result<EffectiveBindPolicy, String> {
+    let Some(over) = over else {
+        return Ok(EffectiveBindPolicy {
+            bind_host: server_bind_host.to_string(),
+            peer_policy: server_policy.clone(),
+            idle_timeout: server_idle_timeout,
+        });
+    };
+
+    let bind_host = match over.bind_host.as_deref() {
+        None => server_bind_host.to_string(),
+        Some(raw) => {
+            let requested = raw
+                .trim()
+                .parse::<IpAddr>()
+                .map_err(|_| format!("BIND 请求 bindHost 非法：{raw}"))?;
+            if let Ok(server_ip) = server_bind_host.parse::<IpAddr>()
+                && server_ip.is_loopback()
+                && !requested.is_loopback()
+            {
+                return Err("BIND 请求 bindHost 不能将回环监听放宽为非回环地址".to_string());
+            }
+            requested.to_string()
+        }
+    };
+
+    let (allow, allow_configured) = match over.allowed_cidrs.as_deref() {
+        None => (server_policy.allow.clone(), server_policy.allow_configured),
+        Some(list) => {
+            let requested = parse_cidr_list(list, "BIND 请求白名单")?;
+            if requested.is_empty() {
+                // 空数组不追加限制，也不能清除服务器白名单
+                (server_policy.allow.clone(), server_policy.allow_configured)
+            } else if server_policy.allow_configured {
+                // 非空交集；交集为空时允许列表启用但为空 → 拒绝所有对端
+                (intersect_cidrs(&server_policy.allow, &requested), true)
+            } else {
+                (requested, true)
+            }
+        }
+    };
+
+    let deny = match over.denied_cidrs.as_deref() {
+        None => server_policy.deny.clone(),
+        Some(list) => {
+            let requested = parse_cidr_list(list, "BIND 请求黑名单")?;
+            let mut merged = server_policy.deny.clone();
+            for network in requested {
+                if !merged.contains(&network) {
+                    merged.push(network);
+                }
+            }
+            merged
+        }
+    };
+
+    if over.port_min == Some(0) || over.port_max == Some(0) {
+        return Err("BIND 请求端口范围必须在 1-65535 之间".to_string());
+    }
+    let port_min = server_policy.port_min.max(over.port_min.unwrap_or(1));
+    let port_max = server_policy
+        .port_max
+        .min(over.port_max.unwrap_or(u16::MAX));
+    if port_min > port_max {
+        return Err(format!(
+            "BIND 请求端口范围与服务器策略无交集（{port_min}-{port_max}）"
+        ));
+    }
+
+    let idle_timeout = match (server_idle_timeout, over.idle_timeout_secs) {
+        (server, None) => server,
+        (Some(server), Some(0)) => Some(server),
+        (Some(server), Some(requested)) => {
+            Some(std::cmp::min(server, Duration::from_secs(requested)))
+        }
+        (None, Some(0)) => None,
+        (None, Some(requested)) => Some(Duration::from_secs(requested)),
+    };
+
+    Ok(EffectiveBindPolicy {
+        bind_host,
+        peer_policy: BindPeerPolicy {
+            allow,
+            allow_configured,
+            deny,
+            port_min,
+            port_max,
+        },
+        idle_timeout,
+    })
 }
 
 /// 目标确定性拦截：云元数据 / 链路本地地址 + 可选 CIDR 白/黑名单。
@@ -1117,6 +1265,32 @@ struct SocksRequest {
     port: u16,
     /// 本次连接认证使用的用户名（仅用户名密码认证成功时有值）。
     authenticated_username: Option<String>,
+    /// BIND 请求通过 ATYP=0xF0 扩展携带的请求级策略覆盖。
+    bind_override: Option<BindPolicyOverride>,
+}
+
+fn read_bind_policy_override(
+    stream: &mut TcpStream,
+) -> Result<BindPolicyOverride, SocksHandshakeError> {
+    let mut length_buf = [0u8; 4];
+    stream.read_exact(&mut length_buf).map_err(|error| {
+        SocksHandshakeError::Other(format!("读取 BIND 策略扩展长度失败：{error}"))
+    })?;
+    let length = u32::from_be_bytes(length_buf) as usize;
+    if length == 0 || length > 4096 {
+        let _ = send_socks_reply(stream, 0x01);
+        return Err(SocksHandshakeError::Other(
+            "BIND 策略扩展长度非法（需 1-4096 字节）".to_string(),
+        ));
+    }
+    let mut payload = vec![0u8; length];
+    stream
+        .read_exact(&mut payload)
+        .map_err(|error| SocksHandshakeError::Other(format!("读取 BIND 策略扩展失败：{error}")))?;
+    serde_json::from_slice::<BindPolicyOverride>(&payload).map_err(|error| {
+        let _ = send_socks_reply(stream, 0x01);
+        SocksHandshakeError::Other(format!("BIND 策略扩展 JSON 非法：{error}"))
+    })
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -1286,12 +1460,31 @@ fn server_socks5_handshake(
             )));
         }
     };
-    let (host, port) = read_addr_tail(stream, request[3]).map_err(SocksHandshakeError::Other)?;
+    let (host, port, bind_override) = if request[3] == 0xF0 {
+        if kind != SocksCommandKind::Bind {
+            let _ = send_socks_reply(stream, 0x08);
+            return Err(SocksHandshakeError::Other(
+                "ATYP 0xF0 仅支持 BIND 命令".to_string(),
+            ));
+        }
+        let over = read_bind_policy_override(stream)?;
+        let host = over
+            .expect_host
+            .clone()
+            .unwrap_or_else(|| "0.0.0.0".to_string());
+        let port = over.expect_port.unwrap_or(0);
+        (host, port, Some(over))
+    } else {
+        let (host, port) =
+            read_addr_tail(stream, request[3]).map_err(SocksHandshakeError::Other)?;
+        (host, port, None)
+    };
     Ok(SocksRequest {
         kind,
         host,
         port,
         authenticated_username,
+        bind_override,
     })
 }
 
@@ -1479,7 +1672,13 @@ fn handle_client(mut client: TcpStream, ctx: Arc<ConnectionContext>) {
             handle_connect(client, ctx, request.host, request.port);
         }
         SocksCommandKind::Bind => {
-            handle_bind(client, ctx, request.host, request.port);
+            handle_bind(
+                client,
+                ctx,
+                request.host,
+                request.port,
+                request.bind_override,
+            );
         }
         SocksCommandKind::UdpAssociate => {
             handle_udp_associate(client, ctx);
@@ -1770,6 +1969,7 @@ enum BindPeerReject {
 
 fn validate_bind_peer(
     ctx: &ConnectionContext,
+    peer_policy: &BindPeerPolicy,
     expected_host: &str,
     expected_port: u16,
     peer: SocketAddr,
@@ -1777,7 +1977,7 @@ fn validate_bind_peer(
     if ctx.guard.check(&peer.ip().to_string()).is_err() {
         return Err(BindPeerReject::Policy);
     }
-    if ctx.bind_peer_policy.check(peer).is_err() {
+    if peer_policy.check(peer).is_err() {
         return Err(BindPeerReject::Policy);
     }
     if expected_port != 0 && peer.port() != expected_port {
@@ -1811,12 +2011,25 @@ fn handle_bind(
     ctx: Arc<ConnectionContext>,
     expected_host: String,
     expected_port: u16,
+    bind_override: Option<BindPolicyOverride>,
 ) {
     if !ctx.daemon_enabled {
         let _ = send_socks_reply(&mut client, 0x07);
         return;
     }
-    let bind_target = format!("bind:{}", target_address(&ctx.bind_host, 0));
+    let effective = match merge_bind_policy(
+        &ctx.bind_peer_policy,
+        ctx.bind_idle_timeout,
+        &ctx.bind_host,
+        bind_override.as_ref(),
+    ) {
+        Ok(effective) => effective,
+        Err(_) => {
+            let _ = send_socks_reply(&mut client, 0x01);
+            return;
+        }
+    };
+    let bind_target = format!("bind:{}", target_address(&effective.bind_host, 0));
     let (stream_id, generation, rx) = match open_pump_stream(&ctx.inner, &bind_target) {
         Ok(value) => value,
         Err(_) => {
@@ -1903,12 +2116,18 @@ fn handle_bind(
 
     // 等待对端入站（PEER 控制记录）；同时检测 SOCKS 客户端断开并缓存抢跑数据
     let mut early_client = Vec::new();
-    let mut peer_deadline = ctx.bind_idle_timeout.map(|limit| Instant::now() + limit);
+    let mut peer_deadline = effective.idle_timeout.map(|limit| Instant::now() + limit);
     let peer = 'wait_peer: loop {
         match take_bind_record(&mut recv_buf) {
             Ok(Some((2, payload))) => {
                 if let Some(addr) = parse_bind_addr(&payload) {
-                    match validate_bind_peer(&ctx, &expected_host, expected_port, addr) {
+                    match validate_bind_peer(
+                        &ctx,
+                        &effective.peer_policy,
+                        &expected_host,
+                        expected_port,
+                        addr,
+                    ) {
                         Ok(()) => {
                             // 通知 daemon 接受该候选对端，开始将其 socket 作为桥接端
                             if pump_send(&ctx.inner, stream_id, generation, &[1, 0, 0, 0, 0])
@@ -1929,7 +2148,7 @@ fn handle_bind(
                             }
                             recv_buf.clear();
                             peer_deadline =
-                                ctx.bind_idle_timeout.map(|limit| Instant::now() + limit);
+                                effective.idle_timeout.map(|limit| Instant::now() + limit);
                             continue 'wait_peer;
                         }
                         Err(BindPeerReject::Mismatch(code)) => {
@@ -2022,7 +2241,7 @@ fn handle_bind(
         BridgeOptions {
             from_tunnel: leftover_from_tunnel,
             to_tunnel: early_client,
-            idle_timeout: ctx.bind_idle_timeout,
+            idle_timeout: effective.idle_timeout,
         },
     );
 }
@@ -3107,6 +3326,283 @@ mod tests {
         ctrl.read_exact(&mut second).unwrap();
         assert_eq!(second[0], 0x05);
         assert_eq!(second[1], 0x04, "无合格对端时 BIND 空闲超时应回 rep=0x04");
+        socks.stop();
+        deployed.client.destroy();
+    }
+
+    #[test]
+    fn bind_request_policy_override_only_tightens_server_policy() {
+        assert!(serde_json::from_str::<BindPolicyOverride>(r#"{"unknown":1}"#).is_err());
+        let server = BindPeerPolicy::new(
+            &["127.0.0.0/8".into()],
+            &["127.0.0.2/32".into()],
+            Some(1000),
+            Some(65535),
+        )
+        .unwrap();
+        let server_idle = Some(Duration::from_secs(120));
+
+        let plain = merge_bind_policy(&server, server_idle, "127.0.0.1", None).unwrap();
+        assert_eq!(plain.bind_host, "127.0.0.1");
+        assert!(
+            plain
+                .peer_policy
+                .check("127.0.0.1:2000".parse().unwrap())
+                .is_ok()
+        );
+        assert!(
+            plain
+                .peer_policy
+                .check("10.0.0.1:2000".parse().unwrap())
+                .is_err()
+        );
+
+        let narrow: BindPolicyOverride = serde_json::from_str(
+            r#"{"allowedCidrs":["127.0.0.1/32"],"portMin":2000,"portMax":3000,"idleTimeoutSecs":2}"#,
+        )
+        .unwrap();
+        let effective =
+            merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&narrow)).unwrap();
+        assert_eq!(effective.idle_timeout, Some(Duration::from_secs(2)));
+        assert!(
+            effective
+                .peer_policy
+                .check("127.0.0.1:2500".parse().unwrap())
+                .is_ok()
+        );
+        assert!(
+            effective
+                .peer_policy
+                .check("127.0.0.1:1999".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            effective
+                .peer_policy
+                .check("127.0.0.1:3001".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            effective
+                .peer_policy
+                .check("127.0.0.2:2500".parse().unwrap())
+                .is_err()
+        );
+
+        // 请求 idleTimeoutSecs=0 不能关闭服务器已设置的超时
+        let idle_off: BindPolicyOverride =
+            serde_json::from_str(r#"{"idleTimeoutSecs":0}"#).unwrap();
+        let same_idle =
+            merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&idle_off)).unwrap();
+        assert_eq!(same_idle.idle_timeout, Some(Duration::from_secs(120)));
+        let open_server = BindPeerPolicy::default();
+        let idle_on: BindPolicyOverride = serde_json::from_str(r#"{"idleTimeoutSecs":3}"#).unwrap();
+        let with_idle = merge_bind_policy(&open_server, None, "127.0.0.1", Some(&idle_on)).unwrap();
+        assert_eq!(with_idle.idle_timeout, Some(Duration::from_secs(3)));
+
+        // 白名单交集为空 → 拒绝所有对端；请求不能清除服务器白名单
+        let disjoint: BindPolicyOverride =
+            serde_json::from_str(r#"{"allowedCidrs":["10.0.0.0/8"]}"#).unwrap();
+        let denied = merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&disjoint)).unwrap();
+        assert!(
+            denied
+                .peer_policy
+                .check("127.0.0.1:2000".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            denied
+                .peer_policy
+                .check("10.1.2.3:2000".parse().unwrap())
+                .is_err()
+        );
+        let empty: BindPolicyOverride = serde_json::from_str(r#"{"allowedCidrs":[]}"#).unwrap();
+        let inherited = merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&empty)).unwrap();
+        assert!(
+            inherited
+                .peer_policy
+                .check("127.0.0.1:2000".parse().unwrap())
+                .is_ok()
+        );
+        // 服务器无白名单时请求白名单生效
+        let request_only =
+            merge_bind_policy(&open_server, None, "127.0.0.1", Some(&narrow)).unwrap();
+        assert!(
+            request_only
+                .peer_policy
+                .check("127.0.0.1:2500".parse().unwrap())
+                .is_ok()
+        );
+        assert!(
+            request_only
+                .peer_policy
+                .check("10.0.0.1:2500".parse().unwrap())
+                .is_err()
+        );
+
+        // 黑名单并集
+        let deny_add: BindPolicyOverride =
+            serde_json::from_str(r#"{"deniedCidrs":["127.0.0.1/32"]}"#).unwrap();
+        let denied_peer =
+            merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&deny_add)).unwrap();
+        assert!(
+            denied_peer
+                .peer_policy
+                .check("127.0.0.1:2000".parse().unwrap())
+                .is_err()
+        );
+        assert!(
+            denied_peer
+                .peer_policy
+                .check("127.0.0.3:2000".parse().unwrap())
+                .is_ok()
+        );
+
+        // bindHost：回环服务器不允许放宽为非回环；非法/端口逆序拒绝
+        let external: BindPolicyOverride =
+            serde_json::from_str(r#"{"bindHost":"0.0.0.0"}"#).unwrap();
+        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&external)).is_err());
+        let loopback: BindPolicyOverride =
+            serde_json::from_str(r#"{"bindHost":"127.0.0.2"}"#).unwrap();
+        assert_eq!(
+            merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&loopback))
+                .unwrap()
+                .bind_host,
+            "127.0.0.2"
+        );
+        let bad_port: BindPolicyOverride =
+            serde_json::from_str(r#"{"portMin":3000,"portMax":2000}"#).unwrap();
+        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&bad_port)).is_err());
+        let bad_cidr: BindPolicyOverride =
+            serde_json::from_str(r#"{"allowedCidrs":["oops"]}"#).unwrap();
+        assert!(merge_bind_policy(&server, server_idle, "127.0.0.1", Some(&bad_cidr)).is_err());
+    }
+
+    #[test]
+    fn socks5_bind_request_policy_extension_is_enforced() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-socks5-bind-ext-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let server = PhpServer::start(dir.clone());
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", server.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 PHP 隧道载体");
+        let socks = Socks5TunnelServer::start(
+            "tun_socks_bind_ext".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 2000,
+                allowed_cidrs: Vec::new(),
+                denied_cidrs: Vec::new(),
+                username: None,
+                password: None,
+                bind_host: "127.0.0.1".into(),
+                ..Socks5Options::default()
+            },
+        )
+        .expect("启动 SOCKS5");
+        let socks_port = socks.port();
+
+        let send_ext = |ctrl: &mut TcpStream, body: &str| {
+            crate::proxy_chain::socks5_greet(ctrl, None).unwrap();
+            let json = body.as_bytes();
+            ctrl.write_all(&[0x05, 0x02, 0x00, 0xF0]).unwrap();
+            ctrl.write_all(&(json.len() as u32).to_be_bytes()).unwrap();
+            ctrl.write_all(json).unwrap();
+        };
+
+        // 1) 请求级白名单允许 127/8 → 对端被接受并完成数据桥接
+        let mut ctrl = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        ctrl.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        send_ext(
+            &mut ctrl,
+            r#"{"allowedCidrs":["127.0.0.0/8"],"idleTimeoutSecs":2}"#,
+        );
+        let mut first = [0u8; 10];
+        ctrl.read_exact(&mut first).unwrap();
+        assert_eq!(&first[..2], &[0x05, 0x00], "扩展 BIND 首应答应成功");
+        let bound_port = u16::from_be_bytes([first[8], first[9]]);
+        let peer_handle = std::thread::spawn(move || {
+            let mut peer = TcpStream::connect(("127.0.0.1", bound_port)).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut req = [0u8; 7];
+            peer.read_exact(&mut req).unwrap();
+            assert_eq!(&req, b"ext-req");
+            peer.write_all(b"ext-resp").unwrap();
+            let mut end = [0u8; 1];
+            let _ = peer.read(&mut end);
+        });
+        let mut second = [0u8; 10];
+        ctrl.read_exact(&mut second).unwrap();
+        assert_eq!(&second[..2], &[0x05, 0x00]);
+        ctrl.write_all(b"ext-req").unwrap();
+        let mut resp = [0u8; 8];
+        ctrl.read_exact(&mut resp).unwrap();
+        assert_eq!(&resp, b"ext-resp");
+        ctrl.shutdown(Shutdown::Both).ok();
+        peer_handle.join().unwrap();
+
+        // 2) 请求级白名单仅 10/8 + idleTimeoutSecs=1 → 拒绝 127 候选并超时 rep=0x04
+        let mut ctrl2 = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        ctrl2
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        ctrl2
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        send_ext(
+            &mut ctrl2,
+            r#"{"allowedCidrs":["10.0.0.0/8"],"idleTimeoutSecs":1}"#,
+        );
+        let mut first2 = [0u8; 10];
+        ctrl2.read_exact(&mut first2).unwrap();
+        assert_eq!(first2[1], 0x00);
+        let bound_port2 = u16::from_be_bytes([first2[8], first2[9]]);
+        let peer2 = std::thread::spawn(move || {
+            let mut peer = TcpStream::connect(("127.0.0.1", bound_port2)).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut end = [0u8; 1];
+            matches!(peer.read(&mut end), Ok(0) | Err(_))
+        });
+        assert!(peer2.join().unwrap(), "请求级白名单外对端应被关闭");
+        let mut second2 = [0u8; 10];
+        ctrl2.read_exact(&mut second2).unwrap();
+        assert_eq!(second2[0], 0x05);
+        assert_eq!(second2[1], 0x04, "请求级空闲超时应回 rep=0x04");
+
+        // 3) 请求 bindHost 试图把回环放宽到 0.0.0.0 → 首应答失败
+        let mut ctrl3 = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        ctrl3
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        send_ext(&mut ctrl3, r#"{"bindHost":"0.0.0.0"}"#);
+        let mut first3 = [0u8; 10];
+        ctrl3.read_exact(&mut first3).unwrap();
+        assert_eq!(first3[0], 0x05);
+        assert_eq!(first3[1], 0x01, "回环 bindHost 不可被请求放宽");
+
         socks.stop();
         deployed.client.destroy();
     }
