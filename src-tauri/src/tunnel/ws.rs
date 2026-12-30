@@ -599,7 +599,9 @@ fn connect_ws_stream(
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
         .collect();
-    affinity.capture_pairs(&header_pairs);
+    if let Some(lost) = affinity.capture_pairs_checked(&header_pairs) {
+        return Err(lost.as_error());
+    }
     if !status.contains(" 101") {
         return Err(format!("WebSocket Upgrade 被拒绝：{status}"));
     }
@@ -856,5 +858,63 @@ mod tests {
         assert_eq!(out.messages, vec![b"abcde".to_vec()]);
         assert_eq!(out.controls, vec![(0xA, b"hi".to_vec())]);
         assert!(buf.is_empty() && !active);
+    }
+
+    #[test]
+    fn handshake_reports_instance_lost_on_route_drift() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let affinity = super::super::lb::LbAffinity::new();
+        let _ = affinity.capture_pairs_checked(&[("X-LB-Route", "pod-1")]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => request.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&request);
+            let key = text
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        name.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| value.trim().to_string())
+                    })
+                })
+                .unwrap_or_default();
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nX-LB-Route: pod-2\r\n\r\n",
+                ws_accept(&key)
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        let config = WsConfig {
+            tls_verify: true,
+            timeout: Duration::from_secs(2),
+            allowed: true,
+        };
+        let error = match WsSession::connect(
+            &format!("http://127.0.0.1:{port}/shell.js"),
+            "token",
+            &config,
+            &affinity,
+        ) {
+            Ok(_) => panic!("路由头漂移应返回 INSTANCE_LOST"),
+            Err(error) => error,
+        };
+        assert!(error.starts_with("INSTANCE_LOST:"), "{error}");
+        let lost = affinity.instance_lost().expect("应记录节点漂移");
+        assert_eq!(lost.marker, "header:x-lb-route");
+        assert_eq!(lost.previous, "pod-1");
+        assert_eq!(lost.current, "pod-2");
+        let _ = handle.join();
     }
 }

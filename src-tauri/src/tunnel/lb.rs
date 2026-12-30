@@ -14,6 +14,47 @@ const MAX_COOKIES: usize = 32;
 const MAX_ROUTE_HEADERS: usize = 8;
 const MAX_VALUE_BYTES: usize = 512;
 
+/// 结构化错误前缀：LB 路由到的实例已变化或目标侧常驻状态丢失。
+pub const INSTANCE_LOST_CODE: &str = "INSTANCE_LOST";
+
+/// LB 节点失联诊断信息（`CarrierHealth.instance_lost` 与结构化错误载体）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LbInstanceLost {
+    /// 发生变化的身份标记（如 `header:x-lb-route` / `cookie:serverid` / `daemon:...`）。
+    pub marker: String,
+    pub previous: String,
+    pub current: String,
+}
+
+impl LbInstanceLost {
+    /// 统一的 `INSTANCE_LOST: ...` 错误文本（上层按前缀识别并快速清理逻辑流）。
+    pub fn as_error(&self) -> String {
+        format!(
+            "{INSTANCE_LOST_CODE}: LB 实例切换或状态丢失（{}: {} -> {}）",
+            self.marker, self.previous, self.current
+        )
+    }
+}
+
+/// 判断错误是否为结构化 `INSTANCE_LOST`。
+pub fn is_instance_lost_error(error: &str) -> bool {
+    error.starts_with(INSTANCE_LOST_CODE)
+}
+
+/// 仅把稳定的节点标识 Cookie 视为身份标记；会话 Cookie 与 AWSALB 轮转值不参与漂移判定。
+fn is_identity_cookie_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "serverid" | "routeid" | "sticky" | "stickyroute" | "affinity" | "lb"
+    ) || lower.starts_with("bigipserver")
+        || lower.starts_with("nsc_")
+        || lower.contains("route")
+        || lower.contains("sticky")
+        || lower.contains("affinity")
+        || lower.contains("ingress")
+}
+
 /// 可作为 LB 亲和标记的响应头（小写比较）。
 const ROUTE_RESPONSE_HEADERS: &[&str] = &[
     "x-lb-route",
@@ -57,6 +98,28 @@ struct Inner {
     cookies: BTreeMap<String, String>,
     route_headers: BTreeMap<String, String>,
     captures: u64,
+    /// 首次观测到的节点身份标记（不随漂移更新）。
+    pins: BTreeMap<String, String>,
+    /// 首次观测到的节点漂移 / 常驻状态丢失诊断。
+    instance_lost: Option<LbInstanceLost>,
+}
+
+fn observe_identity_pin(inner: &mut Inner, key: String, value: &str) {
+    match inner.pins.get(&key) {
+        Some(previous) if previous != value => {
+            if inner.instance_lost.is_none() {
+                inner.instance_lost = Some(LbInstanceLost {
+                    marker: key,
+                    previous: previous.clone(),
+                    current: value.to_string(),
+                });
+            }
+        }
+        Some(_) => {}
+        None => {
+            inner.pins.insert(key, value.to_string());
+        }
+    }
 }
 
 /// LB 亲和快照（供测试 / 诊断展示）。
@@ -78,10 +141,10 @@ impl LbAffinity {
         Self::default()
     }
 
-    /// 从响应头（`(name, value)` 列表）捕获粘性 Cookie 与路由头。
-    pub fn capture_pairs<S: AsRef<str>>(&self, pairs: &[(S, S)]) {
+    /// 捕获粘性 Cookie 与路由头，并返回已观测到的节点失联诊断（若有）。
+    pub fn capture_pairs_checked<S: AsRef<str>>(&self, pairs: &[(S, S)]) -> Option<LbInstanceLost> {
         let Ok(mut inner) = self.inner.lock() else {
-            return;
+            return None;
         };
         let mut changed = false;
         for (name, value) in pairs {
@@ -103,6 +166,14 @@ impl LbAffinity {
                     {
                         continue;
                     }
+                    let cookie_lower = cookie_name.to_ascii_lowercase();
+                    if is_identity_cookie_name(&cookie_lower) {
+                        observe_identity_pin(
+                            &mut inner,
+                            format!("cookie:{cookie_lower}"),
+                            cookie_value,
+                        );
+                    }
                     if inner.cookies.get(cookie_name).map(String::as_str) != Some(cookie_value) {
                         if inner.cookies.len() >= MAX_COOKIES
                             && !inner.cookies.contains_key(cookie_name)
@@ -118,25 +189,31 @@ impl LbAffinity {
                 }
             } else if ROUTE_RESPONSE_HEADERS.contains(&lower.as_str())
                 && value.len() <= MAX_VALUE_BYTES
-                && inner.route_headers.get(&lower).map(String::as_str) != Some(value)
             {
-                if inner.route_headers.len() >= MAX_ROUTE_HEADERS
-                    && !inner.route_headers.contains_key(&lower)
-                    && let Some(first_key) = inner.route_headers.keys().next().cloned()
-                {
-                    inner.route_headers.remove(&first_key);
+                observe_identity_pin(&mut inner, format!("header:{lower}"), value);
+                if inner.route_headers.get(&lower).map(String::as_str) != Some(value) {
+                    if inner.route_headers.len() >= MAX_ROUTE_HEADERS
+                        && !inner.route_headers.contains_key(&lower)
+                        && let Some(first_key) = inner.route_headers.keys().next().cloned()
+                    {
+                        inner.route_headers.remove(&first_key);
+                    }
+                    inner.route_headers.insert(lower, value.to_string());
+                    changed = true;
                 }
-                inner.route_headers.insert(lower, value.to_string());
-                changed = true;
             }
         }
         if changed {
             inner.captures = inner.captures.saturating_add(1);
         }
+        inner.instance_lost.clone()
     }
 
-    /// 从 reqwest 响应头捕获。
-    pub fn capture_response(&self, headers: &reqwest::header::HeaderMap) {
+    /// 从 reqwest 响应头捕获，并返回已观测到的节点失联诊断（若有）。
+    pub fn capture_response_checked(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Option<LbInstanceLost> {
         let pairs: Vec<(String, String)> = headers
             .iter()
             .filter_map(|(name, value)| {
@@ -146,7 +223,43 @@ impl LbAffinity {
                     .map(|text| (name.as_str().to_string(), text.to_string()))
             })
             .collect();
-        self.capture_pairs(&pairs);
+        self.capture_pairs_checked(&pairs)
+    }
+
+    /// 记录非 HTTP 头来源的实例失联（如常驻 daemon 503/409），已有记录时保留首次诊断。
+    pub fn report_instance_lost(
+        &self,
+        marker: &str,
+        previous: &str,
+        current: &str,
+    ) -> Option<LbInstanceLost> {
+        let Ok(mut inner) = self.inner.lock() else {
+            return None;
+        };
+        if inner.instance_lost.is_none() {
+            inner.instance_lost = Some(LbInstanceLost {
+                marker: marker.to_string(),
+                previous: previous.to_string(),
+                current: current.to_string(),
+            });
+        }
+        inner.instance_lost.clone()
+    }
+
+    /// 当前实例失联诊断（供健康检查 / 上层快速失败）。
+    pub fn instance_lost(&self) -> Option<LbInstanceLost> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.instance_lost.clone())
+    }
+
+    /// 清除实例失联诊断（测试或人工重置载体重连前使用）。
+    pub fn clear_instance_lost(&self) -> Option<LbInstanceLost> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut inner| inner.instance_lost.take())
     }
 
     /// 生成需要回带的请求头列表（Cookie + 路由头）。
@@ -199,7 +312,7 @@ mod tests {
     #[test]
     fn captures_only_sticky_cookies_and_route_headers() {
         let affinity = LbAffinity::new();
-        affinity.capture_pairs(&[
+        let _ = affinity.capture_pairs_checked(&[
             ("Set-Cookie", "SERVERID=node-a; Path=/; HttpOnly"),
             ("set-cookie", "JSESSIONID=abc123; Path=/"),
             ("Set-Cookie", "theme=dark; Path=/"),
@@ -235,9 +348,9 @@ mod tests {
         );
 
         // 相同值重复捕获不增加 captures，新值更新快照。
-        affinity.capture_pairs(&[("Set-Cookie", "SERVERID=node-a")]);
+        let _ = affinity.capture_pairs_checked(&[("Set-Cookie", "SERVERID=node-a")]);
         assert_eq!(affinity.snapshot().captures, 1);
-        affinity.capture_pairs(&[("Set-Cookie", "SERVERID=node-b")]);
+        let _ = affinity.capture_pairs_checked(&[("Set-Cookie", "SERVERID=node-b")]);
         assert_eq!(
             affinity
                 .snapshot()
@@ -247,6 +360,60 @@ mod tests {
             Some("node-b")
         );
         assert_eq!(affinity.snapshot().captures, 2);
+        let lost = affinity
+            .instance_lost()
+            .expect("SERVERID 变化应记为实例失联");
+        assert_eq!(lost.marker, "cookie:serverid");
+        assert_eq!(lost.previous, "node-a");
+        assert_eq!(lost.current, "node-b");
+        assert!(lost.as_error().starts_with("INSTANCE_LOST"));
+        assert!(is_instance_lost_error(&lost.as_error()));
+        assert!(affinity.clear_instance_lost().is_some());
+        assert!(affinity.instance_lost().is_none());
+    }
+
+    #[test]
+    fn detects_node_identity_drift_and_ignores_session_cookies() {
+        let affinity = LbAffinity::new();
+        assert!(
+            affinity
+                .capture_pairs_checked(&[
+                    ("Set-Cookie", "PHPSESSID=s1; Path=/"),
+                    ("Set-Cookie", "AWSALB=rot1; Path=/"),
+                    ("Set-Cookie", "SERVERID=node-A; Path=/"),
+                    ("X-LB-Route", "pod-1"),
+                ])
+                .is_none()
+        );
+        // 会话 Cookie / AWSALB 轮转值及缺失路由头均不触发漂移。
+        assert!(
+            affinity
+                .capture_pairs_checked(&[
+                    ("Set-Cookie", "PHPSESSID=s2; Path=/"),
+                    ("Set-Cookie", "AWSALB=rot2; Path=/"),
+                ])
+                .is_none()
+        );
+        let lost = affinity
+            .capture_pairs_checked(&[("X-LB-Route", "pod-2")])
+            .expect("路由头变化应触发 INSTANCE_LOST");
+        assert_eq!(lost.marker, "header:x-lb-route");
+        assert_eq!(lost.previous, "pod-1");
+        assert_eq!(lost.current, "pod-2");
+        assert!(lost.as_error().contains("header:x-lb-route"));
+        // 已失联状态会被后续捕获保持返回，直到显式清除。
+        assert!(
+            affinity
+                .capture_pairs_checked(&[("Set-Cookie", "SERVERID=node-A")])
+                .is_some()
+        );
+
+        let daemon = LbAffinity::new();
+        let reported = daemon
+            .report_instance_lost("daemon:status", "running", "DAEMON_UNAVAILABLE")
+            .expect("应记录 daemon 失联");
+        assert_eq!(reported.current, "DAEMON_UNAVAILABLE");
+        assert!(reported.as_error().starts_with("INSTANCE_LOST"));
     }
 
     #[test]
@@ -255,7 +422,7 @@ mod tests {
         for index in 0..(MAX_COOKIES + 4) {
             let name = format!("ROUTEID{index}");
             let header = format!("{name}=c{index}; Path=/");
-            affinity.capture_pairs(&[("Set-Cookie", header.as_str())]);
+            let _ = affinity.capture_pairs_checked(&[("Set-Cookie", header.as_str())]);
         }
         let snapshot = affinity.snapshot();
         assert_eq!(snapshot.cookies.len(), MAX_COOKIES);

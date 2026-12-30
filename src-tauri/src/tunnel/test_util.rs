@@ -401,6 +401,125 @@ impl Drop for StickyProxy {
     }
 }
 
+/// 模拟 LB 节点漂移的反代：初始返回 node-A / pod-1，调用 `/__switch` 后所有响应改为
+/// node-B / pod-2（上游仍为同一 PHP 端点，用于验证客户端按亲和标记快速判定 INSTANCE_LOST）。
+pub(crate) struct DriftProxy {
+    child: Child,
+    pub(crate) port: u16,
+}
+
+impl DriftProxy {
+    pub(crate) fn start(upstream_port: u16) -> Self {
+        let port = free_port();
+        let script = r#"
+import http.server, http.client, sys, threading, json
+UP = int(sys.argv[2])
+LOCK = threading.Lock()
+STATE = {"node": "A", "forwarded": 0}
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    wbufsize = 0
+    def log_message(self, *a): pass
+    def do_GET(self): self.proxy()
+    def do_POST(self): self.proxy()
+    def proxy(self):
+        if self.path == '/__switch':
+            with LOCK:
+                STATE['node'] = 'B'
+            data = b'{"node":"node-B"}'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        length = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(length) if length > 0 else None
+        headers = {}
+        for key, value in self.headers.items():
+            if key.lower() in ('host', 'connection', 'accept-encoding', 'content-length'):
+                continue
+            headers[key] = value
+        if body is not None:
+            headers['Content-Length'] = str(len(body))
+        with LOCK:
+            node = STATE['node']
+            STATE['forwarded'] += 1
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', UP, timeout=20)
+            conn.request(self.command, self.path,
+                         body=body if body is not None else None, headers=headers)
+            resp = conn.getresponse()
+        except Exception as exc:
+            data = ('proxy error: ' + str(exc)).encode()
+            self.send_response(502)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.send_response(resp.status)
+        for key, value in resp.getheaders():
+            if key.lower() in ('transfer-encoding', 'connection', 'content-length', 'set-cookie', 'x-lb-route'):
+                continue
+            self.send_header(key, value)
+        if node == 'A':
+            self.send_header('Set-Cookie', 'SERVERID=node-A; Path=/')
+            self.send_header('X-LB-Route', 'pod-1')
+        else:
+            self.send_header('Set-Cookie', 'SERVERID=node-B; Path=/')
+            self.send_header('X-LB-Route', 'pod-2')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        try:
+            while True:
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        finally:
+            conn.close()
+http.server.ThreadingHTTPServer.allow_reuse_address = True
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)
+srv.daemon_threads = True
+srv.serve_forever()
+"#;
+        let child = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(port.to_string())
+            .arg(upstream_port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动节点漂移反代测试夹具");
+        let proxy = Self { child, port };
+        if !crate::protocol::wait_tcp_ready(port, 10_000) {
+            panic!("节点漂移反代测试夹具未在预期时间内就绪");
+        }
+        proxy
+    }
+
+    pub(crate) fn switch_to_b(&self) {
+        let body = reqwest::blocking::Client::new()
+            .get(format!("http://127.0.0.1:{}/__switch", self.port))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .expect("切换漂移反代节点")
+            .text()
+            .expect("读取切换结果");
+        assert!(body.contains("node-B"), "漂移反代切换失败：{body}");
+    }
+}
+
+impl Drop for DriftProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// 一次性 TCP 目标：读完全部输入后回 `prefix + input` 并关闭连接。
 pub(crate) struct EchoTarget {
     pub(crate) port: u16,

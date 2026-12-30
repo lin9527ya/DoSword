@@ -282,6 +282,11 @@ export type CarrierHealth = {
     lastLatencyMs: number;
   };
   rolloverIntervalMs: number;
+  instanceLost: {
+    marker: string;
+    previous: string;
+    current: string;
+  } | null;
   error: string | null;
   checkedAt: number;
 };

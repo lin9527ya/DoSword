@@ -1549,6 +1549,23 @@ fn pull_loop(
         });
 
         let callback_failed_flag = callback_failed.load(Ordering::Relaxed);
+        let instance_lost = client.instance_lost().is_some()
+            || result
+                .as_ref()
+                .err()
+                .is_some_and(|error| crate::tunnel::lb::is_instance_lost_error(error));
+        if instance_lost {
+            // LB 实例切换 / 常驻状态丢失：立即失败并清理全部本地逻辑流，不重试。
+            if let Ok(mut guard) = inner.lock() {
+                guard.closed = true;
+                let routes = std::mem::take(&mut guard.routes);
+                for (_, entry) in routes {
+                    let _ = entry.tx.send(PumpEvent::Closed);
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+            break;
+        }
         if client.is_persistent()
             && result.is_ok()
             && !callback_failed_flag
@@ -5720,5 +5737,102 @@ mod tests {
         );
         socks.stop();
         deployed.client.destroy();
+    }
+
+    #[test]
+    fn socks_instance_lost_fast_fails_and_closes_logical_streams() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        if !std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            eprintln!("跳过：需要 python3 运行漂移反代夹具");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dsw-socks5-lost-{}", uuid::Uuid::new_v4().simple()));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let php = PhpServer::start(dir.clone());
+        let proxy = DriftProxy::start(php.port);
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", proxy.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("经漂移反代部署 PHP 载体");
+        assert!(deployed.persistent);
+        let echo = StreamEcho::start();
+        let socks = Socks5TunnelServer::start(
+            "tun_socks_lost".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 300,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                ..Socks5Options::default()
+            },
+        )
+        .expect("启动 SOCKS5");
+        let mut stream = TcpStream::connect(("127.0.0.1", socks.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        crate::proxy_chain::socks5_greet(&mut stream, None).unwrap();
+        crate::proxy_chain::socks5_connect(&mut stream, "127.0.0.1", echo.port()).unwrap();
+        stream.write_all(b"before-lost").unwrap();
+        let mut echoed = [0u8; 11];
+        stream.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"before-lost");
+
+        // 下一个 pull 窗口收到新节点身份后应立即判定 INSTANCE_LOST，
+        // 关闭全部本地逻辑流且 pull_loop 停止重试。
+        proxy.switch_to_b();
+        let mut buf = [0u8; 8];
+        let closed = match stream.read(&mut buf) {
+            Ok(0) => true,
+            Ok(count) => panic!("收到意外数据 {count} 字节"),
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ),
+        };
+        assert!(closed, "INSTANCE_LOST 后本地 SOCKS 逻辑流应快速关闭");
+
+        let health = deployed.client.health_check();
+        assert!(
+            health.instance_lost.is_some(),
+            "健康检查应返回 instanceLost：{health:?}"
+        );
+        assert!(!health.healthy && !health.ok, "{health:?}");
+        let windows = health.metrics.pull_windows;
+        thread::sleep(Duration::from_millis(650));
+        let later = deployed.client.carrier_metrics();
+        assert_eq!(
+            later.pull_windows, windows,
+            "INSTANCE_LOST 后 pull_loop 不应继续发起 pull 窗口"
+        );
+
+        socks.stop();
+        deployed.client.destroy();
+        drop(proxy);
+        drop(php);
     }
 }

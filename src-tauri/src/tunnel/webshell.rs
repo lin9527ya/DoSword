@@ -719,6 +719,8 @@ pub struct CarrierHealth {
     pub metrics: CarrierMetricsSnapshot,
     /// 当前主动 Rollover 间隔（毫秒；0 表示关闭）。
     pub rollover_interval_ms: u64,
+    /// LB 节点失联 / 常驻状态丢失诊断（`None` 表示正常）。
+    pub instance_lost: Option<super::lb::LbInstanceLost>,
     pub error: Option<String>,
     pub checked_at: u64,
 }
@@ -793,8 +795,29 @@ impl PhpCarrierClient {
         builder
     }
 
-    fn capture_response_affinity(&self, response: &Response) {
-        self.affinity.capture_response(response.headers());
+    fn capture_response_affinity(&self, response: &Response) -> Result<(), String> {
+        match self.affinity.capture_response_checked(response.headers()) {
+            Some(lost) => Err(lost.as_error()),
+            None => Ok(()),
+        }
+    }
+
+    /// 已判定实例失联时快速失败，避免继续重试制造错误风暴。
+    fn ensure_not_instance_lost(&self) -> Result<(), String> {
+        match self.affinity.instance_lost() {
+            Some(lost) => Err(lost.as_error()),
+            None => Ok(()),
+        }
+    }
+
+    /// 当前 LB 实例失联诊断（供上层/命令层查询）。
+    pub fn instance_lost(&self) -> Option<super::lb::LbInstanceLost> {
+        self.affinity.instance_lost()
+    }
+
+    /// 清除实例失联诊断（仅测试或人工重置后重新探测时使用）。
+    pub fn clear_instance_lost(&self) -> Option<super::lb::LbInstanceLost> {
+        self.affinity.clear_instance_lost()
     }
 
     /// 当前 LB 亲和快照（粘性 Cookie / 路由头）。
@@ -893,6 +916,7 @@ impl PhpCarrierClient {
             affinity: self.affinity.snapshot(),
             metrics,
             rollover_interval_ms: self.rollover_interval_ms(),
+            instance_lost: self.affinity.instance_lost(),
             error: ping_result.err(),
             checked_at: chrono::Utc::now().timestamp().max(0) as u64,
         }
@@ -904,13 +928,20 @@ impl PhpCarrierClient {
         if self.is_full_duplex() {
             return false;
         }
+        if self.ensure_not_instance_lost().is_err() {
+            self.persistent.store(false, Ordering::SeqCst);
+            return false;
+        }
         let response = self
             .affinity_get("start", &[])
             .timeout(Duration::from_secs(10))
             .send();
         let ok = match response {
             Ok(response) => {
-                self.capture_response_affinity(&response);
+                if self.capture_response_affinity(&response).is_err() {
+                    self.persistent.store(false, Ordering::SeqCst);
+                    return false;
+                }
                 match Self::read_json(response, "start") {
                     Ok(value) if value.get("persistent") == Some(&Value::Bool(true)) => {
                         if value.get("fresh") == Some(&Value::Bool(true)) {
@@ -956,17 +987,6 @@ impl PhpCarrierClient {
         }
     }
 
-    fn check_status(response: &Response, op: &str) -> Result<(), String> {
-        let status = response.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        if status.as_u16() == 403 {
-            return Err(format!("隧道载体鉴权失败（{op}: HTTP 403）"));
-        }
-        Err(format!("隧道载体返回 HTTP {}（{op}）", status.as_u16()))
-    }
-
     fn read_json(response: Response, op: &str) -> Result<Value, String> {
         let status = response.status();
         let text = response
@@ -997,6 +1017,10 @@ impl PhpCarrierClient {
     pub fn ping(&self) -> Result<Value, String> {
         self.metrics.begin();
         let started = Instant::now();
+        if let Err(error) = self.ensure_not_instance_lost() {
+            self.metrics.fail();
+            return Err(error);
+        }
         let response = match self
             .affinity_get("ping", &[])
             .timeout(Duration::from_secs(10))
@@ -1008,7 +1032,10 @@ impl PhpCarrierClient {
                 return Err(format!("隧道载体不可达：{error}"));
             }
         };
-        self.capture_response_affinity(&response);
+        if let Err(error) = self.capture_response_affinity(&response) {
+            self.metrics.fail();
+            return Err(error);
+        }
         let result = Self::read_json(response, "ping");
         match &result {
             Ok(_) => self.metrics.ok(started.elapsed().as_millis() as u64),
@@ -1020,12 +1047,13 @@ impl PhpCarrierClient {
     /// 在目标侧（PHP 端点所在主机）解析域名，返回去重后的 IP 列表。
     /// 供本地 SOCKS5 入口做「解析后 IP 策略复检 + 固定 IP 连接」。
     pub fn resolve_host(&self, host: &str) -> Result<Vec<std::net::IpAddr>, String> {
+        self.ensure_not_instance_lost()?;
         let response = self
             .affinity_get("resolve", &[("host", host.to_string())])
             .timeout(Duration::from_secs(10))
             .send()
             .map_err(|error| format!("目标侧域名解析请求失败：{error}"))?;
-        self.capture_response_affinity(&response);
+        self.capture_response_affinity(&response)?;
         let value = Self::read_json(response, "resolve")?;
         let mut ips = Vec::new();
         if let Some(items) = value.get("ips").and_then(Value::as_array) {
@@ -1043,6 +1071,7 @@ impl PhpCarrierClient {
 
     /// C2 邮箱：向目标侧有界环形队列投递一条不透明消息，返回单调递增消息 id。
     pub fn c2_mailbox_put(&self, payload: &[u8]) -> Result<u64, String> {
+        self.ensure_not_instance_lost()?;
         if payload.is_empty() {
             return Err("C2 邮箱消息不能为空".to_string());
         }
@@ -1064,7 +1093,7 @@ impl PhpCarrierClient {
             .apply_affinity(builder)
             .send()
             .map_err(|error| format!("C2 邮箱投递失败：{error}"))?;
-        self.capture_response_affinity(&response);
+        self.capture_response_affinity(&response)?;
         let value = Self::read_json(response, "c2_put")?;
         value
             .get("id")
@@ -1078,6 +1107,7 @@ impl PhpCarrierClient {
         after_id: u64,
         limit: u32,
     ) -> Result<super::c2::C2MailboxBatch, String> {
+        self.ensure_not_instance_lost()?;
         let limit = limit.clamp(1, super::c2::MAX_C2_MAILBOX_MESSAGES as u32);
         let response = self
             .affinity_get(
@@ -1090,7 +1120,7 @@ impl PhpCarrierClient {
             .timeout(Duration::from_secs(10))
             .send()
             .map_err(|error| format!("C2 邮箱拉取失败：{error}"))?;
-        self.capture_response_affinity(&response);
+        self.capture_response_affinity(&response)?;
         let value = Self::read_json(response, "c2_get")?;
         let mut messages = Vec::new();
         let mut next_id = after_id;
@@ -1118,12 +1148,13 @@ impl PhpCarrierClient {
 
     /// C2 邮箱：清空消息（保留单调递增 id 计数）。
     pub fn c2_mailbox_clear(&self) -> Result<(), String> {
+        self.ensure_not_instance_lost()?;
         let response = self
             .affinity_get("c2_clear", &[])
             .timeout(Duration::from_secs(10))
             .send()
             .map_err(|error| format!("C2 邮箱清空失败：{error}"))?;
-        self.capture_response_affinity(&response);
+        self.capture_response_affinity(&response)?;
         let _ = Self::read_json(response, "c2_clear")?;
         Ok(())
     }
@@ -1131,6 +1162,9 @@ impl PhpCarrierClient {
     /// 探测下行能否边写边 flush：端点间隔 150ms 输出两行标记，按客户端观察到的
     /// 两次到达时间差判断；若一次收到则说明反代缓冲了响应。
     pub fn probe_stream(&self) -> bool {
+        if self.ensure_not_instance_lost().is_err() {
+            return false;
+        }
         let Ok(response) = self
             .affinity_get("probe_stream", &[])
             .timeout(Duration::from_secs(10))
@@ -1138,7 +1172,9 @@ impl PhpCarrierClient {
         else {
             return false;
         };
-        self.capture_response_affinity(&response);
+        if self.capture_response_affinity(&response).is_err() {
+            return false;
+        }
         if !response.status().is_success() {
             return false;
         }
@@ -1191,6 +1227,7 @@ impl PhpCarrierClient {
                 }
                 Err(_) => false,
             };
+        self.ensure_not_instance_lost()?;
         Ok(CarrierProbe {
             upgrade_supported,
             chunked_response_flush: false,
@@ -1216,6 +1253,7 @@ impl PhpCarrierClient {
                 body.len()
             ));
         }
+        self.ensure_not_instance_lost()?;
         self.metrics.begin();
         let started = Instant::now();
         if let Some(session) = self.ws_session() {
@@ -1244,7 +1282,10 @@ impl PhpCarrierClient {
                 return Err(format!("隧道载体上行失败：{error}"));
             }
         };
-        self.capture_response_affinity(&response);
+        if let Err(error) = self.capture_response_affinity(&response) {
+            self.metrics.fail();
+            return Err(error);
+        }
         let queued = match Self::read_json(response, "push") {
             Ok(value) => value.get("bytes").and_then(Value::as_u64).unwrap_or(0),
             Err(error) => {
@@ -1275,6 +1316,7 @@ impl PhpCarrierClient {
         max_ms: u64,
         mut on_frame: impl FnMut(Frame) -> bool,
     ) -> Result<(), String> {
+        self.ensure_not_instance_lost()?;
         if let Some(session) = self.ws_session() {
             self.pull_stop.store(false, Ordering::SeqCst);
             session.begin_pull();
@@ -1300,7 +1342,15 @@ impl PhpCarrierClient {
                         &self.affinity,
                     ) {
                         Ok(()) => self.metrics.ws_rollover(),
-                        Err(_) => self.metrics.fail(),
+                        Err(error) => {
+                            self.metrics.fail();
+                            if super::lb::is_instance_lost_error(&error) {
+                                return Err(error);
+                            }
+                            if let Some(lost) = self.affinity.instance_lost() {
+                                return Err(lost.as_error());
+                            }
+                        }
                     }
                 }
                 let step_ms = (remaining.as_millis() as u64).clamp(1, 200);
@@ -1362,6 +1412,10 @@ impl PhpCarrierClient {
         on_frame: &mut impl FnMut(Frame) -> bool,
     ) -> Result<bool, String> {
         self.metrics.begin();
+        if let Err(error) = self.ensure_not_instance_lost() {
+            self.metrics.fail();
+            return Err(error);
+        }
         self.metrics.begin_pull_window(self.is_persistent());
         let started = Instant::now();
         let mut cursor = self.cursor.load(Ordering::SeqCst);
@@ -1385,10 +1439,36 @@ impl PhpCarrierClient {
                 return Err(format!("隧道载体下行失败：{error}"));
             }
         };
-        self.capture_response_affinity(&response);
-        if let Err(error) = Self::check_status(&response, "pull") {
+        if let Err(error) = self.capture_response_affinity(&response) {
             self.metrics.fail();
             return Err(error);
+        }
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let body = response.text().unwrap_or_default();
+            if (code == 503 && body.contains("DAEMON_UNAVAILABLE"))
+                || (code == 409 && body.contains("DAEMON_CURSOR_ERR"))
+            {
+                let (marker, current) = if code == 503 {
+                    ("daemon:unavailable", "DAEMON_UNAVAILABLE")
+                } else {
+                    ("daemon:cursor_mismatch", "DAEMON_CURSOR_ERR")
+                };
+                self.affinity
+                    .report_instance_lost(marker, "running", current);
+                self.metrics.fail();
+                return Err(self
+                    .affinity
+                    .instance_lost()
+                    .map(|lost| lost.as_error())
+                    .unwrap_or_else(|| format!("{}: {current}", super::lb::INSTANCE_LOST_CODE)));
+            }
+            self.metrics.fail();
+            if code == 403 {
+                return Err("隧道载体鉴权失败（pull: HTTP 403）".to_string());
+            }
+            return Err(format!("隧道载体返回 HTTP {code}（pull）：{body}"));
         }
         let mut reader = response;
         loop {
@@ -1431,7 +1511,7 @@ impl PhpCarrierClient {
             .timeout(Duration::from_secs(2))
             .send()
         {
-            self.capture_response_affinity(&response);
+            let _ = self.capture_response_affinity(&response);
         }
     }
 
@@ -1445,7 +1525,7 @@ impl PhpCarrierClient {
             .timeout(Duration::from_secs(2))
             .send()
         {
-            self.capture_response_affinity(&response);
+            let _ = self.capture_response_affinity(&response);
         }
     }
 
@@ -2251,6 +2331,151 @@ while True:
         let _ = proxy.kill();
         let _ = proxy.wait();
         let _ = server;
+    }
+
+    #[test]
+    fn lb_instance_lost_fails_fast_after_node_drift() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-drift-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let php = PhpServer::start(dir.clone());
+        let proxy = DriftProxy::start(php.port);
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", proxy.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("经节点漂移反代部署 PHP 载体");
+        assert!(deployed.persistent);
+        assert_eq!(
+            deployed
+                .client
+                .lb_affinity()
+                .route_headers
+                .get("x-lb-route")
+                .map(String::as_str),
+            Some("pod-1")
+        );
+        let target = EchoTarget::start(b"DRIFT:");
+        let reply = deployed
+            .client
+            .transact(&target.addr(), b"before-drift", 5000)
+            .expect("漂移往返成功");
+        assert_eq!(reply, b"DRIFT:before-drift");
+        assert!(deployed.client.instance_lost().is_none());
+
+        proxy.switch_to_b();
+        let error = deployed
+            .client
+            .ping()
+            .expect_err("LB 节点切换后 ping 应返回 INSTANCE_LOST");
+        assert!(error.starts_with("INSTANCE_LOST:"), "{error}");
+        let lost = deployed.client.instance_lost().expect("应记录节点失联诊断");
+        assert!(
+            (lost.previous == "node-A" && lost.current == "node-B")
+                || (lost.previous == "pod-1" && lost.current == "pod-2"),
+            "诊断应来自首次固定的节点身份：{lost:?}"
+        );
+        let health = deployed.client.health_check();
+        assert!(!health.healthy && !health.ok, "{health:?}");
+        assert_eq!(health.instance_lost, Some(lost.clone()));
+        assert!(
+            health
+                .error
+                .as_deref()
+                .is_some_and(|message| message.starts_with("INSTANCE_LOST:")),
+            "{health:?}"
+        );
+
+        // 失联后所有载体操作快速失败，不再发起网络请求。
+        let err = deployed
+            .client
+            .transact(&target.addr(), b"blocked", 1000)
+            .expect_err("失联后 transact 应快速失败");
+        assert!(err.starts_with("INSTANCE_LOST:"), "{err}");
+        let err = deployed
+            .client
+            .pull_stream(300, |_| true)
+            .expect_err("失联后 pull_stream 应快速失败");
+        assert!(err.starts_with("INSTANCE_LOST:"), "{err}");
+        assert!(!deployed.client.probe_stream());
+        assert!(!deployed.client.ensure_persistent());
+        let err = deployed
+            .client
+            .c2_mailbox_put(b"x")
+            .expect_err("失联后 C2 邮箱也应快速失败");
+        assert!(err.starts_with("INSTANCE_LOST:"), "{err}");
+        assert!(deployed.client.clear_instance_lost().is_some());
+        assert!(deployed.client.instance_lost().is_none());
+
+        deployed.client.destroy();
+        drop(proxy);
+        drop(php);
+    }
+
+    #[test]
+    fn daemon_unavailable_maps_to_instance_lost() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-dlost-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let server = PhpServer::start(dir.clone());
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", server.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 PHP 载体");
+        assert!(deployed.persistent);
+        // 关闭真实 daemon 后写入指向已关闭端口的 .daemon 信息，模拟常驻状态丢失。
+        deployed.client.destroy();
+        let token_hash = crate::policy::sha256_hex(&deployed.token);
+        let base = std::env::temp_dir().join(format!("dsw_t_{}", &token_hash[..24]));
+        let fake_daemon = std::path::PathBuf::from(format!("{}.daemon", base.display()));
+        let dead_port = free_port();
+        std::fs::write(
+            &fake_daemon,
+            format!(r#"{{"pid":999999,"port":{dead_port},"token":"deadbeef","started":1}}"#),
+        )
+        .unwrap();
+        let error = deployed
+            .client
+            .pull_stream(300, |_| true)
+            .expect_err("DAEMON_UNAVAILABLE 应映射为 INSTANCE_LOST");
+        assert!(error.starts_with("INSTANCE_LOST:"), "{error}");
+        let lost = deployed
+            .client
+            .instance_lost()
+            .expect("应记录 daemon 失联诊断");
+        assert_eq!(lost.marker, "daemon:unavailable");
+        assert_eq!(lost.current, "DAEMON_UNAVAILABLE");
+        let _ = std::fs::remove_file(&fake_daemon);
+        drop(server);
     }
 
     #[test]

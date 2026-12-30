@@ -7,6 +7,42 @@
 
 ## [未发布]
 
+### 新增（P5 LB 节点失联感知与 INSTANCE_LOST，2026-12-30）
+
+- **节点身份漂移检测**（`tunnel/lb.rs` + `tunnel/webshell.rs` + `tunnel/ws.rs`）：
+  - `LbAffinity` 首次捕获路由响应头与稳定节点 Cookie（SERVERID / ROUTEID / STICKY* /
+    affinity* / BIGipServer* / NSC_* / route* / ingress*）作为节点身份 pin，排除
+    PHPSESSID / JSESSIONID / ASPNETSESSIONID / connect.sid 等会话 Cookie 与轮转的
+    AWSALB；后续同标记值变化生成结构化 `LbInstanceLost { marker, previous, current }`
+    与 `INSTANCE_LOST: ...` 错误文本（`LbInstanceLost::as_error`、`is_instance_lost_error`）；
+  - PHP `pull` 返回 503 `DAEMON_UNAVAILABLE` / 409 `DAEMON_CURSOR_ERR` 映射为
+    `daemon:unavailable` / `daemon:cursor_mismatch` 失联诊断；
+  - HTTP 响应与 WebSocket 101 握手均检查漂移；`CarrierHealth` 新增 `instance_lost`
+    （TS `CarrierHealth.instanceLost`）并在 `tunnel_carrier_health` 返回；
+  - 失联后 `ping` / `push_frames` / `pull_stream` / `resolve_host` / C2 邮箱 /
+    `probe_stream` / `ensure_persistent` / `transact` 全部快速失败，`stop_pull` /
+    `destroy` 仍尽力清理；新增 `PhpCarrierClient::{instance_lost, clear_instance_lost}`。
+- **上层逻辑流快速清理**（`tunnel/socks5.rs` `pull_loop`）：
+  - SOCKS5 与透明 C2 中继共享的 `pull_loop` 检测到 `INSTANCE_LOST`（或载体已记录
+    instanceLost）时立即标记 pump closed、向全部路由发送 `Closed` 并停止监听，不进入
+    失败计数/退避重试；本地 SOCKS TCP 连接随之下发 EOF/关闭。
+- **测试**：
+  - 新增 `lb::tests::detects_node_identity_drift_and_ignores_session_cookies`；
+  - 新增 `ws::tests::handshake_reports_instance_lost_on_route_drift`；
+  - 新增 `webshell::tests::lb_instance_lost_fails_fast_after_node_drift`（`DriftProxy`
+    模拟 LB 节点从 node-A/pod-1 漂移到 node-B/pod-2，验证健康检查/快速失败/清除）；
+  - 新增 `webshell::tests::daemon_unavailable_maps_to_instance_lost`（503
+    `DAEMON_UNAVAILABLE` → INSTANCE_LOST）；
+  - 新增 `socks5::tests::socks_instance_lost_fast_fails_and_closes_logical_streams`
+    （真实 PHP daemon + DriftProxy + SOCKS5，本地连接快速关闭且不再重试 pull）；
+  - 测试夹具新增 `DriftProxy`；后端 `dosword` 单测 346 项通过，前端 76 项通过，
+    IPC 契约 117 前端调用 / 134 后端命令。
+- **边界**：失联判定依赖响应中的路由头/节点 Cookie 身份标记或 PHP daemon 503/409；
+  若 LB 剥离全部身份标记并静默路由到新 Pod（新 Pod 无 `.daemon` 时 PHP 回退无状态
+  pull），载体无法区分；未实现跨 Pod 节点映射/内部转发（Mesh Relay），也不自动
+  重建/重绑新实例，需重新部署载体/新建隧道（或显式清除诊断后重新探测）。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 主动 Connection Rollover，2026-12-30）
 
 - **常驻 HTTP 载体主动轮换**（`tunnel/webshell.rs` + `tunnel/mod.rs` + `commands.rs` + `src/api.ts`）：
