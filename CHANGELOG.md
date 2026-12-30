@@ -7,6 +7,34 @@
 
 ## [未发布]
 
+### 新增（P5 UDP 关联空闲超时与多目标流回收，2026-12-30）
+
+- **UDP ASSOCIATE 空闲超时**（`tunnel/socks5.rs`）：
+  - 关联维护最近有效 UDP 收发时间，超过 `udpIdleTimeoutSecs`（默认 120s，0 关闭）无
+    收发即结束关联：关闭 TCP 控制连接并回收全部目标伪流；
+  - 新增 `Socks5Options.udp_idle_timeout_secs`、`tunnel_socks_start` 参数
+    `udpIdleTimeoutSecs` 与 `src/api.ts` 透传。
+- **UDP 多目标流回收**（`tunnel/socks5.rs`）：
+  - 每个目标伪流记录最近收发活动时间，超过 `udpTargetIdleTimeoutSecs`（默认 60s，
+    0 关闭）未活动即关闭并发送 RESET 清理；
+  - 新增单关联目标伪流上限 `udpMaxTargets`（默认 32，范围 1–64），达到上限时按最久
+    未活动（LRU）回收一个目标流再建立新目标流；非法值启动时返回
+    `udpMaxTargets 必须在 1-64 之间`；
+  - 新增 `Socks5Options.udp_target_idle_timeout_secs` / `udp_max_targets`，
+    `tunnel_socks_start.udpTargetIdleTimeoutSecs` / `udpMaxTargets` 与前端透传。
+- **测试**：
+  - 新增 `socks5_udp_association_idle_timeout_closes_control_and_reclaims_streams`
+    （真实 PHP daemon，关联空闲 1s：回显后静默 1.3s 控制连接 EOF、UDP 中继停止转发）；
+  - 新增 `socks5_udp_multi_target_streams_are_reclaimed_by_lru_and_idle`（真实 PHP
+    daemon，`udpMaxTargets=2`、目标空闲 1s、关联超时关闭：多目标切换按 LRU 回收并
+    可重新建流，静默后目标可重建且关联保持存活）；
+  - 新增 `socks5_udp_max_targets_validation_rejects_out_of_range`（0/65 拒绝）；
+  - 后端 `dosword` 单测 318 项通过，前端 72 项通过。
+- **边界**：目标伪流回收向 daemon 发 RESET 后立即移除本地状态；`udpIdleTimeoutSecs=0`
+  与 `udpTargetIdleTimeoutSecs=0` 分别关闭对应超时；UDP 仍为无连接语义，回收后重新
+  发往同一目标会新建伪流，不保留应用层会话。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 BIND 队列满背压与候选超时清理，2026-12-30）
 
 - **BIND 队列满背压**（`tunnel/webshell.rs`）：

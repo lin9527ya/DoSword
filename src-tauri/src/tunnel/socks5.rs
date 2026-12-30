@@ -74,6 +74,12 @@ pub struct Socks5Options {
     pub bind_max_pending_peers: u32,
     /// BIND 候选在目标侧队列中的最长等待时间（秒，默认 30；0 表示关闭清理）。
     pub bind_candidate_timeout_secs: u64,
+    /// UDP ASSOCIATE 整体空闲超时（秒，默认 120；0 表示关闭）：无有效 UDP 收发时结束关联并回收全部目标流。
+    pub udp_idle_timeout_secs: u64,
+    /// 单个 UDP 目标伪流空闲超时（秒，默认 60；0 表示关闭）：到期回收该目标流。
+    pub udp_target_idle_timeout_secs: u64,
+    /// UDP ASSOCIATE 单一关联最多并发的目标伪流数（1–64，默认 32），超限按最久未活动目标回收。
+    pub udp_max_targets: u32,
 }
 
 impl Default for Socks5Options {
@@ -97,6 +103,9 @@ impl Default for Socks5Options {
             bind_idle_timeout_secs: 120,
             bind_max_pending_peers: 8,
             bind_candidate_timeout_secs: 30,
+            udp_idle_timeout_secs: 120,
+            udp_target_idle_timeout_secs: 60,
+            udp_max_targets: 32,
         }
     }
 }
@@ -849,6 +858,12 @@ struct ConnectionContext {
     bind_max_pending_peers: u32,
     /// BIND 候选超时清理；`None` 表示关闭。
     bind_candidate_timeout: Option<Duration>,
+    /// UDP ASSOCIATE 整体空闲超时；`None` 表示关闭。
+    udp_idle_timeout: Option<Duration>,
+    /// 单个 UDP 目标伪流空闲超时；`None` 表示关闭。
+    udp_target_idle_timeout: Option<Duration>,
+    /// UDP ASSOCIATE 单关联最大目标伪流数（1–64）。
+    udp_max_targets: u32,
     tunnel_id: String,
     auth_limiter: Arc<AuthLimiter>,
     audit: Option<SocksAuditSink>,
@@ -915,6 +930,9 @@ impl Socks5TunnelServer {
             .parse::<IpAddr>()
             .map_err(|_| "bindHost 必须是 IP 字面量（如 127.0.0.1 / 0.0.0.0 / ::）".to_string())?
             .to_string();
+        if options.udp_max_targets == 0 || options.udp_max_targets > 64 {
+            return Err("udpMaxTargets 必须在 1-64 之间".to_string());
+        }
         // 优先确保常驻 PHP 端点在线（跨 pull 窗口保持目标 socket）；失败则回落旧版。
         let _ = client.ensure_persistent();
         let daemon_enabled = client.is_persistent();
@@ -960,6 +978,10 @@ impl Socks5TunnelServer {
         }
         let bind_candidate_timeout = (options.bind_candidate_timeout_secs > 0)
             .then(|| Duration::from_secs(options.bind_candidate_timeout_secs));
+        let udp_idle_timeout = (options.udp_idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(options.udp_idle_timeout_secs));
+        let udp_target_idle_timeout = (options.udp_target_idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(options.udp_target_idle_timeout_secs));
         let auth_limiter = Arc::new(AuthLimiter::new(
             options.auth_max_failures,
             options.auth_username_max_failures,
@@ -978,6 +1000,9 @@ impl Socks5TunnelServer {
             bind_idle_timeout,
             bind_max_pending_peers: options.bind_max_pending_peers,
             bind_candidate_timeout,
+            udp_idle_timeout,
+            udp_target_idle_timeout,
+            udp_max_targets: options.udp_max_targets,
             tunnel_id: tunnel_id.clone(),
             auth_limiter: Arc::clone(&auth_limiter),
             audit,
@@ -2356,6 +2381,8 @@ struct UdpTargetState {
     recv_buf: Vec<u8>,
     host: String,
     port: u16,
+    /// 该目标伪流最近一次收发活动时间（用于空闲回收与 LRU 淘汰）。
+    last_activity: Instant,
 }
 
 fn parse_udp_datagram(buf: &[u8]) -> Option<(String, u16, Vec<u8>)> {
@@ -2459,9 +2486,16 @@ fn handle_udp_associate(mut control: TcpStream, ctx: Arc<ConnectionContext>) {
     let mut client_addr: Option<SocketAddr> = None;
     let mut streams: HashMap<String, UdpTargetState> = HashMap::new();
     let mut buf = vec![0u8; 65536];
+    let mut last_activity = Instant::now();
 
     loop {
         if ctx.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if ctx
+            .udp_idle_timeout
+            .is_some_and(|limit| last_activity.elapsed() >= limit)
+        {
             break;
         }
         let mut control_buf = [0u8; 256];
@@ -2494,12 +2528,22 @@ fn handle_udp_associate(mut control: TcpStream, ctx: Arc<ConnectionContext>) {
                     if port == 0 {
                         continue;
                     }
+                    last_activity = Instant::now();
                     let connect_host = match resolve_pinned_target(&ctx, &host) {
                         Ok(ip) => ip,
                         Err(_) => continue,
                     };
                     let target = target_address(&host, port);
                     if !streams.contains_key(&target) {
+                        if streams.len() >= ctx.udp_max_targets as usize
+                            && let Some(oldest) = streams
+                                .iter()
+                                .min_by_key(|(_, state)| state.last_activity)
+                                .map(|(key, _)| key.clone())
+                            && let Some(state) = streams.remove(&oldest)
+                        {
+                            cleanup_stream(&ctx.inner, state.stream_id, state.generation);
+                        }
                         let stream_target = format!("udp:{}", target_address(&connect_host, port));
                         match open_pump_stream(&ctx.inner, &stream_target) {
                             Ok((stream_id, generation, rx)) => {
@@ -2515,6 +2559,7 @@ fn handle_udp_associate(mut control: TcpStream, ctx: Arc<ConnectionContext>) {
                                         recv_buf: Vec::new(),
                                         host: host.clone(),
                                         port,
+                                        last_activity: Instant::now(),
                                     },
                                 );
                             }
@@ -2527,6 +2572,7 @@ fn handle_udp_associate(mut control: TcpStream, ctx: Arc<ConnectionContext>) {
                         if pending_len + 4 + payload.len() > MAX_PENDING_UPSTREAM {
                             continue;
                         }
+                        state.last_activity = Instant::now();
                         state
                             .pending_out
                             .extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -2575,6 +2621,9 @@ fn handle_udp_associate(mut control: TcpStream, ctx: Arc<ConnectionContext>) {
                         }
                         let payload = state.recv_buf[4..4 + length].to_vec();
                         state.recv_buf.drain(..4 + length);
+                        let now = Instant::now();
+                        state.last_activity = now;
+                        last_activity = now;
                         if let Some(addr) = client_addr {
                             let packet = encode_udp_response(&state.host, state.port, &payload);
                             let _ = udp.send_to(&packet, addr);
@@ -2610,6 +2659,18 @@ fn handle_udp_associate(mut control: TcpStream, ctx: Arc<ConnectionContext>) {
                 cleanup_stream(&ctx.inner, state.stream_id, state.generation);
             }
         }
+        if let Some(limit) = ctx.udp_target_idle_timeout {
+            let expired: Vec<String> = streams
+                .iter()
+                .filter(|(_, state)| state.last_activity.elapsed() >= limit)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in expired {
+                if let Some(state) = streams.remove(&key) {
+                    cleanup_stream(&ctx.inner, state.stream_id, state.generation);
+                }
+            }
+        }
     }
     for (_, state) in streams.drain() {
         cleanup_stream(&ctx.inner, state.stream_id, state.generation);
@@ -2625,7 +2686,7 @@ mod tests {
     use dosword_sdk::domain::AppSettings;
     use std::sync::Barrier;
 
-    fn deploy_bind_test_carrier(
+    fn deploy_socks_test_carrier(
         label: &str,
     ) -> Option<(PhpServer, crate::tunnel::webshell::DeployedCarrier)> {
         if !php_available() || cfg!(windows) {
@@ -2859,6 +2920,46 @@ mod tests {
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+    }
+
+    fn open_udp_association(socks_port: u16) -> (TcpStream, SocketAddr) {
+        let mut control = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        control
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        crate::proxy_chain::socks5_greet(&mut control, None).unwrap();
+        control
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut reply = [0u8; 10];
+        control.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0], 0x05);
+        assert_eq!(reply[1], 0x00, "UDP ASSOCIATE 应成功");
+        assert_eq!(reply[3], 0x01);
+        let relay = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([reply[8], reply[9]])));
+        (control, relay)
+    }
+
+    fn udp_ipv4_packet(port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0u8, 0u8, 0u8, 0x01, 127, 0, 0, 1];
+        packet.extend_from_slice(&port.to_be_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    fn udp_exchange(client: &UdpSocket, relay: SocketAddr, port: u16, payload: &[u8]) {
+        let packet = udp_ipv4_packet(port, payload);
+        client.send_to(&packet, relay).unwrap();
+        let mut buf = [0u8; 1024];
+        let (count, source) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(source, relay);
+        assert_eq!(&buf[..4], &[0, 0, 0, 0x01]);
+        assert_eq!(&buf[4..8], &[127, 0, 0, 1]);
+        assert_eq!(u16::from_be_bytes([buf[8], buf[9]]), port);
+        assert_eq!(&buf[10..count], payload);
     }
 
     #[test]
@@ -4038,7 +4139,7 @@ mod tests {
 
     #[test]
     fn socks5_bind_queue_full_backpressures_until_candidate_rejected() {
-        let Some((_server, deployed)) = deploy_bind_test_carrier("bind-backpressure") else {
+        let Some((_server, deployed)) = deploy_socks_test_carrier("bind-backpressure") else {
             return;
         };
         let mut session = RawBindSession::open(
@@ -4088,7 +4189,7 @@ mod tests {
 
     #[test]
     fn socks5_bind_candidate_timeout_prunes_stale_peers_and_advances_queue() {
-        let Some((_server, deployed)) = deploy_bind_test_carrier("bind-timeout-prune") else {
+        let Some((_server, deployed)) = deploy_socks_test_carrier("bind-timeout-prune") else {
             return;
         };
         let candidate_timeout = Duration::from_millis(1200);
@@ -4364,5 +4465,125 @@ mod tests {
 
         socks.stop();
         deployed.client.destroy();
+    }
+
+    #[test]
+    fn socks5_udp_association_idle_timeout_closes_control_and_reclaims_streams() {
+        let Some((_server, deployed)) = deploy_socks_test_carrier("udp-idle-timeout") else {
+            return;
+        };
+        let udp_echo = UdpEcho::start();
+        let socks = Socks5TunnelServer::start(
+            "tun_socks_udp_idle".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 2000,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                udp_idle_timeout_secs: 1,
+                // 关闭单目标超时，单独验证关联级空闲超时
+                udp_target_idle_timeout_secs: 0,
+                ..Socks5Options::default()
+            },
+        )
+        .expect("启动带 UDP 空闲超时的 SOCKS5");
+        let (mut control, relay) = open_udp_association(socks.port());
+        let client_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        client_udp
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        udp_exchange(&client_udp, relay, udp_echo.port(), b"udp-idle-echo");
+
+        // 静默超过 1s：关联应关闭控制连接、回收全部目标伪流并停止 UDP 转发。
+        thread::sleep(Duration::from_millis(1300));
+        control
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut end = [0u8; 1];
+        match control.read(&mut end) {
+            Ok(0) => {}
+            other => panic!("UDP 关联空闲超时应关闭控制连接：{other:?}"),
+        }
+        client_udp
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let packet = udp_ipv4_packet(udp_echo.port(), b"after-idle");
+        client_udp.send_to(&packet, relay).unwrap();
+        let mut buf = [0u8; 1024];
+        assert!(
+            client_udp.recv_from(&mut buf).is_err(),
+            "关联结束后的 UDP 中继不应继续转发"
+        );
+
+        socks.stop();
+        deployed.client.destroy();
+    }
+
+    #[test]
+    fn socks5_udp_multi_target_streams_are_reclaimed_by_lru_and_idle() {
+        let Some((_server, deployed)) = deploy_socks_test_carrier("udp-target-reclaim") else {
+            return;
+        };
+        let echo_a = UdpEcho::start();
+        let echo_b = UdpEcho::start();
+        let echo_c = UdpEcho::start();
+        let socks = Socks5TunnelServer::start(
+            "tun_socks_udp_reclaim".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 2000,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                // 关闭关联级超时，验证单目标回收期间关联保持存活
+                udp_idle_timeout_secs: 0,
+                udp_target_idle_timeout_secs: 1,
+                udp_max_targets: 2,
+                ..Socks5Options::default()
+            },
+        )
+        .expect("启动带多目标回收的 SOCKS5");
+        let (_control, relay) = open_udp_association(socks.port());
+        let client_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        client_udp
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        udp_exchange(&client_udp, relay, echo_a.port(), b"target-a");
+        udp_exchange(&client_udp, relay, echo_b.port(), b"target-b");
+        // 达到 udpMaxTargets=2 后访问第三个目标：按 LRU 回收最久未活动的 A 再建流。
+        udp_exchange(&client_udp, relay, echo_c.port(), b"target-c");
+        // 再次访问 A：应能重新建流（并淘汰当前最久未活动的 B）。
+        udp_exchange(&client_udp, relay, echo_a.port(), b"target-a-again");
+
+        // 静默超过单目标空闲超时 1s：目标伪流被逐个回收，但关联本身仍存活。
+        thread::sleep(Duration::from_millis(1300));
+        udp_exchange(&client_udp, relay, echo_b.port(), b"target-b-after-idle");
+
+        socks.stop();
+        deployed.client.destroy();
+    }
+
+    #[test]
+    fn socks5_udp_max_targets_validation_rejects_out_of_range() {
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(
+            "http://127.0.0.1:1/.dsw_t_udp_validation.php",
+            "token",
+            &settings,
+        );
+        for max_targets in [0u32, 65] {
+            let result = Socks5TunnelServer::start(
+                "tun_socks_udp_bad".into(),
+                client.clone(),
+                Socks5Options {
+                    udp_max_targets: max_targets,
+                    ..Socks5Options::default()
+                },
+            );
+            let Err(error) = result else {
+                panic!("udpMaxTargets={max_targets} 应被拒绝");
+            };
+            assert!(error.contains("udpMaxTargets"), "{error}");
+        }
     }
 }
