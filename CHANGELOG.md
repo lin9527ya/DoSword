@@ -7,6 +7,34 @@
 
 ## [未发布]
 
+### 新增（P5 SOCKS5 BIND，2026-12-30）
+
+- **SOCKS5 BIND（RFC 1928 CMD=0x02）**（`src-tauri/src/tunnel/socks5.rs`）：
+  - `Socks5Options` / `tunnel_socks_start` 新增 `bind_host`（默认 `127.0.0.1`；可配
+    `0.0.0.0` 或目标网卡 IP），`src/api.ts` 同步 `bindHost`；
+  - `handle_bind`：通过 `bind:<bindHost>:0` 伪流让目标侧 PHP daemon 创建 TCP 监听；
+    首应答返回绑定地址；对端连入后 daemon 发送 `Peer` 控制记录，客户端校验期望对端
+    （IP 字面量精确匹配 / 域名经目标侧 `resolve_host` 匹配 / 期望端口非 0 时匹配，
+    并对实际对端 IP 过 `TargetGuard`），通过后发第二应答；
+  - `Bound`/`Peer` 控制记录格式 `tag(1) + len(4, 大端) + payload`，之后为对端原始
+    数据；桥接复用逻辑流 DATA 窗口背压与半关闭语义；
+  - 每次 BIND 只接受一个入站连接；常驻 daemon 不可用回 `rep=0x07`；期望对端不匹配
+    第二应答回 `rep=0x02`。
+- **PHP daemon BIND 伪流**（`webshell.rs` 模板）：
+  - `bind:host:port` 创建非阻塞监听 socket，计算可回连的绑定地址（通配绑定替换为
+    探测到的本机 IP，兜底 `127.0.0.1`）；发送 `Bound` 记录并回 `OPEN_OK`；
+  - `stream_select` 监听可读时 `stream_socket_accept` 接收对端，关闭监听、转接 peer
+    socket 并发送 `Peer` 记录；peer 数据经统一 `emit` 缓冲按窗口切分 DATA 帧输出，
+    client 数据写回 peer 并支持半关闭。
+- **测试**：新增 `tunnel::socks5::tests::socks5_bind_accepts_inbound_peer_through_real_php_carrier`
+  （真实 PHP daemon + 目标侧监听；首/第二应答地址校验；双向数据桥接；期望对端不匹配
+  返回 `rep=0x02`）；后端 `dosword` 单测 305 项通过，前端 72 项通过。
+- **边界**：BIND 依赖常驻 daemon；单次只接受一个对端；期望对端校验支持 IP 精确匹配 /
+  域名解析匹配 / 端口精确匹配与 `TargetGuard`，未提供 CIDR/端口范围策略；见 `docs/15`
+  第 3 节。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
+
 ### 新增（P5 域名解析后 IP 策略复检，2026-12-30）
 
 - **目标侧 DNS 解析端点**（`webshell.rs` PHP 模板）：新增 `?op=resolve&host=...`

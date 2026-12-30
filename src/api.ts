@@ -229,6 +229,7 @@ export type TunnelSocksStartOptions = {
   deniedCidrs?: string[] | null;
   username?: string | null;
   password?: string | null;
+  bindHost?: string | null;
 };
 
 export type KgQuery = {
@@ -603,6 +604,7 @@ export const api = {
       deniedCidrs: options.deniedCidrs ?? null,
       username: options.username ?? null,
       password: options.password ?? null,
+      bindHost: options.bindHost ?? null,
     }),
   tunnelSocksStop: (id: string) => invoke<void>("tunnel_socks_stop", { id }),
   tunnelSocksList: () => invoke<TunnelSocksInfo[]>("tunnel_socks_list"),

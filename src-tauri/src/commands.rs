@@ -4534,6 +4534,7 @@ pub async fn tunnel_socks_start(
     denied_cidrs: Option<Vec<String>>,
     username: Option<String>,
     password: Option<String>,
+    bind_host: Option<String>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     blocking(app, move |state| {
@@ -4544,6 +4545,7 @@ pub async fn tunnel_socks_start(
             denied_cidrs: denied_cidrs.unwrap_or_default(),
             username,
             password,
+            bind_host: bind_host.unwrap_or_else(|| "127.0.0.1".to_string()),
         };
         let gate = policy::GateRequest::new(
             "tunnel.socks_start",

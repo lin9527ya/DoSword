@@ -36,6 +36,7 @@ const MIN_WINDOW_MS: u64 = 500;
 const MAX_PENDING_UPSTREAM: usize = 1024 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCAL_READ_POLL: Duration = Duration::from_millis(30);
+const BIND_PEER_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct Socks5Options {
@@ -50,6 +51,8 @@ pub struct Socks5Options {
     /// 可选 SOCKS5 用户名密码认证（RFC 1929）；两者必须同时提供或同时省略。
     pub username: Option<String>,
     pub password: Option<String>,
+    /// BIND 在目标侧监听的地址字面量（默认 127.0.0.1；远程回连可设 0.0.0.0 或目标网卡 IP）。
+    pub bind_host: String,
 }
 
 impl Default for Socks5Options {
@@ -61,6 +64,7 @@ impl Default for Socks5Options {
             denied_cidrs: Vec::new(),
             username: None,
             password: None,
+            bind_host: "127.0.0.1".to_string(),
         }
     }
 }
@@ -191,10 +195,12 @@ struct ConnectionContext {
     stop: Arc<AtomicBool>,
     guard: TargetGuard,
     credentials: Option<(String, String)>,
-    /// 常驻 PHP daemon 可用时才开启 UDP ASSOCIATE（UDP 伪流由 daemon 实现）。
-    udp_enabled: bool,
+    /// 常驻 PHP daemon 可用时才开启 UDP ASSOCIATE / BIND（伪流由 daemon 实现）。
+    daemon_enabled: bool,
     /// 目标侧 PHP 端点客户端（用于域名解析后 IP 策略复检）。
     client: PhpCarrierClient,
+    /// BIND 在目标侧监听的地址字面量。
+    bind_host: String,
 }
 
 /// 本地 SOCKS5 监听器（每条隧道一个）。`Drop` 时停止监听并通知载体退出。
@@ -239,9 +245,18 @@ impl Socks5TunnelServer {
                 return Err("SOCKS5 认证需同时提供 username 与 password".to_string());
             }
         };
+        let bind_host = if options.bind_host.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            options.bind_host.trim().to_string()
+        };
+        let bind_host = bind_host
+            .parse::<IpAddr>()
+            .map_err(|_| "bindHost 必须是 IP 字面量（如 127.0.0.1 / 0.0.0.0 / ::）".to_string())?
+            .to_string();
         // 优先确保常驻 PHP 端点在线（跨 pull 窗口保持目标 socket）；失败则回落旧版。
         let _ = client.ensure_persistent();
-        let udp_enabled = client.is_persistent();
+        let daemon_enabled = client.is_persistent();
         // 启动前先确认载体端点可达且鉴权有效，避免把本地监听器挂到死隧道上。
         client
             .ping()
@@ -276,8 +291,9 @@ impl Socks5TunnelServer {
             stop: Arc::clone(&stop),
             guard,
             credentials,
-            udp_enabled,
+            daemon_enabled,
             client: client.clone(),
+            bind_host,
         });
         let accept_stop = Arc::clone(&stop);
         thread::spawn(move || accept_loop(listener, ctx, accept_stop));
@@ -604,6 +620,7 @@ fn wait_for_open(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SocksCommandKind {
     Connect,
+    Bind,
     UdpAssociate,
 }
 
@@ -739,6 +756,7 @@ fn server_socks5_handshake(
     }
     let kind = match request[1] {
         0x01 => SocksCommandKind::Connect,
+        0x02 => SocksCommandKind::Bind,
         0x03 => SocksCommandKind::UdpAssociate,
         other => {
             let _ = send_socks_reply(stream, 0x07);
@@ -805,10 +823,38 @@ fn handle_client(mut client: TcpStream, ctx: Arc<ConnectionContext>) {
         SocksCommandKind::Connect => {
             handle_connect(client, ctx, request.host, request.port);
         }
+        SocksCommandKind::Bind => {
+            handle_bind(client, ctx, request.host, request.port);
+        }
         SocksCommandKind::UdpAssociate => {
             handle_udp_associate(client, ctx);
         }
     }
+}
+
+fn send_socks_reply_addr(
+    stream: &mut TcpStream,
+    code: u8,
+    addr: Option<SocketAddr>,
+) -> io::Result<()> {
+    let mut out = vec![0x05, code, 0x00];
+    match addr {
+        Some(SocketAddr::V4(addr)) => {
+            out.push(0x01);
+            out.extend_from_slice(&addr.ip().octets());
+            out.extend_from_slice(&addr.port().to_be_bytes());
+        }
+        Some(SocketAddr::V6(addr)) => {
+            out.push(0x04);
+            out.extend_from_slice(&addr.ip().octets());
+            out.extend_from_slice(&addr.port().to_be_bytes());
+        }
+        None => {
+            out.push(0x01);
+            out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        }
+    }
+    stream.write_all(&out)
 }
 
 fn handle_connect(mut client: TcpStream, ctx: Arc<ConnectionContext>, host: String, port: u16) {
@@ -835,7 +881,7 @@ fn handle_connect(mut client: TcpStream, ctx: Arc<ConnectionContext>, host: Stri
             return;
         }
     };
-    let mut events = match wait_for_open(&rx, OPEN_TIMEOUT, &ctx.stop) {
+    let events = match wait_for_open(&rx, OPEN_TIMEOUT, &ctx.stop) {
         Ok(prelude) => prelude,
         Err(OpenFailure::Refused) => {
             cleanup_stream(&ctx.inner, stream_id, generation);
@@ -857,10 +903,38 @@ fn handle_connect(mut client: TcpStream, ctx: Arc<ConnectionContext>, host: Stri
         cleanup_stream(&ctx.inner, stream_id, generation);
         return;
     }
+    bridge_stream(
+        client,
+        &ctx,
+        stream_id,
+        generation,
+        rx,
+        events,
+        (Vec::new(), Vec::new()),
+    );
+}
+
+/// 把本地 SOCKS5 TCP 连接与一条逻辑流双向桥接（CONNECT / BIND 建立后共用）。
+/// `initial_from_tunnel` 为已解出的首段下行数据（BIND 对端可能抢跑），
+/// `initial_to_tunnel` 为对端确认前本地已写入的待发数据。
+fn bridge_stream(
+    mut client: TcpStream,
+    ctx: &ConnectionContext,
+    stream_id: u32,
+    generation: u64,
+    rx: mpsc::Receiver<PumpEvent>,
+    mut events: VecDeque<PumpEvent>,
+    prelude: (Vec<u8>, Vec<u8>),
+) {
+    let (initial_from_tunnel, initial_to_tunnel) = prelude;
     let _ = client.set_read_timeout(Some(LOCAL_READ_POLL));
     let _ = client.set_write_timeout(Some(Duration::from_secs(10)));
-
-    let mut pending: Vec<u8> = Vec::new();
+    if !initial_from_tunnel.is_empty() && client.write_all(&initial_from_tunnel).is_err() {
+        cleanup_stream(&ctx.inner, stream_id, generation);
+        let _ = client.shutdown(Shutdown::Both);
+        return;
+    }
+    let mut pending: Vec<u8> = initial_to_tunnel;
     let mut pending_offset = 0usize;
     let mut local_fin = false;
     let mut local_fin_sent = false;
@@ -984,6 +1058,257 @@ fn handle_connect(mut client: TcpStream, ctx: Arc<ConnectionContext>, host: Stri
     let _ = client.shutdown(Shutdown::Both);
 }
 
+fn take_bind_record(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, String> {
+    if buf.len() < 5 {
+        return Ok(None);
+    }
+    let length = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    if length > 4096 {
+        return Err("BIND 控制记录过长".to_string());
+    }
+    if buf.len() < 5 + length {
+        return Ok(None);
+    }
+    let tag = buf[0];
+    let payload = buf[5..5 + length].to_vec();
+    buf.drain(..5 + length);
+    Ok(Some((tag, payload)))
+}
+
+fn parse_bind_addr(payload: &[u8]) -> Option<SocketAddr> {
+    std::str::from_utf8(payload)
+        .ok()?
+        .trim()
+        .parse::<SocketAddr>()
+        .ok()
+}
+
+fn validate_bind_peer(
+    ctx: &ConnectionContext,
+    expected_host: &str,
+    expected_port: u16,
+    peer: SocketAddr,
+) -> Result<(), u8> {
+    if ctx.guard.check(&peer.ip().to_string()).is_err() {
+        return Err(0x02);
+    }
+    if expected_port != 0 && peer.port() != expected_port {
+        return Err(0x02);
+    }
+    let wildcard = expected_host.is_empty() || expected_host == "0.0.0.0" || expected_host == "::";
+    if wildcard {
+        return Ok(());
+    }
+    if let Ok(ip) = expected_host.parse::<IpAddr>() {
+        if peer.ip() == ip {
+            return Ok(());
+        }
+        return Err(0x02);
+    }
+    match ctx.client.resolve_host(expected_host) {
+        Ok(ips) if ips.iter().any(|ip| *ip == peer.ip()) => Ok(()),
+        Ok(_) => Err(0x02),
+        Err(_) => Err(0x04),
+    }
+}
+
+/// SOCKS5 BIND（RFC 1928 CMD=0x02）：在目标侧（PHP daemon）随机端口监听，接受远端
+/// 入站连接后回第二应答并把 SOCKS 客户端与该连接双向桥接。
+///
+/// 与控制流的约定：BIND 逻辑流的 daemon→client 字节流以控制记录开头——
+/// `tag(1) + len(4, 大端) + payload`；tag=1 为目标侧绑定地址，tag=2 为首个入站
+/// 对端地址；此后字节流为对端原始数据（不再分帧）。
+fn handle_bind(
+    mut client: TcpStream,
+    ctx: Arc<ConnectionContext>,
+    expected_host: String,
+    expected_port: u16,
+) {
+    if !ctx.daemon_enabled {
+        let _ = send_socks_reply(&mut client, 0x07);
+        return;
+    }
+    let bind_target = format!("bind:{}", target_address(&ctx.bind_host, 0));
+    let (stream_id, generation, rx) = match open_pump_stream(&ctx.inner, &bind_target) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = send_socks_reply(&mut client, 0x01);
+            return;
+        }
+    };
+    let mut events = match wait_for_open(&rx, OPEN_TIMEOUT, &ctx.stop) {
+        Ok(prelude) => prelude,
+        Err(OpenFailure::Refused) => {
+            cleanup_stream(&ctx.inner, stream_id, generation);
+            let _ = send_socks_reply(&mut client, 0x05);
+            return;
+        }
+        Err(OpenFailure::Timeout) => {
+            cleanup_stream(&ctx.inner, stream_id, generation);
+            let _ = send_socks_reply(&mut client, 0x04);
+            return;
+        }
+        Err(OpenFailure::Closed) => {
+            cleanup_stream(&ctx.inner, stream_id, generation);
+            let _ = send_socks_reply(&mut client, 0x01);
+            return;
+        }
+    };
+    let mut recv_buf: Vec<u8> = Vec::new();
+
+    // 等待 BOUND 控制记录（目标侧绑定地址）
+    let bound_deadline = Instant::now() + OPEN_TIMEOUT;
+    let bound_addr = loop {
+        match take_bind_record(&mut recv_buf) {
+            Ok(Some((1, payload))) => {
+                if let Some(addr) = parse_bind_addr(&payload) {
+                    break addr;
+                }
+                cleanup_stream(&ctx.inner, stream_id, generation);
+                let _ = send_socks_reply(&mut client, 0x01);
+                return;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {}
+            Err(_) => {
+                cleanup_stream(&ctx.inner, stream_id, generation);
+                let _ = send_socks_reply(&mut client, 0x01);
+                return;
+            }
+        }
+        let event = if let Some(event) = events.pop_front() {
+            Some(event)
+        } else {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(event) => Some(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    cleanup_stream(&ctx.inner, stream_id, generation);
+                    let _ = send_socks_reply(&mut client, 0x01);
+                    return;
+                }
+            }
+        };
+        match event {
+            Some(PumpEvent::Data(bytes)) => recv_buf.extend_from_slice(&bytes),
+            Some(PumpEvent::Reset) | Some(PumpEvent::Closed) | Some(PumpEvent::Fin) => {
+                cleanup_stream(&ctx.inner, stream_id, generation);
+                let _ = send_socks_reply(&mut client, 0x01);
+                return;
+            }
+            Some(_) => {}
+            None => {
+                if Instant::now() >= bound_deadline {
+                    cleanup_stream(&ctx.inner, stream_id, generation);
+                    let _ = send_socks_reply(&mut client, 0x04);
+                    return;
+                }
+            }
+        }
+    };
+    if send_socks_reply_addr(&mut client, 0x00, Some(bound_addr)).is_err() {
+        cleanup_stream(&ctx.inner, stream_id, generation);
+        return;
+    }
+    let _ = client.set_read_timeout(Some(LOCAL_READ_POLL));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(10)));
+
+    // 等待对端入站（PEER 控制记录）；同时检测 SOCKS 客户端断开并缓存抢跑数据
+    let mut early_client = Vec::new();
+    let peer_deadline = Instant::now() + BIND_PEER_TIMEOUT;
+    let peer = loop {
+        match take_bind_record(&mut recv_buf) {
+            Ok(Some((2, payload))) => {
+                if let Some(addr) = parse_bind_addr(&payload) {
+                    break addr;
+                }
+                cleanup_stream(&ctx.inner, stream_id, generation);
+                let _ = send_socks_reply_addr(&mut client, 0x01, None);
+                return;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {}
+            Err(_) => {
+                cleanup_stream(&ctx.inner, stream_id, generation);
+                let _ = send_socks_reply_addr(&mut client, 0x01, None);
+                return;
+            }
+        }
+        if ctx.stop.load(Ordering::Relaxed) || Instant::now() >= peer_deadline {
+            cleanup_stream(&ctx.inner, stream_id, generation);
+            let _ = send_socks_reply_addr(&mut client, 0x04, None);
+            return;
+        }
+        // 检查 SOCKS 客户端：断开则放弃，抢跑字节暂存
+        let mut client_buf = [0u8; 4096];
+        match client.read(&mut client_buf) {
+            Ok(0) => {
+                cleanup_stream(&ctx.inner, stream_id, generation);
+                return;
+            }
+            Ok(count) => {
+                if early_client.len() < MAX_PENDING_UPSTREAM {
+                    early_client.extend_from_slice(&client_buf[..count]);
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => {
+                cleanup_stream(&ctx.inner, stream_id, generation);
+                return;
+            }
+        }
+        // 从隧道事件队列取一条处理（若其中已含 PEER 记录，下一轮开头解析即退出）
+        let event = if let Some(event) = events.pop_front() {
+            Some(event)
+        } else {
+            match rx.try_recv() {
+                Ok(event) => Some(event),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    cleanup_stream(&ctx.inner, stream_id, generation);
+                    let _ = send_socks_reply_addr(&mut client, 0x01, None);
+                    return;
+                }
+            }
+        };
+        match event {
+            Some(PumpEvent::Data(bytes)) => recv_buf.extend_from_slice(&bytes),
+            Some(PumpEvent::Reset) | Some(PumpEvent::Closed) | Some(PumpEvent::Fin) => {
+                cleanup_stream(&ctx.inner, stream_id, generation);
+                let _ = send_socks_reply_addr(&mut client, 0x01, None);
+                return;
+            }
+            _ => {}
+        }
+    };
+
+    if let Err(code) = validate_bind_peer(&ctx, &expected_host, expected_port, peer) {
+        cleanup_stream(&ctx.inner, stream_id, generation);
+        let _ = send_socks_reply_addr(&mut client, code, None);
+        return;
+    }
+    if send_socks_reply_addr(&mut client, 0x00, Some(peer)).is_err() {
+        cleanup_stream(&ctx.inner, stream_id, generation);
+        return;
+    }
+    let leftover_from_tunnel = std::mem::take(&mut recv_buf);
+    bridge_stream(
+        client,
+        &ctx,
+        stream_id,
+        generation,
+        rx,
+        events,
+        (leftover_from_tunnel, early_client),
+    );
+}
+
 struct UdpTargetState {
     stream_id: u32,
     generation: u64,
@@ -1065,7 +1390,7 @@ fn encode_udp_response(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 fn handle_udp_associate(mut control: TcpStream, ctx: Arc<ConnectionContext>) {
-    if !ctx.udp_enabled {
+    if !ctx.daemon_enabled {
         let _ = send_socks_reply(&mut control, 0x07);
         return;
     }
@@ -1348,6 +1673,7 @@ mod tests {
                 denied_cidrs: Vec::new(),
                 username: Some("alice".into()),
                 password: Some("s3cret!".into()),
+                bind_host: "127.0.0.1".into(),
             },
         )
         .expect("启动带认证的 SOCKS5");
@@ -1478,6 +1804,126 @@ mod tests {
     }
 
     #[test]
+    fn socks5_bind_accepts_inbound_peer_through_real_php_carrier() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dsw-socks5-bind-{}", uuid::Uuid::new_v4().simple()));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let server = PhpServer::start(dir.clone());
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", server.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 PHP 隧道载体");
+        assert!(deployed.persistent, "BIND 需要常驻 PHP 端点");
+        let socks = Socks5TunnelServer::start(
+            "tun_socks_bind".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 2000,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                denied_cidrs: Vec::new(),
+                username: None,
+                password: None,
+                bind_host: "127.0.0.1".into(),
+            },
+        )
+        .expect("启动 SOCKS5");
+        let socks_port = socks.port();
+
+        // 1) 通配期望对端：BIND → 首应答给出目标侧监听地址 → 对端连入 → 第二应答 + 双向数据
+        let mut ctrl = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        ctrl.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        ctrl.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        crate::proxy_chain::socks5_greet(&mut ctrl, None).unwrap();
+        ctrl.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut first = [0u8; 10];
+        ctrl.read_exact(&mut first).unwrap();
+        assert_eq!(first[0], 0x05);
+        assert_eq!(first[1], 0x00, "BIND 首应答应成功并返回监听地址");
+        assert_eq!(first[3], 0x01);
+        assert_eq!(&first[4..8], &[127, 0, 0, 1]);
+        let bound_port = u16::from_be_bytes([first[8], first[9]]);
+        assert_ne!(bound_port, 0);
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let peer_handle = std::thread::spawn(move || {
+            let mut peer = TcpStream::connect(("127.0.0.1", bound_port))
+                .expect("对端连接目标侧 BIND 监听端口");
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            peer.set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            ready_tx.send(()).unwrap();
+            let mut request = [0u8; 11];
+            peer.read_exact(&mut request)
+                .expect("对端读取 SOCKS 客户端数据");
+            assert_eq!(&request, b"from-client");
+            peer.write_all(b"from-peer").unwrap();
+            let mut end = [0u8; 1];
+            let _ = peer.read(&mut end);
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut second = [0u8; 10];
+        ctrl.read_exact(&mut second).unwrap();
+        assert_eq!(second[0], 0x05);
+        assert_eq!(second[1], 0x00, "对端连入后第二应答应成功");
+        assert_eq!(second[3], 0x01);
+        assert_ne!(u16::from_be_bytes([second[8], second[9]]), 0);
+
+        ctrl.write_all(b"from-client").unwrap();
+        let mut from_peer = [0u8; 9];
+        ctrl.read_exact(&mut from_peer).unwrap();
+        assert_eq!(&from_peer, b"from-peer");
+        ctrl.shutdown(Shutdown::Both).ok();
+        peer_handle.join().unwrap();
+
+        // 2) 指定期望对端不匹配：对端连入后第二应答必须失败（rep=0x02）
+        let mut ctrl2 = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        ctrl2
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        ctrl2
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        crate::proxy_chain::socks5_greet(&mut ctrl2, None).unwrap();
+        // 期望对端 192.0.2.1:12345（TEST-NET-1），实际连入为 127.0.0.1
+        ctrl2
+            .write_all(&[0x05, 0x02, 0x00, 0x01, 192, 0, 2, 1, 0x30, 0x39])
+            .unwrap();
+        let mut first2 = [0u8; 10];
+        ctrl2.read_exact(&mut first2).unwrap();
+        assert_eq!(first2[1], 0x00);
+        let bound_port2 = u16::from_be_bytes([first2[8], first2[9]]);
+        let peer2 = std::thread::spawn(move || {
+            let _ = TcpStream::connect(("127.0.0.1", bound_port2));
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let mut second2 = [0u8; 10];
+        ctrl2.read_exact(&mut second2).unwrap();
+        assert_eq!(second2[0], 0x05);
+        assert_eq!(second2[1], 0x02, "期望对端不匹配应拒绝");
+        peer2.join().unwrap();
+
+        socks.stop();
+        deployed.client.destroy();
+    }
+
+    #[test]
     fn local_socks5_relays_two_streams_through_real_php_carrier() {
         if !php_available() || cfg!(windows) {
             eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
@@ -1516,6 +1962,7 @@ mod tests {
                 denied_cidrs: Vec::new(),
                 username: None,
                 password: None,
+                bind_host: "127.0.0.1".into(),
             },
         )
         .expect("启动本地 SOCKS5");
