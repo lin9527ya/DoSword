@@ -2669,6 +2669,67 @@ while True:
     }
 
     #[test]
+    fn c2_mailbox_supports_python_and_node_cgi_runtimes() {
+        for runtime in [TunnelRuntime::Python, TunnelRuntime::Node] {
+            let Some((_server, deployed)) = deploy_cgi_runtime_carrier(runtime) else {
+                eprintln!("跳过：{} 运行时依赖不可用", runtime.label());
+                continue;
+            };
+            assert!(
+                deployed.client.c2_mailbox_put(&[]).is_err(),
+                "{} 端点应拒绝空消息",
+                runtime.label()
+            );
+            assert!(
+                deployed
+                    .client
+                    .c2_mailbox_put(&vec![0u8; crate::tunnel::c2::MAX_C2_MESSAGE_BYTES + 1])
+                    .is_err(),
+                "{} 端点应拒绝超限消息",
+                runtime.label()
+            );
+            let first_payload = b"\x00alpha\xff".to_vec();
+            let second_payload = b"beta\x00".to_vec();
+            let first = deployed
+                .client
+                .c2_mailbox_put(&first_payload)
+                .expect("put 1");
+            let second = deployed
+                .client
+                .c2_mailbox_put(&second_payload)
+                .expect("put 2");
+            assert_eq!(
+                (first, second),
+                (1, 2),
+                "{} 端点 id 应从 1 递增",
+                runtime.label()
+            );
+            let batch = deployed.client.c2_mailbox_get(0, 10).expect("get all");
+            assert_eq!(batch.next_id, 2);
+            assert_eq!(
+                batch
+                    .messages
+                    .iter()
+                    .map(|message| (message.id, message.data.clone()))
+                    .collect::<Vec<_>>(),
+                vec![(1, first_payload.clone()), (2, second_payload.clone())]
+            );
+            let after = deployed.client.c2_mailbox_get(1, 10).expect("get after 1");
+            assert_eq!(after.messages.len(), 1);
+            assert_eq!(after.messages[0].data, second_payload);
+            assert_eq!(after.next_id, 2);
+
+            deployed.client.c2_mailbox_clear().expect("clear");
+            let empty = deployed.client.c2_mailbox_get(0, 10).expect("get empty");
+            assert!(empty.messages.is_empty());
+            assert_eq!(empty.next_id, 0);
+            let third = deployed.client.c2_mailbox_put(b"gamma").expect("put 3");
+            assert_eq!(third, 3, "{} 端点清空后 id 应保持单调递增", runtime.label());
+            deployed.client.destroy();
+        }
+    }
+
+    #[test]
     fn transparent_c2_relay_bridges_fixed_target_and_blocks_metadata() {
         if !php_available() || cfg!(windows) {
             eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");

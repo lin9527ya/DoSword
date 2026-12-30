@@ -7,6 +7,31 @@
 
 ## [未发布]
 
+### 新增（P5 C2 邮箱扩展至 JSP / ASPX / Python / Node，2026-12-30）
+
+- **多运行时 C2 邮箱 ops**（`src-tauri/src/tunnel/endpoints.rs`）：
+  - Python 模板新增 `?op=c2_put/c2_get/c2_clear`：`fcntl.flock` 锁 + JSON 邮箱文件 +
+    `os.replace` 原子替换，沿用 64 条 / 1MiB / 单条 256KiB / TTL 300s / 单调 id 语义；
+  - Node 模板新增同名 ops：复用 `withLock` 目录锁 + JSON 邮箱 + 临时文件重命名，
+    支持 CGI 与独立 HTTP 服务（含 WebSocket 服务同一 `handle`）；
+  - JSP 模板新增同名 ops：JVM 级 `MAILLOCK` 同步 + 行式记录邮箱（`next` 行 +
+    `id|ts|base64`）+ 临时文件替换；
+  - ASPX 模板新增同名 ops：`DswMailLock` + 同样行式记录邮箱与临时文件替换；
+  - 五种运行时 `destroy` 均清理 `.mailbox` / `.mailbox.tmp` / `.mailbox.lock`
+    （PHP 既有行为，其余模板补齐）；客户端 `PhpCarrierClient::c2_mailbox_*` 与
+    Tauri `tunnel_c2_mailbox_*` 无需改动，自动适配各运行时。
+- **测试**：
+  - 新增 `webshell::tests::c2_mailbox_supports_python_and_node_cgi_runtimes`：
+    Python / Node 真实 CGI 端点空与超限消息拒绝、二进制消息 Base64 往返、id 1/2、
+    `get(0,10)`/`get(1,10)` 过滤与 `nextId=2`、`clear` 后 id 单调递增到 3；
+  - 扩展 `endpoints::tests::payloads_embed_hash_and_not_placeholder`：四种模板均含
+    `c2_put/c2_get/c2_clear`、空/超限错误文本与 `MAX_MESSAGE` 上限；
+  - 后端 `dosword` 单测 347 项通过，前端 76 项通过，IPC 契约 117 前端调用 / 134 后端命令。
+- **边界**：Python / Node 已通过真实 CGI 端到端验证；JSP / ASPX 仅完成模板与静态
+  载荷校验，尚未在真实 Servlet / IIS 容器运行；JSP / ASPX 使用 JVM / AppDomain 级锁，
+  跨进程并发写入的原子性弱于 PHP/Python 的文件锁（真实容器验证时需复核）。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 LB 节点失联感知与 INSTANCE_LOST，2026-12-30）
 
 - **节点身份漂移检测**（`tunnel/lb.rs` + `tunnel/webshell.rs` + `tunnel/ws.rs`）：
