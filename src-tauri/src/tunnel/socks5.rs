@@ -53,6 +53,12 @@ pub struct Socks5Options {
     pub password: Option<String>,
     /// BIND 在目标侧监听的地址字面量（默认 127.0.0.1；远程回连可设 0.0.0.0 或目标网卡 IP）。
     pub bind_host: String,
+    /// 认证失败限速：窗口内允许的最大失败次数（0 表示关闭自动锁定）。
+    pub auth_max_failures: u32,
+    /// 认证失败统计窗口（秒，最小 1）。
+    pub auth_window_secs: u64,
+    /// 触发阈值后的临时锁定时间（秒，最小 1）。
+    pub auth_lockout_secs: u64,
 }
 
 impl Default for Socks5Options {
@@ -65,6 +71,9 @@ impl Default for Socks5Options {
             username: None,
             password: None,
             bind_host: "127.0.0.1".to_string(),
+            auth_max_failures: 5,
+            auth_window_secs: 60,
+            auth_lockout_secs: 60,
         }
     }
 }
@@ -190,6 +199,129 @@ struct PumpInner {
     closed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SocksAuditKind {
+    AuthFailed,
+    AuthLockout,
+}
+
+/// 认证失败 / 锁定的审计告警事件（由命令层写入审计日志并推送前端提醒）。
+#[derive(Debug, Clone)]
+pub struct SocksAuditAlert {
+    pub kind: SocksAuditKind,
+    pub tunnel_id: String,
+    pub source: String,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub lockout_secs: u64,
+    pub message: String,
+}
+
+pub type SocksAuditSink = Arc<dyn Fn(SocksAuditAlert) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthFailureOutcome {
+    Tracked { attempts: u32 },
+    Locked { attempts: u32 },
+}
+
+struct AuthFailureState {
+    failures: VecDeque<Instant>,
+    locked_until: Option<Instant>,
+}
+
+/// 认证失败滑动窗口限速 + 源 IP 临时锁定。
+struct AuthLimiter {
+    max_failures: u32,
+    window: Duration,
+    lockout: Duration,
+    states: Mutex<HashMap<IpAddr, AuthFailureState>>,
+}
+
+impl AuthLimiter {
+    fn new(max_failures: u32, window_secs: u64, lockout_secs: u64) -> Self {
+        Self {
+            max_failures,
+            window: Duration::from_secs(window_secs.max(1)),
+            lockout: Duration::from_secs(lockout_secs.max(1)),
+            states: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn max_failures(&self) -> u32 {
+        self.max_failures
+    }
+
+    fn lockout_secs(&self) -> u64 {
+        self.lockout.as_secs()
+    }
+
+    fn locked_for(&self, ip: IpAddr) -> Option<Duration> {
+        let mut states = self.states.lock().ok()?;
+        let now = Instant::now();
+        let mut remove = false;
+        if let Some(state) = states.get_mut(&ip) {
+            if let Some(until) = state.locked_until {
+                if until > now {
+                    return Some(until - now);
+                }
+                state.locked_until = None;
+            }
+            state
+                .failures
+                .retain(|at| now.duration_since(*at) <= self.window);
+            if state.failures.is_empty() {
+                remove = true;
+            }
+        }
+        if remove {
+            states.remove(&ip);
+        }
+        None
+    }
+
+    fn record_failure(&self, ip: IpAddr) -> AuthFailureOutcome {
+        if self.max_failures == 0 {
+            return AuthFailureOutcome::Tracked { attempts: 0 };
+        }
+        let mut states = match self.states.lock() {
+            Ok(states) => states,
+            Err(_) => return AuthFailureOutcome::Tracked { attempts: 0 },
+        };
+        let now = Instant::now();
+        let state = states.entry(ip).or_insert_with(|| AuthFailureState {
+            failures: VecDeque::new(),
+            locked_until: None,
+        });
+        if let Some(until) = state.locked_until {
+            if until > now {
+                return AuthFailureOutcome::Locked {
+                    attempts: state.failures.len() as u32,
+                };
+            }
+            state.locked_until = None;
+        }
+        state
+            .failures
+            .retain(|at| now.duration_since(*at) <= self.window);
+        state.failures.push_back(now);
+        let attempts = state.failures.len() as u32;
+        if attempts >= self.max_failures {
+            state.failures.clear();
+            state.locked_until = Some(now + self.lockout);
+            AuthFailureOutcome::Locked { attempts }
+        } else {
+            AuthFailureOutcome::Tracked { attempts }
+        }
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        if let Ok(mut states) = self.states.lock() {
+            states.remove(&ip);
+        }
+    }
+}
+
 struct ConnectionContext {
     inner: Arc<Mutex<PumpInner>>,
     stop: Arc<AtomicBool>,
@@ -201,6 +333,9 @@ struct ConnectionContext {
     client: PhpCarrierClient,
     /// BIND 在目标侧监听的地址字面量。
     bind_host: String,
+    tunnel_id: String,
+    auth_limiter: Arc<AuthLimiter>,
+    audit: Option<SocksAuditSink>,
 }
 
 /// 本地 SOCKS5 监听器（每条隧道一个）。`Drop` 时停止监听并通知载体退出。
@@ -217,6 +352,15 @@ impl Socks5TunnelServer {
         tunnel_id: String,
         client: PhpCarrierClient,
         options: Socks5Options,
+    ) -> Result<Self, String> {
+        Self::start_with_audit(tunnel_id, client, options, None)
+    }
+
+    pub fn start_with_audit(
+        tunnel_id: String,
+        client: PhpCarrierClient,
+        options: Socks5Options,
+        audit: Option<SocksAuditSink>,
     ) -> Result<Self, String> {
         let bind = if options.bind.trim().is_empty() {
             DEFAULT_SOCKS_BIND
@@ -286,6 +430,11 @@ impl Socks5TunnelServer {
         let pull_stop = Arc::clone(&stop);
         thread::spawn(move || pull_loop(pull_client, pull_inner, pull_stop, wire_id, window_ms));
 
+        let auth_limiter = Arc::new(AuthLimiter::new(
+            options.auth_max_failures,
+            options.auth_window_secs,
+            options.auth_lockout_secs,
+        ));
         let ctx = Arc::new(ConnectionContext {
             inner,
             stop: Arc::clone(&stop),
@@ -294,6 +443,9 @@ impl Socks5TunnelServer {
             daemon_enabled,
             client: client.clone(),
             bind_host,
+            tunnel_id: tunnel_id.clone(),
+            auth_limiter,
+            audit,
         });
         let accept_stop = Arc::clone(&stop);
         thread::spawn(move || accept_loop(listener, ctx, accept_stop));
@@ -683,76 +835,92 @@ fn read_addr_tail(stream: &mut TcpStream, atyp: u8) -> Result<(String, u16), Str
     Ok((host, u16::from_be_bytes(port)))
 }
 
+enum SocksHandshakeError {
+    AuthFailed(String),
+    #[allow(dead_code)]
+    Other(String),
+}
+
 /// SOCKS5 服务端握手（RFC 1928 + 可选 RFC 1929 用户名密码认证）。
 fn server_socks5_handshake(
     stream: &mut TcpStream,
     credentials: Option<&(String, String)>,
-) -> Result<SocksRequest, String> {
+) -> Result<SocksRequest, SocksHandshakeError> {
     let mut greeting = [0u8; 2];
     stream
         .read_exact(&mut greeting)
-        .map_err(|error| format!("读取 SOCKS5 握手失败：{error}"))?;
+        .map_err(|error| SocksHandshakeError::Other(format!("读取 SOCKS5 握手失败：{error}")))?;
     if greeting[0] != 0x05 {
-        return Err("非 SOCKS5 客户端".to_string());
+        return Err(SocksHandshakeError::Other("非 SOCKS5 客户端".to_string()));
     }
     let mut methods = vec![0u8; greeting[1] as usize];
     stream
         .read_exact(&mut methods)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| SocksHandshakeError::Other(error.to_string()))?;
     if let Some((username, password)) = credentials {
         if !methods.contains(&0x02) {
             let _ = stream.write_all(&[0x05, 0xff]);
-            return Err("客户端未提供用户名密码认证方式".to_string());
+            return Err(SocksHandshakeError::AuthFailed(
+                "客户端未提供用户名密码认证方式".to_string(),
+            ));
         }
         stream
             .write_all(&[0x05, 0x02])
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| SocksHandshakeError::Other(error.to_string()))?;
         // RFC 1929 子协商：VER(1) ULEN UNAME PLEN PASSWD
         let mut auth_head = [0u8; 2];
         stream
             .read_exact(&mut auth_head)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| SocksHandshakeError::Other(error.to_string()))?;
         if auth_head[0] != 0x01 {
             let _ = stream.write_all(&[0x01, 0x01]);
-            return Err("用户名密码认证版本错误".to_string());
+            return Err(SocksHandshakeError::AuthFailed(
+                "用户名密码认证版本错误".to_string(),
+            ));
         }
         let mut uname = vec![0u8; auth_head[1] as usize];
         stream
             .read_exact(&mut uname)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| SocksHandshakeError::Other(error.to_string()))?;
         let mut plen = [0u8; 1];
         stream
             .read_exact(&mut plen)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| SocksHandshakeError::Other(error.to_string()))?;
         let mut passwd = vec![0u8; plen[0] as usize];
         stream
             .read_exact(&mut passwd)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| SocksHandshakeError::Other(error.to_string()))?;
         let ok = constant_time_eq(&uname, username.as_bytes())
             && constant_time_eq(&passwd, password.as_bytes());
         if !ok {
             let _ = stream.write_all(&[0x01, 0x01]);
-            return Err("用户名或密码错误".to_string());
+            return Err(SocksHandshakeError::AuthFailed(
+                "用户名或密码错误".to_string(),
+            ));
         }
         stream
             .write_all(&[0x01, 0x00])
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| SocksHandshakeError::Other(error.to_string()))?;
     } else {
         if !methods.contains(&0x00) {
             let _ = stream.write_all(&[0x05, 0xff]);
-            return Err("客户端不支持免认证".to_string());
+            return Err(SocksHandshakeError::AuthFailed(
+                "客户端不支持免认证".to_string(),
+            ));
         }
         stream
             .write_all(&[0x05, 0x00])
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| SocksHandshakeError::Other(error.to_string()))?;
     }
 
     let mut request = [0u8; 4];
     stream
         .read_exact(&mut request)
-        .map_err(|error| format!("读取 SOCKS5 请求失败：{error}"))?;
+        .map_err(|error| SocksHandshakeError::Other(format!("读取 SOCKS5 请求失败：{error}")))?;
     if request[0] != 0x05 || request[2] != 0x00 {
-        return Err("SOCKS5 请求格式错误".to_string());
+        return Err(SocksHandshakeError::Other(
+            "SOCKS5 请求格式错误".to_string(),
+        ));
     }
     let kind = match request[1] {
         0x01 => SocksCommandKind::Connect,
@@ -760,10 +928,12 @@ fn server_socks5_handshake(
         0x03 => SocksCommandKind::UdpAssociate,
         other => {
             let _ = send_socks_reply(stream, 0x07);
-            return Err(format!("不支持的 SOCKS5 命令：0x{other:02x}"));
+            return Err(SocksHandshakeError::Other(format!(
+                "不支持的 SOCKS5 命令：0x{other:02x}"
+            )));
         }
     };
-    let (host, port) = read_addr_tail(stream, request[3])?;
+    let (host, port) = read_addr_tail(stream, request[3]).map_err(SocksHandshakeError::Other)?;
     Ok(SocksRequest { kind, host, port })
 }
 
@@ -812,12 +982,98 @@ fn resolve_pinned_target(ctx: &ConnectionContext, host: &str) -> Result<String, 
     check_resolved_ips(&ctx.guard, host, &ips).map_err(|_| TargetReject::Policy)
 }
 
+fn emit_auth_alert(
+    ctx: &ConnectionContext,
+    kind: SocksAuditKind,
+    source: String,
+    attempts: u32,
+    lockout_secs: u64,
+    message: String,
+) {
+    if let Some(sink) = &ctx.audit {
+        sink(SocksAuditAlert {
+            kind,
+            tunnel_id: ctx.tunnel_id.clone(),
+            source,
+            attempts,
+            max_attempts: ctx.auth_limiter.max_failures(),
+            lockout_secs,
+            message,
+        });
+    }
+}
+
 fn handle_client(mut client: TcpStream, ctx: Arc<ConnectionContext>) {
+    let peer = client.peer_addr().ok();
+    if let Some(addr) = peer
+        && ctx.auth_limiter.locked_for(addr.ip()).is_some()
+    {
+        // 锁定期间直接断开，不再消耗认证负载也不重复刷审计。
+        return;
+    }
     let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
     let request = match server_socks5_handshake(&mut client, ctx.credentials.as_ref()) {
-        Ok(request) => request,
-        Err(_) => return,
+        Ok(request) => {
+            if let Some(addr) = peer {
+                ctx.auth_limiter.record_success(addr.ip());
+            }
+            request
+        }
+        Err(SocksHandshakeError::AuthFailed(reason)) => {
+            if let Some(addr) = peer {
+                let source = addr.to_string();
+                match ctx.auth_limiter.record_failure(addr.ip()) {
+                    AuthFailureOutcome::Tracked { attempts } => {
+                        let message = if ctx.auth_limiter.max_failures() == 0 {
+                            format!("SOCKS5 认证失败：{reason}（限速已关闭）")
+                        } else {
+                            format!(
+                                "SOCKS5 认证失败：{reason}（第 {attempts}/{} 次）",
+                                ctx.auth_limiter.max_failures()
+                            )
+                        };
+                        emit_auth_alert(
+                            &ctx,
+                            SocksAuditKind::AuthFailed,
+                            source,
+                            attempts,
+                            0,
+                            message,
+                        );
+                    }
+                    AuthFailureOutcome::Locked { attempts } => {
+                        emit_auth_alert(
+                            &ctx,
+                            SocksAuditKind::AuthFailed,
+                            source.clone(),
+                            attempts,
+                            0,
+                            format!(
+                                "SOCKS5 认证失败：{reason}（第 {attempts}/{} 次）",
+                                ctx.auth_limiter.max_failures()
+                            ),
+                        );
+                        let lockout_secs = ctx.auth_limiter.lockout_secs();
+                        emit_auth_alert(
+                            &ctx,
+                            SocksAuditKind::AuthLockout,
+                            source,
+                            attempts,
+                            lockout_secs,
+                            format!(
+                                "SOCKS5 认证失败达到阈值 {}/{} 次，源 IP 已临时锁定 {}s",
+                                attempts,
+                                ctx.auth_limiter.max_failures(),
+                                lockout_secs
+                            ),
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        Err(SocksHandshakeError::Other(_)) => return,
     };
     match request.kind {
         SocksCommandKind::Connect => {
@@ -1674,6 +1930,7 @@ mod tests {
                 username: Some("alice".into()),
                 password: Some("s3cret!".into()),
                 bind_host: "127.0.0.1".into(),
+                ..Socks5Options::default()
             },
         )
         .expect("启动带认证的 SOCKS5");
@@ -1804,6 +2061,156 @@ mod tests {
     }
 
     #[test]
+    fn socks5_auth_failures_are_rate_limited_and_audited() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dsw-socks5-rate-{}", uuid::Uuid::new_v4().simple()));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let server = PhpServer::start(dir.clone());
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", server.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 PHP 隧道载体");
+
+        let alerts: Arc<Mutex<Vec<SocksAuditAlert>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_alerts = Arc::clone(&alerts);
+        let sink: SocksAuditSink = Arc::new(move |alert| {
+            sink_alerts.lock().unwrap().push(alert);
+        });
+        let socks = Socks5TunnelServer::start_with_audit(
+            "tun_socks_rate".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 2000,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                denied_cidrs: Vec::new(),
+                username: Some("alice".into()),
+                password: Some("s3cret!".into()),
+                bind_host: "127.0.0.1".into(),
+                auth_max_failures: 3,
+                auth_window_secs: 60,
+                auth_lockout_secs: 1,
+            },
+            Some(sink),
+        )
+        .expect("启动带限速的 SOCKS5");
+        let socks_port = socks.port();
+        let bad = ("alice".to_string(), "wrong".to_string());
+        for _ in 0..3 {
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let error = crate::proxy_chain::socks5_greet(&mut stream, Some(&bad)).unwrap_err();
+            assert!(error.contains("密码") || error.contains("认证"), "{error}");
+        }
+        let wait_for_alerts = |min: usize| {
+            for _ in 0..100 {
+                if alerts.lock().unwrap().len() >= min {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!(
+                "等待审计告警超时（当前 {} 条）",
+                alerts.lock().unwrap().len()
+            );
+        };
+        wait_for_alerts(4);
+        {
+            let got = alerts.lock().unwrap();
+            let failed: Vec<&SocksAuditAlert> = got
+                .iter()
+                .filter(|alert| alert.kind == SocksAuditKind::AuthFailed)
+                .collect();
+            assert_eq!(failed.len(), 3);
+            assert_eq!(
+                failed
+                    .iter()
+                    .map(|alert| alert.attempts)
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3]
+            );
+            assert!(failed.iter().all(|alert| alert.max_attempts == 3));
+            assert!(
+                failed
+                    .iter()
+                    .all(|alert| !alert.message.contains("wrong")
+                        && !alert.message.contains("s3cret!")),
+                "审计告警不得包含密码原文"
+            );
+            let lockouts: Vec<&SocksAuditAlert> = got
+                .iter()
+                .filter(|alert| alert.kind == SocksAuditKind::AuthLockout)
+                .collect();
+            assert_eq!(lockouts.len(), 1);
+            assert_eq!(lockouts[0].attempts, 3);
+            assert_eq!(lockouts[0].lockout_secs, 1);
+            assert_eq!(lockouts[0].tunnel_id, "tun_socks_rate");
+        }
+
+        // 锁定期间：即使凭据正确也直接断开，且不重复写审计
+        {
+            let good = ("alice".to_string(), "s3cret!".to_string());
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let error = crate::proxy_chain::socks5_greet(&mut stream, Some(&good)).unwrap_err();
+            assert!(!error.is_empty());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(alerts.lock().unwrap().len(), 4, "锁定期间的拒绝不应刷审计");
+
+        // 锁定过期后正确凭据可恢复；成功后失败计数清零
+        std::thread::sleep(Duration::from_millis(1100));
+        let echo = StreamEcho::start();
+        {
+            let good = ("alice".to_string(), "s3cret!".to_string());
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            crate::proxy_chain::socks5_greet(&mut stream, Some(&good)).unwrap();
+            crate::proxy_chain::socks5_connect(&mut stream, "127.0.0.1", echo.port()).unwrap();
+            stream.write_all(b"ok").unwrap();
+            let mut echoed = [0u8; 2];
+            stream.read_exact(&mut echoed).unwrap();
+            assert_eq!(&echoed, b"ok");
+        }
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let _ = crate::proxy_chain::socks5_greet(&mut stream, Some(&bad));
+        }
+        wait_for_alerts(5);
+        let last = alerts.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.kind, SocksAuditKind::AuthFailed);
+        assert_eq!(last.attempts, 1, "成功认证后失败计数应清零");
+
+        socks.stop();
+        deployed.client.destroy();
+    }
+
+    #[test]
     fn socks5_bind_accepts_inbound_peer_through_real_php_carrier() {
         if !php_available() || cfg!(windows) {
             eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
@@ -1838,6 +2245,7 @@ mod tests {
                 username: None,
                 password: None,
                 bind_host: "127.0.0.1".into(),
+                ..Socks5Options::default()
             },
         )
         .expect("启动 SOCKS5");
@@ -1963,6 +2371,7 @@ mod tests {
                 username: None,
                 password: None,
                 bind_host: "127.0.0.1".into(),
+                ..Socks5Options::default()
             },
         )
         .expect("启动本地 SOCKS5");

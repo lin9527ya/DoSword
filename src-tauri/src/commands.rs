@@ -1,7 +1,7 @@
 use base64::Engine;
 use std::io::Write;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use url::Url;
 
 use dosword_sdk::domain::{
@@ -4535,9 +4535,14 @@ pub async fn tunnel_socks_start(
     username: Option<String>,
     password: Option<String>,
     bind_host: Option<String>,
+    auth_max_failures: Option<u32>,
+    auth_window_secs: Option<u64>,
+    auth_lockout_secs: Option<u64>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
+    let audit_app = app.clone();
     blocking(app, move |state| {
+        let defaults = crate::tunnel::socks5::Socks5Options::default();
         let options = crate::tunnel::socks5::Socks5Options {
             bind: bind.unwrap_or_else(|| crate::tunnel::socks5::DEFAULT_SOCKS_BIND.to_string()),
             window_ms: window_ms.unwrap_or(crate::tunnel::webshell::DEFAULT_PULL_WINDOW_MS),
@@ -4546,6 +4551,9 @@ pub async fn tunnel_socks_start(
             username,
             password,
             bind_host: bind_host.unwrap_or_else(|| "127.0.0.1".to_string()),
+            auth_max_failures: auth_max_failures.unwrap_or(defaults.auth_max_failures),
+            auth_window_secs: auth_window_secs.unwrap_or(defaults.auth_window_secs),
+            auth_lockout_secs: auth_lockout_secs.unwrap_or(defaults.auth_lockout_secs),
         };
         let gate = policy::GateRequest::new(
             "tunnel.socks_start",
@@ -4576,12 +4584,56 @@ pub async fn tunnel_socks_start(
             }
             let client = crate::tunnel::carrier_client(state, &tunnel_id)?
                 .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
-            let server = crate::tunnel::socks5::Socks5TunnelServer::start(
+            let id = uuid::Uuid::new_v4().to_string();
+            let audit_sink: crate::tunnel::socks5::SocksAuditSink = {
+                let audit_app = audit_app.clone();
+                let socks_id = id.clone();
+                std::sync::Arc::new(move |alert: crate::tunnel::socks5::SocksAuditAlert| {
+                    let (action, outcome) = match alert.kind {
+                        crate::tunnel::socks5::SocksAuditKind::AuthFailed => {
+                            ("tunnel.socks.auth_failed", "failed")
+                        }
+                        crate::tunnel::socks5::SocksAuditKind::AuthLockout => {
+                            ("tunnel.socks.auth_lockout", "alert")
+                        }
+                    };
+                    let detail = format!(
+                        "socks={} tunnel={} source={} attempts={}/{} lockout={}s {}",
+                        socks_id,
+                        alert.tunnel_id,
+                        alert.source,
+                        alert.attempts,
+                        alert.max_attempts,
+                        alert.lockout_secs,
+                        alert.message
+                    );
+                    let app_state = audit_app.state::<AppState>();
+                    if let Ok(database) = app_state.database.lock() {
+                        let _ = database.record_audit(None, None, action, outcome, &detail);
+                    }
+                    let _ = audit_app.emit(
+                        "dosword://audit-alert",
+                        serde_json::json!({
+                            "action": action,
+                            "outcome": outcome,
+                            "message": alert.message,
+                            "source": alert.source,
+                            "detail": detail,
+                            "tunnelId": alert.tunnel_id,
+                            "socksId": socks_id,
+                            "attempts": alert.attempts,
+                            "maxAttempts": alert.max_attempts,
+                            "lockoutSecs": alert.lockout_secs,
+                        }),
+                    );
+                })
+            };
+            let server = crate::tunnel::socks5::Socks5TunnelServer::start_with_audit(
                 tunnel_id.clone(),
                 client,
                 options.clone(),
+                Some(audit_sink),
             )?;
-            let id = uuid::Uuid::new_v4().to_string();
             let local_addr = server.local_addr().to_string();
             let port = server.port();
             {

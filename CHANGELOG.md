@@ -7,6 +7,29 @@
 
 ## [未发布]
 
+### 新增（P5 认证失败限速与审计告警，2026-12-30）
+
+- **认证失败限速**（`tunnel/socks5.rs` `AuthLimiter`）：
+  - `Socks5Options` / `tunnel_socks_start` 新增 `auth_max_failures`（默认 5，0 关闭）、
+    `auth_window_secs`（默认 60）、`auth_lockout_secs`（默认 60）；`src/api.ts` 同步
+    `authMaxFailures` / `authWindowSecs` / `authLockoutSecs`；
+  - 按源 IP 维护滑动窗口失败计数；达到阈值后临时锁定该源 IP，锁定期间直接断开
+    （不再进入认证流程且不重复写审计），锁定期满自动恢复；认证成功后清零失败计数。
+- **审计告警**：
+  - SOCKS5 握手区分认证失败与协议错误；失败产生结构化 `SocksAuditAlert`
+    （`AuthFailed` / `AuthLockout`），命令层 `SocksAuditSink` 写入 `audit_events`：
+    `tunnel.socks.auth_failed`（outcome `failed`）与 `tunnel.socks.auth_lockout`
+    （outcome `alert`），detail 含 socks/tunnel/source/attempts/lockout，**不含密码原文**；
+  - 同时发送 Tauri 事件 `dosword://audit-alert`；`src/App.tsx` 监听并以全局 Toast
+    「安全审计告警」展示。
+- **测试**：新增 `tunnel::socks5::tests::socks5_auth_failures_are_rate_limited_and_audited`
+  （真实 PHP daemon；3 次错误触发限速/锁定告警、锁定期拒绝正确凭据且无审计刷屏、
+  锁定期满恢复、成功后失败计数清零）；后端 `dosword` 单测 306 项通过，前端 72 项通过。
+- **边界**：限速按源 IP 维度（本地 SOCKS 通常同源 127.0.0.1，可能影响同机其他客户端），
+  无按用户名维度/渐进退避/手工解锁；见 `docs/15` 第 3 节。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
+
 ### 新增（P5 SOCKS5 BIND，2026-12-30）
 
 - **SOCKS5 BIND（RFC 1928 CMD=0x02）**（`src-tauri/src/tunnel/socks5.rs`）：

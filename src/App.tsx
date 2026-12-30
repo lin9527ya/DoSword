@@ -40,6 +40,28 @@ function AppContent() {
     applyTheme();
   }, []);
 
+  // 后端安全审计告警（如 SOCKS5 认证失败锁定）→ 全局 Toast。
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ message?: string; detail?: string; action?: string }>(
+          "dosword://audit-alert",
+          (event) => {
+            const message = event.payload?.message || event.payload?.detail || "安全审计告警";
+            toast.error(message, "安全审计告警");
+          },
+        ),
+      )
+      .then((dispose) => {
+        unlisten = dispose;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [toast]);
+
   const navigate = useCallback(
     (view: View) => {
       if (view.kind === "shell") {
