@@ -213,6 +213,7 @@ export type TunnelOpenRequest = {
   maxBandwidthBytesPerSec?: number | null;
   sessionId?: string | null;
   remoteDir?: string | null;
+  carrierRolloverMs?: number | null;
 };
 
 export type TunnelSocksAuthLock = {
@@ -280,6 +281,7 @@ export type CarrierHealth = {
     rollovers: number;
     lastLatencyMs: number;
   };
+  rolloverIntervalMs: number;
   error: string | null;
   checkedAt: number;
 };

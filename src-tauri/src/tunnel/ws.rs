@@ -352,10 +352,39 @@ fn extract_ws_frames(
     })
 }
 
+fn consume_ws_bytes(
+    stream: &mut WsStream,
+    data: &[u8],
+    read_buf: &mut Vec<u8>,
+    frag: &mut Vec<u8>,
+    frag_active: &mut bool,
+    inbound: &Sender<Vec<u8>>,
+) -> Result<bool, ()> {
+    read_buf.extend_from_slice(data);
+    let extracted = extract_ws_frames(read_buf, frag, frag_active).map_err(|_| ())?;
+    for (opcode, payload) in extracted.controls {
+        if write_ws_client_frame(stream, opcode, &payload).is_err() {
+            return Err(());
+        }
+    }
+    for message in extracted.messages {
+        if inbound.send(message).is_err() {
+            return Err(());
+        }
+    }
+    if extracted.close {
+        let _ = write_ws_client_frame(stream, 0x8, &[]);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn io_loop(
     mut stream: WsStream,
     outbound: Receiver<Vec<u8>>,
     inbound: Sender<Vec<u8>>,
+    swap: Receiver<(WsStream, Sender<()>)>,
+    swapping: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
 ) {
@@ -365,18 +394,58 @@ fn io_loop(
     let mut frag_active = false;
     let mut tmp = [0u8; 8192];
     while !stop.load(Ordering::Relaxed) {
-        loop {
-            match outbound.try_recv() {
-                Ok(payload) => {
-                    if write_ws_client_frame(&mut stream, 0x2, &payload).is_err() {
+        while let Ok((next, ack)) = swap.try_recv() {
+            // 切换前短暂排空旧连接中已到达的完整帧，避免服务端切换瞬间的下行丢失。
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(2)));
+            for _ in 0..4 {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if consume_ws_bytes(
+                            &mut stream,
+                            &tmp[..count],
+                            &mut read_buf,
+                            &mut frag,
+                            &mut frag_active,
+                            &inbound,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = next.set_read_timeout(Some(Duration::from_millis(IO_READ_TIMEOUT_MS)));
+            stream = next;
+            swapping.store(false, Ordering::SeqCst);
+            let _ = ack.send(());
+        }
+        if !swapping.load(Ordering::Relaxed) {
+            loop {
+                match outbound.try_recv() {
+                    Ok(payload) => {
+                        if write_ws_client_frame(&mut stream, 0x2, &payload).is_err() {
+                            closed.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
                         closed.store(true, Ordering::SeqCst);
                         return;
                     }
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    closed.store(true, Ordering::SeqCst);
-                    return;
                 }
             }
         }
@@ -386,28 +455,20 @@ fn io_loop(
                 return;
             }
             Ok(count) => {
-                read_buf.extend_from_slice(&tmp[..count]);
-                match extract_ws_frames(&mut read_buf, &mut frag, &mut frag_active) {
-                    Ok(extracted) => {
-                        for (opcode, payload) in extracted.controls {
-                            if write_ws_client_frame(&mut stream, opcode, &payload).is_err() {
-                                closed.store(true, Ordering::SeqCst);
-                                return;
-                            }
-                        }
-                        for message in extracted.messages {
-                            if inbound.send(message).is_err() {
-                                closed.store(true, Ordering::SeqCst);
-                                return;
-                            }
-                        }
-                        if extracted.close {
-                            let _ = write_ws_client_frame(&mut stream, 0x8, &[]);
-                            closed.store(true, Ordering::SeqCst);
-                            return;
-                        }
+                match consume_ws_bytes(
+                    &mut stream,
+                    &tmp[..count],
+                    &mut read_buf,
+                    &mut frag,
+                    &mut frag_active,
+                    &inbound,
+                ) {
+                    Ok(true) => {
+                        closed.store(true, Ordering::SeqCst);
+                        return;
                     }
-                    Err(_) => {
+                    Ok(false) => {}
+                    Err(()) => {
                         let _ = write_ws_client_frame(&mut stream, 0x8, &[]);
                         closed.store(true, Ordering::SeqCst);
                         return;
@@ -431,13 +492,140 @@ fn io_loop(
     closed.store(true, Ordering::SeqCst);
 }
 
+fn connect_ws_stream(
+    endpoint_url: &str,
+    token: &str,
+    config: &WsConfig,
+    affinity: &super::lb::LbAffinity,
+) -> Result<WsStream, String> {
+    if !config.allowed {
+        return Err("配置了上游代理，WebSocket 直连不可用".to_string());
+    }
+    let mut url = url::Url::parse(endpoint_url)
+        .map_err(|error| format!("WebSocket 端点 URL 非法：{error}"))?;
+    let scheme = url.scheme().to_ascii_lowercase();
+    let secure = match scheme.as_str() {
+        "http" | "ws" => false,
+        "https" | "wss" => true,
+        other => return Err(format!("WebSocket 不支持的 URL scheme：{other}")),
+    };
+    let host = url
+        .host_str()
+        .ok_or_else(|| "WebSocket 端点缺少主机名".to_string())?
+        .to_string();
+    let port = url.port().unwrap_or(if secure { 443 } else { 80 });
+    url.set_query(None);
+    url.set_fragment(None);
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("op", "ws");
+    }
+    let path = url.path().to_string();
+    let query = url.query().unwrap_or("").to_string();
+    let target = if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
+    };
+    let connect_host = host.trim_start_matches('[').trim_end_matches(']');
+    let tcp = connect_tcp(connect_host, port, config.timeout)?;
+    let _ = tcp.set_read_timeout(Some(config.timeout));
+    let _ = tcp.set_write_timeout(Some(config.timeout));
+    let mut stream = if secure {
+        let tls_config = build_tls_config(config)?;
+        let server_name = ServerName::try_from(host.clone())
+            .map_err(|_| format!("WebSocket TLS SNI 主机名非法：{host}"))?;
+        let connection = ClientConnection::new(Arc::new(tls_config), server_name)
+            .map_err(|error| format!("WebSocket TLS 初始化失败：{error}"))?;
+        WsStream::Tls(Box::new(StreamOwned::new(connection, tcp)))
+    } else {
+        WsStream::Plain(tcp)
+    };
+    let key = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes());
+    let host_header = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut extra_headers = String::new();
+    for (name, value) in affinity.header_pairs() {
+        extra_headers.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let request = format!(
+        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nX-DSW-Tunnel-Token: {token}\r\n{extra_headers}\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("WebSocket 握手请求发送失败：{error}"))?;
+    stream
+        .flush()
+        .map_err(|error| format!("WebSocket 握手请求发送失败：{error}"))?;
+    let mut response = Vec::new();
+    let mut byte = [0u8; 1];
+    while response.len() < MAX_HANDSHAKE_BYTES {
+        match stream.read(&mut byte) {
+            Ok(0) => return Err("WebSocket 握手期间连接被关闭".to_string()),
+            Ok(_) => {
+                response.push(byte[0]);
+                if response.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) {
+                    return Err("WebSocket 握手超时".to_string());
+                }
+            }
+            Err(error) => return Err(format!("WebSocket 握手读取失败：{error}")),
+        }
+    }
+    if !response.ends_with(b"\r\n\r\n") {
+        return Err("WebSocket 握手响应头过长或不完整".to_string());
+    }
+    let text = String::from_utf8_lossy(&response);
+    let mut lines = text.split("\r\n");
+    let status = lines.next().unwrap_or("");
+    let header_pairs: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect();
+    affinity.capture_pairs(&header_pairs);
+    if !status.contains(" 101") {
+        return Err(format!("WebSocket Upgrade 被拒绝：{status}"));
+    }
+    let mut accept_header: Option<String> = None;
+    for (name, value) in &header_pairs {
+        if name.eq_ignore_ascii_case("sec-websocket-accept") {
+            accept_header = Some(value.clone());
+        }
+    }
+    let expected = ws_accept(&key);
+    if accept_header.as_deref() != Some(expected.as_str()) {
+        return Err("WebSocket 握手 Sec-WebSocket-Accept 校验失败".to_string());
+    }
+    Ok(stream)
+}
+
 /// 已建立的 WebSocket 隧道会话（线程安全，可跨线程发送/拉取）。
 pub struct WsSession {
     outbound: Mutex<Sender<Vec<u8>>>,
     inbound: Mutex<Receiver<Vec<u8>>>,
+    swap: Mutex<Sender<(WsStream, Sender<()>)>>,
+    swapping: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     pull_stop: AtomicBool,
+    connected_at: Mutex<Instant>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -449,137 +637,98 @@ impl WsSession {
         config: &WsConfig,
         affinity: &super::lb::LbAffinity,
     ) -> Result<Arc<Self>, String> {
-        if !config.allowed {
-            return Err("配置了上游代理，WebSocket 直连不可用".to_string());
-        }
-        let mut url = url::Url::parse(endpoint_url)
-            .map_err(|error| format!("WebSocket 端点 URL 非法：{error}"))?;
-        let scheme = url.scheme().to_ascii_lowercase();
-        let secure = match scheme.as_str() {
-            "http" | "ws" => false,
-            "https" | "wss" => true,
-            other => return Err(format!("WebSocket 不支持的 URL scheme：{other}")),
-        };
-        let host = url
-            .host_str()
-            .ok_or_else(|| "WebSocket 端点缺少主机名".to_string())?
-            .to_string();
-        let port = url.port().unwrap_or(if secure { 443 } else { 80 });
-        url.set_query(None);
-        url.set_fragment(None);
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("op", "ws");
-        }
-        let path = url.path().to_string();
-        let query = url.query().unwrap_or("").to_string();
-        let target = if query.is_empty() {
-            path
-        } else {
-            format!("{path}?{query}")
-        };
-        let connect_host = host.trim_start_matches('[').trim_end_matches(']');
-        let tcp = connect_tcp(connect_host, port, config.timeout)?;
-        let _ = tcp.set_read_timeout(Some(config.timeout));
-        let _ = tcp.set_write_timeout(Some(config.timeout));
-        let mut stream = if secure {
-            let tls_config = build_tls_config(config)?;
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| format!("WebSocket TLS SNI 主机名非法：{host}"))?;
-            let connection = ClientConnection::new(Arc::new(tls_config), server_name)
-                .map_err(|error| format!("WebSocket TLS 初始化失败：{error}"))?;
-            WsStream::Tls(Box::new(StreamOwned::new(connection, tcp)))
-        } else {
-            WsStream::Plain(tcp)
-        };
-        let key = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes());
-        let host_header = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let mut extra_headers = String::new();
-        for (name, value) in affinity.header_pairs() {
-            extra_headers.push_str(&format!("{name}: {value}\r\n"));
-        }
-        let request = format!(
-            "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nX-DSW-Tunnel-Token: {token}\r\n{extra_headers}\r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|error| format!("WebSocket 握手请求发送失败：{error}"))?;
-        stream
-            .flush()
-            .map_err(|error| format!("WebSocket 握手请求发送失败：{error}"))?;
-        let mut response = Vec::new();
-        let mut byte = [0u8; 1];
-        while response.len() < MAX_HANDSHAKE_BYTES {
-            match stream.read(&mut byte) {
-                Ok(0) => return Err("WebSocket 握手期间连接被关闭".to_string()),
-                Ok(_) => {
-                    response.push(byte[0]);
-                    if response.ends_with(b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) {
-                        return Err("WebSocket 握手超时".to_string());
-                    }
-                }
-                Err(error) => return Err(format!("WebSocket 握手读取失败：{error}")),
-            }
-        }
-        if !response.ends_with(b"\r\n\r\n") {
-            return Err("WebSocket 握手响应头过长或不完整".to_string());
-        }
-        let text = String::from_utf8_lossy(&response);
-        let mut lines = text.split("\r\n");
-        let status = lines.next().unwrap_or("");
-        let header_pairs: Vec<(String, String)> = lines
-            .filter_map(|line| line.split_once(':'))
-            .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
-            .collect();
-        affinity.capture_pairs(&header_pairs);
-        if !status.contains(" 101") {
-            return Err(format!("WebSocket Upgrade 被拒绝：{status}"));
-        }
-        let mut accept_header: Option<String> = None;
-        for (name, value) in &header_pairs {
-            if name.eq_ignore_ascii_case("sec-websocket-accept") {
-                accept_header = Some(value.clone());
-            }
-        }
-        let expected = ws_accept(&key);
-        if accept_header.as_deref() != Some(expected.as_str()) {
-            return Err("WebSocket 握手 Sec-WebSocket-Accept 校验失败".to_string());
-        }
+        let stream = connect_ws_stream(endpoint_url, token, config, affinity)?;
         let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
         let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (swap_tx, swap_rx) = mpsc::channel::<(WsStream, Sender<()>)>();
+        let swapping = Arc::new(AtomicBool::new(false));
+        let thread_swapping = Arc::clone(&swapping);
         let stop = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread_closed = Arc::clone(&closed);
-        let join =
-            thread::spawn(move || io_loop(stream, out_rx, in_tx, thread_stop, thread_closed));
+        let join = thread::spawn(move || {
+            io_loop(
+                stream,
+                out_rx,
+                in_tx,
+                swap_rx,
+                thread_swapping,
+                thread_stop,
+                thread_closed,
+            )
+        });
         Ok(Arc::new(Self {
             outbound: Mutex::new(out_tx),
             inbound: Mutex::new(in_rx),
+            swap: Mutex::new(swap_tx),
+            swapping,
             stop,
             closed,
             pull_stop: AtomicBool::new(false),
+            connected_at: Mutex::new(Instant::now()),
             join: Mutex::new(Some(join)),
         }))
+    }
+
+    /// 当前底层 WebSocket 连接年龄（用于主动 Connection Rollover 判定）。
+    pub fn age(&self) -> Duration {
+        self.connected_at
+            .lock()
+            .map(|guard| guard.elapsed())
+            .unwrap_or_default()
+    }
+
+    fn touch_connected_at(&self) {
+        if let Ok(mut guard) = self.connected_at.lock() {
+            *guard = Instant::now();
+        }
+    }
+
+    /// 建立一条新的 WebSocket Upgrade 并无感接管 I/O 循环；逻辑会话与上下行通道保持不变。
+    pub fn rollover(
+        &self,
+        endpoint_url: &str,
+        token: &str,
+        config: &WsConfig,
+        affinity: &super::lb::LbAffinity,
+    ) -> Result<(), String> {
+        if self.is_closed() {
+            return Err("WebSocket 隧道载体已关闭".to_string());
+        }
+        // 握手期间暂停向旧连接排空上行队列，确保新连接接管后再写下一帧。
+        self.swapping.store(true, Ordering::SeqCst);
+        let next = match connect_ws_stream(endpoint_url, token, config, affinity) {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.swapping.store(false, Ordering::SeqCst);
+                self.touch_connected_at();
+                return Err(error);
+            }
+        };
+        let (ack_tx, ack_rx) = mpsc::channel::<()>();
+        {
+            let sender = match self.swap.lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    self.swapping.store(false, Ordering::SeqCst);
+                    return Err("WebSocket 轮换锁异常".to_string());
+                }
+            };
+            if sender.send((next, ack_tx)).is_err() {
+                self.swapping.store(false, Ordering::SeqCst);
+                self.touch_connected_at();
+                return Err("WebSocket I/O 线程已退出".to_string());
+            }
+        }
+        self.touch_connected_at();
+        match ack_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.swapping.store(false, Ordering::SeqCst);
+                Err("WebSocket 连接轮换超时".to_string())
+            }
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -599,25 +748,33 @@ impl WsSession {
             .map_err(|_| "WebSocket 隧道载体已关闭".to_string())
     }
 
-    /// 在 `max_ms` 窗口内接收下行帧；超时返回 `Ok(())`（由调用方继续下一轮读取）。
+    /// 重置拉取停止标记（一次新的 `pull_stream` 开始前调用）。
+    pub fn begin_pull(&self) {
+        self.pull_stop.store(false, Ordering::SeqCst);
+    }
+
+    /// 在 `max_ms` 窗口内接收下行帧；超时或请求停止返回 `Ok(false)`，
+    /// 回调返回 `false` 要求提前结束返回 `Ok(true)`（由调用方决定是否继续）。
     pub fn recv_frames<F: FnMut(Frame) -> bool>(
         &self,
         max_ms: u64,
         mut on_frame: F,
-    ) -> Result<(), String> {
-        self.pull_stop.store(false, Ordering::SeqCst);
+    ) -> Result<bool, String> {
         let deadline = Instant::now() + Duration::from_millis(max_ms.max(1));
         let receiver = self
             .inbound
             .lock()
             .map_err(|_| "WebSocket 接收锁异常".to_string())?;
         loop {
-            if self.pull_stop.load(Ordering::SeqCst) || self.is_closed() {
-                return Ok(());
+            if self.pull_stop.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            if self.is_closed() {
+                return Err("WebSocket 隧道载体已关闭".to_string());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok(());
+                return Ok(false);
             }
             let wait = remaining.min(Duration::from_millis(100));
             match receiver.recv_timeout(wait) {
@@ -627,7 +784,7 @@ impl WsSession {
                         match read_frame(&mut cursor) {
                             Ok(Some(frame)) => {
                                 if !on_frame(frame) {
-                                    return Ok(());
+                                    return Ok(true);
                                 }
                             }
                             Ok(None) => break,

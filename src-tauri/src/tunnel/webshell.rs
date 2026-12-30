@@ -50,6 +50,10 @@ pub const MAX_PULL_WINDOW_MS: u64 = 30_000;
 pub const DEFAULT_PULL_WINDOW_MS: u64 = 15_000;
 /// ShortPoll 降级时每次短轮询的拉取窗口（毫秒）。
 pub const SHORT_POLL_WINDOW_MS: u64 = 300;
+/// 常驻 HTTP 载体主动 Connection Rollover 的默认间隔（毫秒；0 关闭）。
+pub const DEFAULT_ROLLOVER_INTERVAL_MS: u64 = 5_000;
+/// 主动 Rollover 间隔下限（毫秒）。
+pub const MIN_ROLLOVER_INTERVAL_MS: u64 = 200;
 
 const PHP_TUNNEL_TEMPLATE: &str = r##"<?php
 @ini_set('display_errors','0');@error_reporting(0);@set_time_limit(0);
@@ -680,6 +684,10 @@ impl CarrierMetrics {
         }
     }
 
+    fn ws_rollover(&self) {
+        self.rollovers.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> CarrierMetricsSnapshot {
         CarrierMetricsSnapshot {
             requests: self.requests.load(Ordering::Relaxed),
@@ -709,6 +717,8 @@ pub struct CarrierHealth {
     pub ws_closed: Option<bool>,
     pub affinity: super::lb::LbAffinitySnapshot,
     pub metrics: CarrierMetricsSnapshot,
+    /// 当前主动 Rollover 间隔（毫秒；0 表示关闭）。
+    pub rollover_interval_ms: u64,
     pub error: Option<String>,
     pub checked_at: u64,
 }
@@ -735,6 +745,8 @@ pub struct PhpCarrierClient {
     affinity: Arc<super::lb::LbAffinity>,
     /// 请求/拉取窗口/轮换/失败统计。
     metrics: Arc<CarrierMetrics>,
+    /// 主动 Connection Rollover 间隔（毫秒；0 关闭）。
+    rollover_interval_ms: Arc<AtomicU64>,
 }
 
 impl PhpCarrierClient {
@@ -755,6 +767,7 @@ impl PhpCarrierClient {
             pull_stop: Arc::new(AtomicBool::new(false)),
             affinity: Arc::new(super::lb::LbAffinity::new()),
             metrics: Arc::new(CarrierMetrics::default()),
+            rollover_interval_ms: Arc::new(AtomicU64::new(DEFAULT_ROLLOVER_INTERVAL_MS)),
         }
     }
 
@@ -827,6 +840,21 @@ impl PhpCarrierClient {
         self.short_poll.store(enabled, Ordering::SeqCst);
     }
 
+    /// 设置主动 Connection Rollover 间隔（毫秒；0 关闭；非 0 钳制到 200–30000ms）。
+    pub fn set_rollover_interval_ms(&self, ms: u64) {
+        let normalized = if ms == 0 {
+            0
+        } else {
+            ms.clamp(MIN_ROLLOVER_INTERVAL_MS, MAX_PULL_WINDOW_MS)
+        };
+        self.rollover_interval_ms
+            .store(normalized, Ordering::SeqCst);
+    }
+
+    pub fn rollover_interval_ms(&self) -> u64 {
+        self.rollover_interval_ms.load(Ordering::SeqCst)
+    }
+
     /// 当前载体统计快照（请求/失败/拉取窗口/轮换）。
     pub fn carrier_metrics(&self) -> CarrierMetricsSnapshot {
         self.metrics.snapshot()
@@ -864,6 +892,7 @@ impl PhpCarrierClient {
             ws_closed,
             affinity: self.affinity.snapshot(),
             metrics,
+            rollover_interval_ms: self.rollover_interval_ms(),
             error: ping_result.err(),
             checked_at: chrono::Utc::now().timestamp().max(0) as u64,
         }
@@ -1247,7 +1276,38 @@ impl PhpCarrierClient {
         mut on_frame: impl FnMut(Frame) -> bool,
     ) -> Result<(), String> {
         if let Some(session) = self.ws_session() {
-            return session.recv_frames(max_ms.clamp(200, MAX_PULL_WINDOW_MS), &mut on_frame);
+            self.pull_stop.store(false, Ordering::SeqCst);
+            session.begin_pull();
+            let deadline =
+                Instant::now() + Duration::from_millis(max_ms.clamp(200, MAX_PULL_WINDOW_MS));
+            let interval = self.rollover_interval_ms();
+            loop {
+                if self.pull_stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(());
+                }
+                if interval > 0
+                    && session.age() >= Duration::from_millis(interval)
+                    && !session.is_closed()
+                {
+                    match session.rollover(
+                        &self.endpoint_url,
+                        &self.token,
+                        &self.ws_config,
+                        &self.affinity,
+                    ) {
+                        Ok(()) => self.metrics.ws_rollover(),
+                        Err(_) => self.metrics.fail(),
+                    }
+                }
+                let step_ms = (remaining.as_millis() as u64).clamp(1, 200);
+                if session.recv_frames(step_ms, &mut on_frame)? {
+                    return Ok(());
+                }
+            }
         }
         if self.is_short_poll() {
             self.pull_stop.store(false, Ordering::SeqCst);
@@ -1262,14 +1322,35 @@ impl PhpCarrierClient {
                     return Ok(());
                 }
                 let window_ms = (remaining.as_millis() as u64).clamp(200, SHORT_POLL_WINDOW_MS);
-                let stopped = self.pull_http_once(window_ms, &mut on_frame)?;
+                let stopped = self.pull_http_once(window_ms, false, &mut on_frame)?;
                 if stopped || self.pull_stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
             }
         }
         let max_ms = max_ms.clamp(200, MAX_PULL_WINDOW_MS);
-        let _ = self.pull_http_once(max_ms, &mut on_frame)?;
+        let rollover_ms = self.rollover_interval_ms();
+        if self.is_persistent() && rollover_ms > 0 && rollover_ms < max_ms {
+            // 主动 Connection Rollover：在代理最大存活时间之前按 rollover_ms 切分
+            // 底层 pull HTTP 连接，daemon 游标与流状态保持，逻辑流不断开。
+            self.pull_stop.store(false, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(max_ms);
+            loop {
+                if self.pull_stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(());
+                }
+                let window_ms = (remaining.as_millis() as u64).min(rollover_ms);
+                let stopped = self.pull_http_once(window_ms, true, &mut on_frame)?;
+                if stopped || self.pull_stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = self.pull_http_once(max_ms, false, &mut on_frame)?;
         Ok(())
     }
 
@@ -1277,13 +1358,14 @@ impl PhpCarrierClient {
     fn pull_http_once(
         &self,
         max_ms: u64,
+        close_connection: bool,
         on_frame: &mut impl FnMut(Frame) -> bool,
     ) -> Result<bool, String> {
         self.metrics.begin();
         self.metrics.begin_pull_window(self.is_persistent());
         let started = Instant::now();
         let mut cursor = self.cursor.load(Ordering::SeqCst);
-        let response = match self
+        let mut request = self
             .affinity_get(
                 "pull",
                 &[
@@ -1291,9 +1373,12 @@ impl PhpCarrierClient {
                     ("cursor", cursor.to_string()),
                 ],
             )
-            .timeout(Duration::from_millis(max_ms + 10_000))
-            .send()
-        {
+            .timeout(Duration::from_millis(max_ms + 10_000));
+        if close_connection {
+            // 主动 Rollover 的每个 pull 窗口都要求独立 TCP/TLS 连接，禁止连接池复用。
+            request = request.header(reqwest::header::CONNECTION, "close");
+        }
+        let response = match request.send() {
             Ok(response) => response,
             Err(error) => {
                 self.metrics.fail();
@@ -1957,6 +2042,215 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_websocket_proactive_rollover_preserves_active_stream() {
+        if !tool_available("node") {
+            eprintln!("跳过：未检测到 node");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dsw-tunnel-wsr-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "ws-rollover-test-token";
+        let token_hash = crate::policy::sha256_hex(token);
+        let payload = crate::tunnel::endpoints::build_payload(TunnelRuntime::Node, &token_hash)
+            .expect("构建 Node 端点载荷");
+        let script = dir.join("tunnel.js");
+        std::fs::write(&script, payload).unwrap();
+        let port = free_port();
+        let mut child = std::process::Command::new("node")
+            .arg(&script)
+            .arg(port.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动 Node 独立隧道服务");
+        assert!(
+            crate::protocol::wait_http_ready(port, 10_000),
+            "Node 独立隧道服务未就绪"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = listener.local_addr().unwrap().port();
+        let target = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::Read;
+                let mut input = Vec::new();
+                let _ = stream.read_to_end(&mut input);
+                thread::sleep(Duration::from_millis(700));
+                let mut reply = b"WSD:".to_vec();
+                reply.extend_from_slice(&input);
+                let _ = stream.write_all(&reply);
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(
+            format!("http://127.0.0.1:{port}/shell.js"),
+            token,
+            &settings,
+        );
+        let probe = client.probe().expect("探测 Node WebSocket 载体");
+        assert!(probe.upgrade_supported);
+        let decision = crate::tunnel::carrier::select_carrier(&probe);
+        assert_eq!(decision.mode, CarrierMode::FullDuplex);
+        client
+            .enable_full_duplex()
+            .expect("建立 WebSocket 全双工会话");
+        client.set_rollover_interval_ms(200);
+        let reply = client
+            .transact(
+                &format!("127.0.0.1:{target_port}"),
+                b"rollover through active stream",
+                5000,
+            )
+            .expect("主动 Rollover 期间逻辑流不中断");
+        assert_eq!(reply, b"WSD:rollover through active stream");
+        let health = client.health_check();
+        assert!(health.healthy, "Rollover 后健康检查应通过：{health:?}");
+        assert_eq!(health.rollover_interval_ms, 200);
+        assert_eq!(health.ws_closed, Some(false));
+        assert!(
+            health.metrics.rollovers >= 1,
+            "应至少完成一次主动 WebSocket Rollover：{health:?}"
+        );
+        client.destroy();
+        let _ = target.join();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_http_proactive_rollover_opens_fresh_tcp_connections() {
+        if !php_available() || !tool_available("python3") {
+            eprintln!("跳过：需要 php 与 python3");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-hroll-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let server = PhpServer::start(dir.clone());
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", server.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 PHP 载体");
+        assert!(deployed.persistent && deployed.client.is_persistent());
+
+        let counter = dir.join("connections.txt");
+        let proxy_port = free_port();
+        let script = r#"
+import socket, sys, threading
+lp, up, cf = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+lock = threading.Lock()
+def bump():
+    with lock:
+        try:
+            n = int(open(cf).read().strip() or "0")
+        except Exception:
+            n = 0
+        open(cf, "w").write(str(n + 1))
+def relay(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except Exception:
+        pass
+    try:
+        dst.shutdown(socket.SHUT_WR)
+    except Exception:
+        pass
+def handle(c):
+    bump()
+    try:
+        u = socket.create_connection(("127.0.0.1", up), timeout=10)
+    except Exception:
+        c.close()
+        return
+    threading.Thread(target=relay, args=(c, u), daemon=True).start()
+    relay(u, c)
+    try:
+        c.close()
+    except Exception:
+        pass
+    try:
+        u.close()
+    except Exception:
+        pass
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", lp))
+s.listen(128)
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+"#;
+        let mut proxy = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(proxy_port.to_string())
+            .arg(server.port.to_string())
+            .arg(&counter)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动连接计数代理");
+        assert!(
+            crate::protocol::wait_tcp_ready(proxy_port, 5000),
+            "连接计数代理未就绪"
+        );
+        let path = url::Url::parse(&deployed.endpoint_url)
+            .unwrap()
+            .path()
+            .to_string();
+        let mut client = deployed.client.clone();
+        client.endpoint_url = format!("http://127.0.0.1:{proxy_port}{path}");
+        client.set_rollover_interval_ms(200);
+        thread::sleep(Duration::from_millis(120));
+        let before: u64 = std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        client
+            .pull_stream(950, |_| true)
+            .expect("主动 Rollover 拉取窗口应正常结束");
+        thread::sleep(Duration::from_millis(120));
+        let after: u64 = std::fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        assert!(
+            after.saturating_sub(before) >= 4,
+            "每个主动 Rollover 窗口应建立独立 TCP 连接（before={before}, after={after}）"
+        );
+        let health = client.health_check();
+        assert!(health.healthy, "健康检查应通过：{health:?}");
+        assert_eq!(health.rollover_interval_ms, 200);
+        assert!(
+            health.metrics.rollovers >= 3,
+            "轮换计数应反映主动窗口切分：{health:?}"
+        );
+        client.destroy();
+        let _ = proxy.kill();
+        let _ = proxy.wait();
+        let _ = server;
     }
 
     #[test]

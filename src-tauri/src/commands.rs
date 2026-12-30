@@ -4481,7 +4481,12 @@ fn open_tunnel_with_carrier_sync(
                 )
             })();
             match deployed {
-                Ok(carrier) => Some(carrier),
+                Ok(carrier) => {
+                    if let Some(ms) = request.carrier_rollover_ms {
+                        carrier.client.set_rollover_interval_ms(ms);
+                    }
+                    Some(carrier)
+                }
                 Err(error) => {
                     let _ = session.close(state);
                     return Err(format!("隧道载体部署失败，已关闭隧道：{error}"));

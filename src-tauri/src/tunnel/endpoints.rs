@@ -1571,43 +1571,32 @@ function parseWsClientFrames(state, chunk) {
   return out;
 }
 
-function handleWsUpgrade(req, socket, head) {
-  const url = new URL(req.url || "/", "http://localhost");
-  if (url.searchParams.get("op") !== "ws") { socket.destroy(); return; }
-  const token = req.headers["x-dsw-tunnel-token"] || "";
-  if (!authOk(String(token))) {
-    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 9\r\n\r\nAUTH_FAIL");
-    socket.destroy();
-    return;
-  }
-  const key = req.headers["sec-websocket-key"];
-  if (!key) {
-    socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-    socket.destroy();
-    return;
-  }
-  const accept = crypto.createHash("sha1")
-    .update(String(key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-    .digest("base64");
-  socket.setNoDelay(true);
-  socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
-  const state = {
-    buf: Buffer.from(head || []),
-    frag: Buffer.alloc(0),
-    fragActive: false,
-    error: null,
-    closed: false,
-    inbuf: Buffer.alloc(0),
-  };
-  const streams = new Map();
-  const wsWriteFrame = (opcode, payload) => {
-    if (state.closed) return;
-    try { socket.write(wsFrame(opcode, payload)); } catch (e) {}
-  };
-  const emit = (tid, typ, sid, seq, payload) => {
-    if (state.closed) return;
-    wsWriteFrame(0x2, enc(tid, typ, sid, seq, payload));
-  };
+const WS_SESSIONS = new Map();
+const WS_DETACH_GRACE_MS = 60000;
+
+class WsTunnelSession {
+  constructor(token) {
+    this.token = token;
+    this.sock = null;
+    this.streams = new Map();
+    this.inbuf = Buffer.alloc(0);
+    this.buf = Buffer.alloc(0);
+    this.frag = Buffer.alloc(0);
+    this.fragActive = false;
+    this.error = null;
+    this.wsClosed = false;
+    this.permanentlyClosed = false;
+    this.detachTimer = null;
+    const streams = this.streams;
+    const wsWriteFrame = (opcode, payload) => {
+      const sock = this.sock;
+      if (!sock || this.wsClosed) return;
+      try { sock.write(wsFrame(opcode, payload)); } catch (e) {}
+    };
+    const emit = (tid, typ, sid, seq, payload) => {
+      if (!this.sock || this.wsClosed) return;
+      wsWriteFrame(0x2, enc(tid, typ, sid, seq, payload));
+    };
   const streamFail = (st) => {
     if (st.failed) return;
     st.failed = true;
@@ -1744,24 +1733,15 @@ function handleWsUpgrade(req, socket, head) {
       streams.delete(f.sid);
     }
   };
-  const cleanup = () => {
-    if (state.closed) return;
-    state.closed = true;
-    for (const st of streams.values()) {
-      st.failed = true;
-      try { st.sock.destroy(); } catch (e) {}
-    }
-    streams.clear();
-  };
-  const processSocketData = (chunk) => {
-    if (state.error || state.closed) return;
-    const messages = parseWsClientFrames(state, chunk);
+      this.processSocketData = (socket, chunk) => {
+    if (this.error || this.wsClosed) return;
+    const messages = parseWsClientFrames(this, chunk);
     for (const message of messages) {
       if (message.opcode === 0x8) {
         wsWriteFrame(0x8, Buffer.alloc(0));
-        state.closed = true;
+        this.wsClosed = true;
         try { socket.end(); } catch (e) {}
-        cleanup();
+        this.cleanup();
         return;
       }
       if (message.opcode === 0x9) {
@@ -1769,23 +1749,91 @@ function handleWsUpgrade(req, socket, head) {
         continue;
       }
       if (message.opcode === 0x2) {
-        const parsed = parseFrames(Buffer.concat([state.inbuf, message.payload]));
-        state.inbuf = parsed.rest;
+        const parsed = parseFrames(Buffer.concat([this.inbuf, message.payload]));
+        this.inbuf = parsed.rest;
         for (const frame of parsed.frames) processFrame(frame);
       }
     }
-    if (state.error) {
+    if (this.error) {
       wsWriteFrame(0x8, Buffer.from([0x03, 0xe8]));
+      this.wsClosed = true;
       try { socket.end(); } catch (e) {}
-      cleanup();
+      this.cleanup();
     }
   };
-  socket.on("data", (chunk) => processSocketData(chunk));
-  socket.on("error", cleanup);
-  socket.on("close", cleanup);
-  if (state.buf.length > 0) processSocketData(Buffer.alloc(0));
+  }
+  attach(socket, head) {
+    if (this.detachTimer) { clearTimeout(this.detachTimer); this.detachTimer = null; }
+    const previous = this.sock;
+    this.buf = Buffer.from(head || []);
+    this.frag = Buffer.alloc(0);
+    this.fragActive = false;
+    this.error = null;
+    this.wsClosed = false;
+    this.sock = socket;
+    socket.setNoDelay(true);
+    socket.on("data", (chunk) => this.processSocketData(socket, chunk));
+    socket.on("error", () => this.detach(socket));
+    socket.on("close", () => this.detach(socket));
+    if (previous && previous !== socket) {
+      const oldSock = previous;
+      setTimeout(() => { try { oldSock.destroy(); } catch (e) {} }, 2000);
+    }
+    if (this.buf.length > 0) this.processSocketData(socket, Buffer.alloc(0));
+  }
+  detach(socket) {
+    if (this.sock !== socket) return;
+    this.sock = null;
+    if (this.detachTimer) clearTimeout(this.detachTimer);
+    this.detachTimer = setTimeout(() => {
+      if (!this.sock) this.cleanup();
+    }, WS_DETACH_GRACE_MS);
+    if (this.detachTimer.unref) this.detachTimer.unref();
+  }
+  cleanup() {
+    if (this.permanentlyClosed) return;
+    this.permanentlyClosed = true;
+    this.wsClosed = true;
+    if (this.detachTimer) { clearTimeout(this.detachTimer); this.detachTimer = null; }
+    for (const st of this.streams.values()) {
+      st.failed = true;
+      try { st.sock.destroy(); } catch (e) {}
+    }
+    this.streams.clear();
+    const sock = this.sock;
+    this.sock = null;
+    if (sock) { try { sock.destroy(); } catch (e) {} }
+    if (WS_SESSIONS.get(this.token) === this) WS_SESSIONS.delete(this.token);
+  }
 }
 
+function handleWsUpgrade(req, socket, head) {
+  const url = new URL(req.url || "/", "http://localhost");
+  if (url.searchParams.get("op") !== "ws") { socket.destroy(); return; }
+  const token = String(req.headers["x-dsw-tunnel-token"] || "");
+  if (!authOk(token)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 9\r\n\r\nAUTH_FAIL");
+    socket.destroy();
+    return;
+  }
+  const key = req.headers["sec-websocket-key"];
+  if (!key) {
+    socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  const accept = crypto.createHash("sha1")
+    .update(String(key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    .digest("base64");
+  socket.setNoDelay(true);
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  let session = WS_SESSIONS.get(token);
+  if (!session || session.permanentlyClosed) {
+    session = new WsTunnelSession(token);
+    WS_SESSIONS.set(token, session);
+  }
+  session.attach(socket, head);
+}
 async function handle(method, params, token, readBody, out, wsAvailable) {
   if (!authOk(token)) {
     out.start("text/plain", "403 Forbidden");
@@ -1850,6 +1898,9 @@ async function handle(method, params, token, readBody, out, wsAvailable) {
     return;
   }
   if (op === "destroy") {
+    for (const sess of Array.from(WS_SESSIONS.values())) {
+      try { sess.cleanup(); } catch (e) {}
+    }
     for (const p of [QUEUE, STOP]) { try { fs.rmSync(p, { force: true }); } catch (e) {} }
     try { fs.rmdirSync(LOCK); } catch (e) {}
     sendJson(out, { ok: true });

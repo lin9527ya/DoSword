@@ -110,6 +110,9 @@ pub struct TunnelOpenRequest {
     /// 远端 PHP 隧道端点写入目录（缺省取会话探测到的 current_dir）。
     #[serde(default)]
     pub remote_dir: Option<String>,
+    /// 常驻 HTTP 载体主动 Connection Rollover 间隔（毫秒；0 关闭；省略用默认 5000ms）。
+    #[serde(default)]
+    pub carrier_rollover_ms: Option<u64>,
 }
 
 /// 令牌桶带宽限速（每次 `try_take` 传入当前时刻，便于测试确定性）。
@@ -654,6 +657,7 @@ mod tests {
                 max_bandwidth_bytes_per_sec: None,
                 session_id: None,
                 remote_dir: None,
+                carrier_rollover_ms: None,
             },
         )
         .err()
@@ -672,6 +676,7 @@ mod tests {
             max_bandwidth_bytes_per_sec: None,
             session_id: None,
             remote_dir: None,
+            carrier_rollover_ms: None,
         };
         let mut session = open_tunnel(&state, &request).expect("打开隧道");
         assert_eq!(session.limits.ttl_secs, 60);
@@ -778,6 +783,7 @@ mod tests {
                 max_bandwidth_bytes_per_sec: Some(0),
                 session_id: None,
                 remote_dir: None,
+                carrier_rollover_ms: None,
             },
         )
         .unwrap();
@@ -860,6 +866,7 @@ mod tests {
             max_bandwidth_bytes_per_sec: None,
             session_id: None,
             remote_dir: None,
+            carrier_rollover_ms: None,
         };
         let opened = registry_open(&state, &request).expect("登记隧道");
         let listed = registry_list(&state).unwrap();

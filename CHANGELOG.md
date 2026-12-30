@@ -7,6 +7,48 @@
 
 ## [未发布]
 
+### 新增（P5 主动 Connection Rollover，2026-12-30）
+
+- **常驻 HTTP 载体主动轮换**（`tunnel/webshell.rs` + `tunnel/mod.rs` + `commands.rs` + `src/api.ts`）：
+  - 新增 `DEFAULT_ROLLOVER_INTERVAL_MS=5000`、`MIN_ROLLOVER_INTERVAL_MS=200` 与
+    `PhpCarrierClient::{set_rollover_interval_ms, rollover_interval_ms}`：0 关闭，
+    非 0 钳制到 200ms–30000ms；`CarrierHealth` 新增 `rollover_interval_ms` 并在
+    `tunnel_carrier_health` 返回；前端 `CarrierHealth` 同步 `rolloverIntervalMs`；
+  - `TunnelOpenRequest` 新增 `carrier_rollover_ms`（TS `carrierRolloverMs`），
+    `tunnel_open` 部署载体后应用该间隔；
+  - `pull_stream` 对常驻 DualChannel 模式按 `rollover_interval_ms` 切分
+    `pull_http_once` 窗口，每个窗口带 `Connection: close` 强制建立独立 TCP/TLS
+    连接；PHP daemon outbox 绝对游标与目标 socket 保持不变，单条逻辑流跨多次底层
+    连接切换不中断，成功窗口计入 `metrics.rollovers`；`rollover_interval_ms >= max_ms`
+    时不做额外切分。
+- **WebSocket FullDuplex 主动轮换**（`tunnel/ws.rs` + `tunnel/endpoints.rs` + `webshell.rs`）：
+  - `WsSession` 新增 `age()` 与 `rollover()`：发起新的 `?op=ws` Upgrade 握手，I/O
+    线程通过 swap 通道切换底层流；`swapping` 标志在握手期间暂停向旧连接排空上行
+    队列，切换前短暂排空旧连接已到达帧，上下行 mpsc 通道保持不变；
+    `recv_frames` 返回回调是否请求停止，`begin_pull` 显式重置停止标记；
+  - `PhpCarrierClient::pull_stream` 的 WS 分支按 200ms 片段循环检查轮换时机，
+    轮换失败保留旧连接并计入失败，成功计入 `rollovers`；
+  - Node 端点新增 `WsTunnelSession` / `WS_SESSIONS` 会话表：按 token 跨 Upgrade
+    保留流表与隧道帧解析缓冲，新 socket 接管后延迟关闭旧 socket；异常断线保留
+    60s 等待重连，`destroy` 清理全部 WS 会话与流。
+- **测试**：
+  - 新增 `webshell::tests::persistent_http_proactive_rollover_opens_fresh_tcp_connections`
+    （真实 PHP 常驻载体 + TCP 连接计数代理验证每个 200ms 窗口新建独立连接，950ms
+    拉取观测到 ≥4 条新连接、`rollovers >= 3`）；
+  - 新增 `webshell::tests::node_websocket_proactive_rollover_preserves_active_stream`
+    （Node 独立 WS 端点 + 700ms 延迟回显目标，200ms 轮换下活动流完整返回且
+    `rollovers >= 1`、`wsClosed=false`）；
+  - 新增 `socks5::tests::proactive_carrier_rollover_preserves_socks_stream`
+    （真实 PHP daemon + 本地 SOCKS5，静默 900ms 跨多次底层轮换后同一逻辑连接继续
+    收发，`pullWindows >= 3`、`rollovers >= 2`）；
+  - 后端 `dosword` 单测 341 项通过，前端 76 项通过，IPC 契约 117 前端调用 / 134 后端命令。
+- **边界**：常驻 HTTP 主动 Rollover 仅 PHP daemon（DualChannel）生效，非 PHP 端点无常驻
+  状态仍按每 pull 窗口重建；ShortPoll 已有 300ms 短轮询不额外切分；WebSocket 主动轮换
+  仅 Node 独立端点提供服务端会话恢复，`wss://` 已接入 rustls 但测试仅覆盖 `ws://`；
+  WS 切换在消息边界排空旧连接已到达帧，不提供跨连接 TCP 级重传，HTTP 常驻模式由 daemon
+  outbox 游标重放保证不丢不重。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 载体健康检查与 Rollover 统计，2026-12-30）
 
 - **载体统计与健康检查**（`tunnel/webshell.rs` + `commands.rs` + `src/api.ts`）：

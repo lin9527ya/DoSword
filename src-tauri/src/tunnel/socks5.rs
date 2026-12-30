@@ -5665,4 +5665,60 @@ mod tests {
         };
         assert!(error.contains("authBackoffMaxMs"), "{error}");
     }
+
+    #[test]
+    fn proactive_carrier_rollover_preserves_socks_stream() {
+        let Some((_server, deployed)) = deploy_socks_test_carrier("rollover") else {
+            return;
+        };
+        deployed.client.set_rollover_interval_ms(200);
+        assert_eq!(deployed.client.rollover_interval_ms(), 200);
+        let echo = StreamEcho::start();
+        let socks = Socks5TunnelServer::start(
+            "tun_socks_rollover".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 3000,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                ..Socks5Options::default()
+            },
+        )
+        .expect("启动带主动 Rollover 的 SOCKS5");
+        let mut stream = TcpStream::connect(("127.0.0.1", socks.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        crate::proxy_chain::socks5_greet(&mut stream, None).unwrap();
+        crate::proxy_chain::socks5_connect(&mut stream, "127.0.0.1", echo.port()).unwrap();
+        stream.write_all(b"before-rollover").unwrap();
+        let mut echoed = [0u8; 15];
+        stream.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"before-rollover");
+
+        // 静默 900ms：底层 pull HTTP 连接应已主动轮换多次（200ms/次），
+        // 但同一本地 SOCKS 逻辑流与会话保持不断开。
+        thread::sleep(Duration::from_millis(900));
+        stream.write_all(b"after-rollover").unwrap();
+        let mut echoed2 = [0u8; 14];
+        stream.read_exact(&mut echoed2).unwrap();
+        assert_eq!(&echoed2, b"after-rollover");
+
+        let health = deployed.client.health_check();
+        assert!(health.healthy, "健康检查应通过：{health:?}");
+        assert_eq!(health.rollover_interval_ms, 200);
+        assert!(
+            health.metrics.pull_windows >= 3,
+            "应发生多次 pull 窗口切换：{health:?}"
+        );
+        assert!(
+            health.metrics.rollovers >= 2,
+            "主动轮换应计入 rollovers：{health:?}"
+        );
+        socks.stop();
+        deployed.client.destroy();
+    }
 }
