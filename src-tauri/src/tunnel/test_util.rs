@@ -161,6 +161,47 @@ impl Drop for StreamEcho {
     }
 }
 
+/// UDP 回显目标：把收到的每个数据报原样发回来源。
+pub(crate) struct UdpEcho {
+    port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+impl UdpEcho {
+    pub(crate) fn start() -> Self {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("绑定 UDP 回显端口");
+        let port = socket.local_addr().unwrap().port();
+        socket.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            while !stop_thread.load(Ordering::Relaxed) {
+                match socket.recv_from(&mut buf) {
+                    Ok((count, source)) => {
+                        let _ = socket.send_to(&buf[..count], source);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { port, stop }
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for UdpEcho {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// 测试用最小协议：仅实现 write_file / delete_path 到本地目录。
 pub(crate) struct FileOnlyProtocol;
 

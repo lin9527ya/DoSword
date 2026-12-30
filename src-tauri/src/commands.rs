@@ -4524,6 +4524,7 @@ pub async fn tunnel_close(
 
 /// 启动绑定到某条隧道的本地 SOCKS5 入口（仅回环地址）。
 /// 目标先经确定性拦截（云元数据 / 链路本地）与可选 CIDR 白/黑名单，再建立逻辑流。
+#[allow(clippy::too_many_arguments)] // Tauri IPC 参数是扁平命名参数，无法收进结构体
 #[tauri::command]
 pub async fn tunnel_socks_start(
     tunnel_id: String,
@@ -4531,6 +4532,8 @@ pub async fn tunnel_socks_start(
     window_ms: Option<u64>,
     allowed_cidrs: Option<Vec<String>>,
     denied_cidrs: Option<Vec<String>>,
+    username: Option<String>,
+    password: Option<String>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     blocking(app, move |state| {
@@ -4539,6 +4542,8 @@ pub async fn tunnel_socks_start(
             window_ms: window_ms.unwrap_or(crate::tunnel::webshell::DEFAULT_PULL_WINDOW_MS),
             allowed_cidrs: allowed_cidrs.unwrap_or_default(),
             denied_cidrs: denied_cidrs.unwrap_or_default(),
+            username,
+            password,
         };
         let gate = policy::GateRequest::new(
             "tunnel.socks_start",

@@ -17,7 +17,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -45,6 +47,9 @@ pub struct Socks5Options {
     pub allowed_cidrs: Vec<String>,
     /// 可选 CIDR 黑名单。
     pub denied_cidrs: Vec<String>,
+    /// 可选 SOCKS5 用户名密码认证（RFC 1929）；两者必须同时提供或同时省略。
+    pub username: Option<String>,
+    pub password: Option<String>,
 }
 
 impl Default for Socks5Options {
@@ -54,6 +59,8 @@ impl Default for Socks5Options {
             window_ms: super::webshell::DEFAULT_PULL_WINDOW_MS,
             allowed_cidrs: Vec::new(),
             denied_cidrs: Vec::new(),
+            username: None,
+            password: None,
         }
     }
 }
@@ -183,6 +190,9 @@ struct ConnectionContext {
     inner: Arc<Mutex<PumpInner>>,
     stop: Arc<AtomicBool>,
     guard: TargetGuard,
+    credentials: Option<(String, String)>,
+    /// 常驻 PHP daemon 可用时才开启 UDP ASSOCIATE（UDP 伪流由 daemon 实现）。
+    udp_enabled: bool,
 }
 
 /// 本地 SOCKS5 监听器（每条隧道一个）。`Drop` 时停止监听并通知载体退出。
@@ -211,8 +221,25 @@ impl Socks5TunnelServer {
             );
         }
         let guard = TargetGuard::new(&options.allowed_cidrs, &options.denied_cidrs)?;
+        let credentials = match (options.username.as_deref(), options.password.as_deref()) {
+            (None, None) => None,
+            (Some(username), Some(password)) => {
+                if username.is_empty()
+                    || password.is_empty()
+                    || username.len() > 255
+                    || password.len() > 255
+                {
+                    return Err("SOCKS5 用户名/密码不能为空且各自不得超过 255 字节".to_string());
+                }
+                Some((username.to_string(), password.to_string()))
+            }
+            _ => {
+                return Err("SOCKS5 认证需同时提供 username 与 password".to_string());
+            }
+        };
         // 优先确保常驻 PHP 端点在线（跨 pull 窗口保持目标 socket）；失败则回落旧版。
         let _ = client.ensure_persistent();
+        let udp_enabled = client.is_persistent();
         // 启动前先确认载体端点可达且鉴权有效，避免把本地监听器挂到死隧道上。
         client
             .ping()
@@ -246,6 +273,8 @@ impl Socks5TunnelServer {
             inner,
             stop: Arc::clone(&stop),
             guard,
+            credentials,
+            udp_enabled,
         });
         let accept_stop = Arc::clone(&stop);
         thread::spawn(move || accept_loop(listener, ctx, accept_stop));
@@ -569,16 +598,172 @@ fn wait_for_open(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocksCommandKind {
+    Connect,
+    UdpAssociate,
+}
+
+struct SocksRequest {
+    kind: SocksCommandKind,
+    host: String,
+    port: u16,
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn read_addr_tail(stream: &mut TcpStream, atyp: u8) -> Result<(String, u16), String> {
+    let host = match atyp {
+        0x01 => {
+            let mut bytes = [0u8; 4];
+            stream
+                .read_exact(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            Ipv4Addr::from(bytes).to_string()
+        }
+        0x04 => {
+            let mut bytes = [0u8; 16];
+            stream
+                .read_exact(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            Ipv6Addr::from(bytes).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .map_err(|error| error.to_string())?;
+            if len[0] == 0 {
+                return Err("目标域名为空".to_string());
+            }
+            let mut bytes = vec![0u8; len[0] as usize];
+            stream
+                .read_exact(&mut bytes)
+                .map_err(|error| error.to_string())?;
+            String::from_utf8(bytes).map_err(|_| "目标域名不是合法 UTF-8".to_string())?
+        }
+        other => {
+            let _ = send_socks_reply(stream, 0x08);
+            return Err(format!("未知地址类型：0x{other:02x}"));
+        }
+    };
+    let mut port = [0u8; 2];
+    stream
+        .read_exact(&mut port)
+        .map_err(|error| error.to_string())?;
+    Ok((host, u16::from_be_bytes(port)))
+}
+
+/// SOCKS5 服务端握手（RFC 1928 + 可选 RFC 1929 用户名密码认证）。
+fn server_socks5_handshake(
+    stream: &mut TcpStream,
+    credentials: Option<&(String, String)>,
+) -> Result<SocksRequest, String> {
+    let mut greeting = [0u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .map_err(|error| format!("读取 SOCKS5 握手失败：{error}"))?;
+    if greeting[0] != 0x05 {
+        return Err("非 SOCKS5 客户端".to_string());
+    }
+    let mut methods = vec![0u8; greeting[1] as usize];
+    stream
+        .read_exact(&mut methods)
+        .map_err(|error| error.to_string())?;
+    if let Some((username, password)) = credentials {
+        if !methods.contains(&0x02) {
+            let _ = stream.write_all(&[0x05, 0xff]);
+            return Err("客户端未提供用户名密码认证方式".to_string());
+        }
+        stream
+            .write_all(&[0x05, 0x02])
+            .map_err(|error| error.to_string())?;
+        // RFC 1929 子协商：VER(1) ULEN UNAME PLEN PASSWD
+        let mut auth_head = [0u8; 2];
+        stream
+            .read_exact(&mut auth_head)
+            .map_err(|error| error.to_string())?;
+        if auth_head[0] != 0x01 {
+            let _ = stream.write_all(&[0x01, 0x01]);
+            return Err("用户名密码认证版本错误".to_string());
+        }
+        let mut uname = vec![0u8; auth_head[1] as usize];
+        stream
+            .read_exact(&mut uname)
+            .map_err(|error| error.to_string())?;
+        let mut plen = [0u8; 1];
+        stream
+            .read_exact(&mut plen)
+            .map_err(|error| error.to_string())?;
+        let mut passwd = vec![0u8; plen[0] as usize];
+        stream
+            .read_exact(&mut passwd)
+            .map_err(|error| error.to_string())?;
+        let ok = constant_time_eq(&uname, username.as_bytes())
+            && constant_time_eq(&passwd, password.as_bytes());
+        if !ok {
+            let _ = stream.write_all(&[0x01, 0x01]);
+            return Err("用户名或密码错误".to_string());
+        }
+        stream
+            .write_all(&[0x01, 0x00])
+            .map_err(|error| error.to_string())?;
+    } else {
+        if !methods.contains(&0x00) {
+            let _ = stream.write_all(&[0x05, 0xff]);
+            return Err("客户端不支持免认证".to_string());
+        }
+        stream
+            .write_all(&[0x05, 0x00])
+            .map_err(|error| error.to_string())?;
+    }
+
+    let mut request = [0u8; 4];
+    stream
+        .read_exact(&mut request)
+        .map_err(|error| format!("读取 SOCKS5 请求失败：{error}"))?;
+    if request[0] != 0x05 || request[2] != 0x00 {
+        return Err("SOCKS5 请求格式错误".to_string());
+    }
+    let kind = match request[1] {
+        0x01 => SocksCommandKind::Connect,
+        0x03 => SocksCommandKind::UdpAssociate,
+        other => {
+            let _ = send_socks_reply(stream, 0x07);
+            return Err(format!("不支持的 SOCKS5 命令：0x{other:02x}"));
+        }
+    };
+    let (host, port) = read_addr_tail(stream, request[3])?;
+    Ok(SocksRequest { kind, host, port })
+}
+
 fn handle_client(mut client: TcpStream, ctx: Arc<ConnectionContext>) {
     let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
-    let (host, port) = match crate::proxy_chain::server_handshake(&mut client) {
-        Ok((host, port)) => (host, port),
-        Err(_) => {
-            let _ = send_socks_reply(&mut client, 0x01);
-            return;
-        }
+    let request = match server_socks5_handshake(&mut client, ctx.credentials.as_ref()) {
+        Ok(request) => request,
+        Err(_) => return,
     };
+    match request.kind {
+        SocksCommandKind::Connect => {
+            handle_connect(client, ctx, request.host, request.port);
+        }
+        SocksCommandKind::UdpAssociate => {
+            handle_udp_associate(client, ctx);
+        }
+    }
+}
+
+fn handle_connect(mut client: TcpStream, ctx: Arc<ConnectionContext>, host: String, port: u16) {
     if port == 0 || ctx.guard.check(&host).is_err() {
         let _ = send_socks_reply(&mut client, 0x02);
         return;
@@ -740,6 +925,271 @@ fn handle_client(mut client: TcpStream, ctx: Arc<ConnectionContext>) {
     let _ = client.shutdown(Shutdown::Both);
 }
 
+struct UdpTargetState {
+    stream_id: u32,
+    generation: u64,
+    rx: mpsc::Receiver<PumpEvent>,
+    opened: bool,
+    pending_out: Vec<u8>,
+    pending_offset: usize,
+    recv_buf: Vec<u8>,
+    host: String,
+    port: u16,
+}
+
+fn parse_udp_datagram(buf: &[u8]) -> Option<(String, u16, Vec<u8>)> {
+    if buf.len() < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+        return None;
+    }
+    let mut index = 4usize;
+    let host = match buf[3] {
+        0x01 => {
+            if buf.len() < index + 4 {
+                return None;
+            }
+            let mut bytes = [0u8; 4];
+            bytes.copy_from_slice(&buf[index..index + 4]);
+            index += 4;
+            Ipv4Addr::from(bytes).to_string()
+        }
+        0x04 => {
+            if buf.len() < index + 16 {
+                return None;
+            }
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&buf[index..index + 16]);
+            index += 16;
+            Ipv6Addr::from(bytes).to_string()
+        }
+        0x03 => {
+            if buf.len() < index + 1 {
+                return None;
+            }
+            let length = buf[index] as usize;
+            index += 1;
+            if length == 0 || buf.len() < index + length {
+                return None;
+            }
+            let host = std::str::from_utf8(&buf[index..index + length])
+                .ok()?
+                .to_string();
+            index += length;
+            host
+        }
+        _ => return None,
+    };
+    if buf.len() < index + 2 {
+        return None;
+    }
+    let port = u16::from_be_bytes([buf[index], buf[index + 1]]);
+    index += 2;
+    Some((host, port, buf[index..].to_vec()))
+}
+
+fn encode_udp_response(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8, 0u8, 0u8];
+    if let Ok(ipv4) = host.parse::<Ipv4Addr>() {
+        out.push(0x01);
+        out.extend_from_slice(&ipv4.octets());
+    } else if let Ok(ipv6) = host.parse::<Ipv6Addr>() {
+        out.push(0x04);
+        out.extend_from_slice(&ipv6.octets());
+    } else {
+        out.push(0x03);
+        let bytes = host.as_bytes();
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
+    }
+    out.extend_from_slice(&port.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn handle_udp_associate(mut control: TcpStream, ctx: Arc<ConnectionContext>) {
+    if !ctx.udp_enabled {
+        let _ = send_socks_reply(&mut control, 0x07);
+        return;
+    }
+    let udp = match UdpSocket::bind(("127.0.0.1", 0)) {
+        Ok(socket) => socket,
+        Err(_) => {
+            let _ = send_socks_reply(&mut control, 0x01);
+            return;
+        }
+    };
+    let _ = udp.set_nonblocking(true);
+    let relay_port = match udp.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(_) => {
+            let _ = send_socks_reply(&mut control, 0x01);
+            return;
+        }
+    };
+    let mut reply = [0u8; 10];
+    reply[..2].copy_from_slice(&[0x05, 0x00]);
+    reply[3] = 0x01;
+    reply[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    reply[8..10].copy_from_slice(&relay_port.to_be_bytes());
+    if control.write_all(&reply).is_err() {
+        return;
+    }
+    let _ = control.set_read_timeout(Some(LOCAL_READ_POLL));
+
+    let mut client_addr: Option<SocketAddr> = None;
+    let mut streams: HashMap<String, UdpTargetState> = HashMap::new();
+    let mut buf = vec![0u8; 65536];
+
+    loop {
+        if ctx.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut control_buf = [0u8; 256];
+        match control.read(&mut control_buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+        // 接收客户端 UDP 数据报并编码进对应目标的伪流
+        loop {
+            match udp.recv_from(&mut buf) {
+                Ok((count, source)) => {
+                    if let Some(expected) = client_addr {
+                        if expected != source {
+                            continue;
+                        }
+                    } else {
+                        client_addr = Some(source);
+                    }
+                    let Some((host, port, payload)) = parse_udp_datagram(&buf[..count]) else {
+                        continue;
+                    };
+                    if port == 0 || ctx.guard.check(&host).is_err() {
+                        continue;
+                    }
+                    let target = target_address(&host, port);
+                    if !streams.contains_key(&target) {
+                        match open_pump_stream(&ctx.inner, &format!("udp:{target}")) {
+                            Ok((stream_id, generation, rx)) => {
+                                streams.insert(
+                                    target.clone(),
+                                    UdpTargetState {
+                                        stream_id,
+                                        generation,
+                                        rx,
+                                        opened: false,
+                                        pending_out: Vec::new(),
+                                        pending_offset: 0,
+                                        recv_buf: Vec::new(),
+                                        host: host.clone(),
+                                        port,
+                                    },
+                                );
+                            }
+                            Err(_) => continue,
+                        }
+                    }
+                    if let Some(state) = streams.get_mut(&target) {
+                        let pending_len =
+                            state.pending_out.len().saturating_sub(state.pending_offset);
+                        if pending_len + 4 + payload.len() > MAX_PENDING_UPSTREAM {
+                            continue;
+                        }
+                        state
+                            .pending_out
+                            .extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                        state.pending_out.extend_from_slice(&payload);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let keys: Vec<String> = streams.keys().cloned().collect();
+        for key in keys {
+            let mut remove = false;
+            if let Some(state) = streams.get_mut(&key) {
+                loop {
+                    match state.rx.try_recv() {
+                        Ok(PumpEvent::Opened) => state.opened = true,
+                        Ok(PumpEvent::Data(bytes)) => state.recv_buf.extend_from_slice(&bytes),
+                        Ok(PumpEvent::Reset) | Ok(PumpEvent::Closed) => {
+                            remove = true;
+                            break;
+                        }
+                        Ok(PumpEvent::Fin) | Ok(PumpEvent::WindowUpdated) => {}
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            remove = true;
+                            break;
+                        }
+                    }
+                }
+                if !remove {
+                    while state.recv_buf.len() >= 4 {
+                        let length = u32::from_be_bytes([
+                            state.recv_buf[0],
+                            state.recv_buf[1],
+                            state.recv_buf[2],
+                            state.recv_buf[3],
+                        ]) as usize;
+                        if length > 65507 {
+                            remove = true;
+                            break;
+                        }
+                        if state.recv_buf.len() < 4 + length {
+                            break;
+                        }
+                        let payload = state.recv_buf[4..4 + length].to_vec();
+                        state.recv_buf.drain(..4 + length);
+                        if let Some(addr) = client_addr {
+                            let packet = encode_udp_response(&state.host, state.port, &payload);
+                            let _ = udp.send_to(&packet, addr);
+                        }
+                    }
+                }
+                if !remove && state.opened {
+                    loop {
+                        if state.pending_offset >= state.pending_out.len() {
+                            state.pending_out.clear();
+                            state.pending_offset = 0;
+                            break;
+                        }
+                        match pump_send(
+                            &ctx.inner,
+                            state.stream_id,
+                            state.generation,
+                            &state.pending_out[state.pending_offset..],
+                        ) {
+                            Ok(0) => break,
+                            Ok(sent) => {
+                                state.pending_offset += sent;
+                            }
+                            Err(_) => {
+                                remove = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if remove && let Some(state) = streams.remove(&key) {
+                cleanup_stream(&ctx.inner, state.stream_id, state.generation);
+            }
+        }
+    }
+    for (_, state) in streams.drain() {
+        cleanup_stream(&ctx.inner, state.stream_id, state.generation);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,6 +1232,149 @@ mod tests {
     }
 
     #[test]
+    fn socks5_auth_and_udp_associate_through_real_php_carrier() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dsw-socks5-udp-{}", uuid::Uuid::new_v4().simple()));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let server = PhpServer::start(dir.clone());
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", server.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 PHP 隧道载体");
+        assert!(deployed.persistent, "UDP 需要常驻 PHP 端点");
+        let tcp_echo = StreamEcho::start();
+        let udp_echo = UdpEcho::start();
+        let socks = Socks5TunnelServer::start(
+            "tun_socks_udp".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 2000,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                denied_cidrs: Vec::new(),
+                username: Some("alice".into()),
+                password: Some("s3cret!".into()),
+            },
+        )
+        .expect("启动带认证的 SOCKS5");
+        let socks_port = socks.port();
+
+        // 1) 未提供认证 / 密码错误 → 握手失败
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let error = crate::proxy_chain::socks5_greet(&mut stream, None).unwrap_err();
+            assert!(
+                error.contains("认证") || error.contains("不接受"),
+                "{error}"
+            );
+        }
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let bad = ("alice".to_string(), "wrong".to_string());
+            let error = crate::proxy_chain::socks5_greet(&mut stream, Some(&bad)).unwrap_err();
+            assert!(error.contains("密码") || error.contains("认证"), "{error}");
+        }
+
+        // 2) 正确认证后 CONNECT 仍可用
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let good = ("alice".to_string(), "s3cret!".to_string());
+            crate::proxy_chain::socks5_greet(&mut stream, Some(&good)).unwrap();
+            crate::proxy_chain::socks5_connect(&mut stream, "127.0.0.1", tcp_echo.port())
+                .expect("认证后 CONNECT 应成功");
+            stream.write_all(b"tcp-auth-ok").unwrap();
+            let mut echoed = [0u8; 11];
+            stream.read_exact(&mut echoed).unwrap();
+            assert_eq!(&echoed, b"tcp-auth-ok");
+        }
+
+        // 3) 认证 + UDP ASSOCIATE：同一关联发两枚数据报并收回显；元数据目标被丢弃
+        let mut control = TcpStream::connect(("127.0.0.1", socks_port)).unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        control
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let good = ("alice".to_string(), "s3cret!".to_string());
+        crate::proxy_chain::socks5_greet(&mut control, Some(&good)).unwrap();
+        control
+            .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut reply = [0u8; 10];
+        control.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0], 0x05);
+        assert_eq!(reply[1], 0x00, "UDP ASSOCIATE 应成功");
+        assert_eq!(reply[3], 0x01);
+        let relay = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([reply[8], reply[9]])));
+
+        let client_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        client_udp
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let build_packet = |host: [u8; 4], port: u16, payload: &[u8]| -> Vec<u8> {
+            let mut packet = vec![0u8, 0u8, 0u8, 0x01];
+            packet.extend_from_slice(&host);
+            packet.extend_from_slice(&port.to_be_bytes());
+            packet.extend_from_slice(payload);
+            packet
+        };
+        let mut recv_buf = [0u8; 1024];
+        for payload in [b"udp-one".as_slice(), b"udp-two-longer".as_slice()] {
+            let packet = build_packet([127, 0, 0, 1], udp_echo.port(), payload);
+            client_udp.send_to(&packet, relay).unwrap();
+            let (count, source) = client_udp.recv_from(&mut recv_buf).unwrap();
+            assert_eq!(source, relay);
+            assert_eq!(&recv_buf[..4], &[0, 0, 0, 1]);
+            assert_eq!(&recv_buf[4..8], &[127, 0, 0, 1]);
+            assert_eq!(
+                u16::from_be_bytes([recv_buf[8], recv_buf[9]]),
+                udp_echo.port()
+            );
+            assert_eq!(&recv_buf[10..count], payload);
+        }
+        // 元数据地址被确定性拦截：不应收到回包
+        let blocked = build_packet([169, 254, 169, 254], 80, b"meta");
+        client_udp.send_to(&blocked, relay).unwrap();
+        client_udp
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        assert!(
+            client_udp.recv_from(&mut recv_buf).is_err(),
+            "元数据 UDP 目标必须被丢弃"
+        );
+        drop(control);
+        drop(client_udp);
+        socks.stop();
+        deployed.client.destroy();
+    }
+
+    #[test]
     fn local_socks5_relays_two_streams_through_real_php_carrier() {
         if !php_available() || cfg!(windows) {
             eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
@@ -818,6 +1411,8 @@ mod tests {
                 window_ms: 600,
                 allowed_cidrs: vec!["127.0.0.0/8".into()],
                 denied_cidrs: Vec::new(),
+                username: None,
+                password: None,
             },
         )
         .expect("启动本地 SOCKS5");

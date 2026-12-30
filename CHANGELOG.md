@@ -7,6 +7,36 @@
 
 ## [未发布]
 
+### 新增（P5 SOCKS5 UDP 与认证，2026-12-30）
+
+- **SOCKS5 用户名密码认证（RFC 1929）**：
+  - `Socks5Options` 新增可选 `username` / `password`（必须同时提供或同时省略，1–255 字节），
+    经 `tunnel_socks_start(username, password)` 配置；
+  - 自行实现 SOCKS5 服务端握手：配置认证时仅协商方法 `0x02`，按
+    `VER=1 / ULEN / UNAME / PLEN / PASSWD` 验证（常量时间比较，失败回 `[1,1]`）；
+    未配置时仅接受 `0x00` 免认证；凭据不写入策略账本、审计参数或日志。
+- **SOCKS5 UDP ASSOCIATE**（`src-tauri/src/tunnel/socks5.rs`）：
+  - 支持 `CMD=0x03`：绑定 `127.0.0.1:<随机 UDP 端口>` 并回 `BND.ADDR/PORT`；
+  - 仅接受首个客户端 UDP 源地址；解析 SOCKS5 UDP 请求头（`RSV=0`，`FRAG!=0` 丢弃），
+    目标经 `TargetGuard` 拦截（云元数据/链路本地/CIDR 白黑名单）；
+  - 每个目标映射为隧道逻辑流 `udp:host:port`；DATA 载荷用
+    `4 字节大端长度 + 数据报` 保持边界；本地侧暂存/背压受窗口约束；
+  - 响应按目标地址重新封装 SOCKS5 UDP 头返回客户端；TCP 控制连接关闭时对全部
+    UDP 伪流发 RESET 并清理；常驻端点不可用时回 `rep=0x07`。
+- **PHP daemon UDP 伪流**（`webshell.rs` 模板）：daemon 对 `udp:` 目标使用
+  `stream_socket_client('udp://...')`，解析长度前缀数据报逐个 `fwrite` 发送；
+  `fread(...,65536)` 读取回包并按长度前缀切分 DATA 帧输出，遵守发送窗口。
+- **API / 命令**：`tunnel_socks_start` 增加 `username` / `password` 扁平参数；
+  `src/api.ts` 的 `TunnelSocksStartOptions` 同步补充。
+- **测试**：`tunnel::socks5::tests::socks5_auth_and_udp_associate_through_real_php_carrier`
+  （真实 PHP daemon + TCP/UDP 回显目标；未认证/错误密码失败；认证后 CONNECT 往返；
+  UDP ASSOCIATE 两次不同长度数据报往返；元数据 UDP 目标被丢弃）；后端 `dosword`
+  单测 304 项通过，前端 72 项通过。
+- **边界**：UDP ASSOCIATE 依赖常驻 PHP daemon；不支持 BIND 与 UDP 分片；认证无失败
+  限速/锁定；域名解析后 IP 的策略复检仍待补（见 `docs/15` 第 3 节）。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
+
 ### 新增（P5 常驻 PHP 端点与长连接保持，2026-12-30）
 
 - **常驻 PHP CLI 端点（daemon）**（`src-tauri/src/tunnel/webshell.rs` PHP 模板）：

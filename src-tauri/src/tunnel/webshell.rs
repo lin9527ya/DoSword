@@ -150,23 +150,40 @@ function dsw_daemon_main($base){
         $pw=unpack('N',substr($payload,0,4))[1];
         $target=trim(substr($payload,4));
         if($target==='' || preg_match('/[\s\x00-\x1f]/',$target)){$outbox.=dsw_enc($tid,6,$sid,0,'');continue;}
+        $udp=(substr($target,0,4)==='udp:');
+        $conn=$udp?substr($target,4):$target;
+        if($conn===''){$outbox.=dsw_enc($tid,6,$sid,0,'');continue;}
         $errno2=0;$errstr2='';
-        $sock=@stream_socket_client('tcp://'.$target,$errno2,$errstr2,5.0,STREAM_CLIENT_CONNECT);
+        $sock=@stream_socket_client(($udp?'udp://':'tcp://').$conn,$errno2,$errstr2,5.0,STREAM_CLIENT_CONNECT);
         if(!$sock){$outbox.=dsw_enc($tid,6,$sid,0,'');continue;}
         @stream_set_blocking($sock,false);
-        $streams[$sid]=array('sock'=>$sock,'tid'=>$tid,'seq'=>0,'send_window'=>$pw,'out'=>'','client_fin'=>false,'target_fin'=>false,'shut'=>false);
+        $streams[$sid]=array('sock'=>$sock,'tid'=>$tid,'seq'=>0,'send_window'=>$pw,'out'=>'','client_fin'=>false,'target_fin'=>false,'shut'=>false,'udp'=>$udp,'inbuf'=>'','udp_out'=>'');
         $outbox.=dsw_enc($tid,2,$sid,0,pack('N',262144));
         continue;
       }
       if(!isset($streams[$sid])) continue;
-      if($type===3){$streams[$sid]['out'].=$payload;}
+      if($type===3){
+        if($streams[$sid]['udp']){
+          $streams[$sid]['inbuf'].=$payload;
+          while(isset($streams[$sid]) && strlen($streams[$sid]['inbuf'])>=4){
+            $ulen=unpack('N',substr($streams[$sid]['inbuf'],0,4))[1];
+            if($ulen>65507){$outbox.=dsw_enc($streams[$sid]['tid'],6,$sid,0,'');@fclose($streams[$sid]['sock']);unset($streams[$sid]);break;}
+            if(strlen($streams[$sid]['inbuf'])<4+$ulen) break;
+            $dgram=substr($streams[$sid]['inbuf'],4,$ulen);
+            $streams[$sid]['inbuf']=substr($streams[$sid]['inbuf'],4+$ulen);
+            @fwrite($streams[$sid]['sock'],$dgram);
+          }
+        } else {
+          $streams[$sid]['out'].=$payload;
+        }
+      }
       elseif($type===4){if($plen===4){$delta=unpack('N',$payload)[1];$streams[$sid]['send_window']+=$delta;}}
-      elseif($type===5){$streams[$sid]['client_fin']=true;}
+      elseif($type===5){if($streams[$sid]['udp']){@fclose($streams[$sid]['sock']);unset($streams[$sid]);}else{$streams[$sid]['client_fin']=true;}}
       elseif($type===6){@fclose($streams[$sid]['sock']);unset($streams[$sid]);}
     }
     if($off<$len)$inbuf=substr($data,$off);
     foreach($streams as $sid=>$st){
-      if(!isset($streams[$sid])) continue;
+      if(!isset($streams[$sid]) || $streams[$sid]['udp']) continue;
       if($streams[$sid]['out']!==''){
         $n=@fwrite($streams[$sid]['sock'],$streams[$sid]['out']);
         if($n===false){$outbox.=dsw_enc($streams[$sid]['tid'],6,$sid,0,'');@fclose($streams[$sid]['sock']);unset($streams[$sid]);continue;}
@@ -181,8 +198,12 @@ function dsw_daemon_main($base){
     $read[]=$server;
     foreach($pending as $p){$read[]=$p['sock'];}
     foreach($streams as $sid=>$st){
-      if(!$st['target_fin'] && $st['send_window']>0)$read[]=$st['sock'];
-      if($st['out']!=='')$write[]=$st['sock'];
+      if($st['udp']){
+        if($st['send_window']>0 && strlen($st['udp_out'])<262144)$read[]=$st['sock'];
+      } else {
+        if(!$st['target_fin'] && $st['send_window']>0)$read[]=$st['sock'];
+        if($st['out']!=='')$write[]=$st['sock'];
+      }
     }
     if($puller){
       $read[]=$puller;
@@ -255,6 +276,13 @@ function dsw_daemon_main($base){
         if(!is_resource($sock)) continue;
         foreach($streams as $sid=>$st){
           if($st['sock']!==$sock) continue;
+          if($st['udp']){
+            $dgram=@fread($sock,65536);
+            if(is_string($dgram) && $dgram!==''){
+              $streams[$sid]['udp_out'].=pack('N',strlen($dgram)).$dgram;
+            }
+            break;
+          }
           $want=min(16384,$st['send_window']);
           $chunk=@fread($sock,$want);
           if($chunk==='' || $chunk===false){
@@ -282,9 +310,19 @@ function dsw_daemon_main($base){
         }
       }
       foreach($streams as $sid=>$st){
-        if($st['target_fin'] && $st['client_fin'] && $st['out']===''){
+        if(!$st['udp'] && $st['target_fin'] && $st['client_fin'] && $st['out']===''){
           @fclose($st['sock']);unset($streams[$sid]);
         }
+      }
+    }
+    foreach($streams as $sid=>$st){
+      if(!$st['udp']) continue;
+      while($streams[$sid]['send_window']>0 && strlen($streams[$sid]['udp_out'])>0){
+        $take=min(16384,$streams[$sid]['send_window'],strlen($streams[$sid]['udp_out']));
+        $chunk=substr($streams[$sid]['udp_out'],0,$take);
+        $streams[$sid]['udp_out']=substr($streams[$sid]['udp_out'],$take);
+        $streams[$sid]['send_window']-=$take;
+        $outbox.=dsw_enc($streams[$sid]['tid'],3,$sid,$streams[$sid]['seq']++,$chunk);
       }
     }
     if(count($streams)===0 && $puller===null && count($pending)===0 && microtime(true)-$last_activity>300) break;
