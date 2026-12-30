@@ -7,6 +7,37 @@
 
 ## [未发布]
 
+### 新增（P5 BIND 队列满背压与候选超时清理，2026-12-30）
+
+- **BIND 队列满背压**（`tunnel/webshell.rs`）：
+  - 候选队列达到 `max_pending` 时不再 accept 后关闭新连接；daemon 将监听 socket 移出
+    `stream_select` 读集合，新连接留在内核 accept backlog 等待槽位释放，形成 TCP 背压；
+  - 候选被 REJECT / 超时清理释放槽位后，监听 socket 自动回到读集合恢复 accept。
+- **BIND 候选超时清理**（`tunnel/webshell.rs` + `tunnel/socks5.rs`）：
+  - 每个入队候选记录入队时间，超过候选超时（默认 30s，0 关闭）后 daemon 关闭其
+    socket 并从队列移除；若为当前已呈现候选则清除呈现状态并自动呈现下一候选；
+  - 新增 `Socks5Options.bind_candidate_timeout_secs`、`tunnel_socks_start` 参数
+    `bindCandidateTimeoutSecs` 与 `src/api.ts` 透传；
+  - BIND OPEN 目标扩展为 `bind:<host>:<port>|<maxPendingPeers>|<candidateTimeoutMs>`
+    （兼容旧 `bind:<host>:<port>:<maxPendingPeers>` 解析，PHP 侧默认 30000ms）；
+  - 请求级策略扩展 `BindPolicyOverride` 新增 `candidateTimeoutSecs`：按
+    `min(服务器超时, 请求值)` 只收紧不放宽，0 不能关闭服务器已设置超时；服务器未设置
+    时请求可开启；
+  - `ACCEPT(1)` 指向已超时清理的候选时 daemon 以 RESET 结束该 BIND 伪流。
+- **测试**：
+  - 新增 `socks5_bind_queue_full_backpressures_until_candidate_rejected`（真实 PHP
+    daemon + 原始 Mux 客户端，maxPending=1：peer2 在队列满时保持连接打开，REJECT
+    cid1 后 daemon 恢复 accept 呈现 peer2，ACCEPT 后双向桥接）；
+  - 新增 `socks5_bind_candidate_timeout_prunes_stale_peers_and_advances_queue`（真实
+    PHP daemon，1200ms 候选超时：已呈现/排队候选到期关闭，剩余候选自动提升，后续
+    新候选获得递增 id 并正常桥接）；
+  - 扩展 `bind_request_policy_override_only_tightens_server_policy` 与
+    `bind_peer_record_and_decision_encoding` 覆盖 `candidateTimeoutSecs` 与目标编码；
+  - 后端 `dosword` 单测 315 项通过，前端 72 项通过。
+- **边界**：背压依赖内核监听 backlog，队列长期满时新连接在 backlog 等待而非收到
+  显式失败；候选超时仅清理目标侧队列，客户端等待对端仍受 `bindIdleTimeoutSecs` 约束。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 BIND 多入站并发队列，2026-12-30）
 
 - **BIND 并发候选队列**（`tunnel/webshell.rs` + `tunnel/socks5.rs`）：

@@ -4545,6 +4545,7 @@ pub async fn tunnel_socks_start(
     bind_port_max: Option<u16>,
     bind_idle_timeout_secs: Option<u64>,
     bind_max_pending_peers: Option<u32>,
+    bind_candidate_timeout_secs: Option<u64>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let audit_app = app.clone();
@@ -4571,6 +4572,8 @@ pub async fn tunnel_socks_start(
                 .unwrap_or(defaults.bind_idle_timeout_secs),
             bind_max_pending_peers: bind_max_pending_peers
                 .unwrap_or(defaults.bind_max_pending_peers),
+            bind_candidate_timeout_secs: bind_candidate_timeout_secs
+                .unwrap_or(defaults.bind_candidate_timeout_secs),
         };
         let gate = policy::GateRequest::new(
             "tunnel.socks_start",

@@ -256,6 +256,7 @@ export type TunnelSocksStartOptions = {
   bindPortMax?: number | null;
   bindIdleTimeoutSecs?: number | null;
   bindMaxPendingPeers?: number | null;
+  bindCandidateTimeoutSecs?: number | null;
 };
 
 export type KgQuery = {
@@ -641,6 +642,7 @@ export const api = {
       bindPortMax: options.bindPortMax ?? null,
       bindIdleTimeoutSecs: options.bindIdleTimeoutSecs ?? null,
       bindMaxPendingPeers: options.bindMaxPendingPeers ?? null,
+      bindCandidateTimeoutSecs: options.bindCandidateTimeoutSecs ?? null,
     }),
   tunnelSocksStop: (id: string) => invoke<void>("tunnel_socks_stop", { id }),
   tunnelSocksList: () => invoke<TunnelSocksInfo[]>("tunnel_socks_list"),

@@ -132,6 +132,21 @@ function dsw_daemon_main($base){
   $pending=array();$last_activity=microtime(true);
   while(true){
     if(@file_exists($stop_file)) break;
+    $now=microtime(true);
+    foreach(array_keys($streams) as $sid){
+      if(empty($streams[$sid]['bind']) || empty($streams[$sid]['listening']) || empty($streams[$sid]['pending'])) continue;
+      $limit=(int)$streams[$sid]['candidate_timeout_ms'];
+      if($limit<=0) continue;
+      $pruned=false;
+      foreach($streams[$sid]['pending'] as $cid=>$bp){
+        if(($now-$bp['at'])*1000 < $limit) continue;
+        @fclose($bp['sock']);
+        unset($streams[$sid]['pending'][$cid]);
+        if($streams[$sid]['presented']===$cid)$streams[$sid]['presented']=null;
+        $pruned=true;
+      }
+      if($pruned){dsw_bind_present($streams[$sid]);$last_activity=$now;}
+    }
     $data=dsw_qtake($base.'.q');
     if($data!=='') $last_activity=microtime(true);
     if($inbuf!==''){$data=$inbuf.$data;$inbuf='';}
@@ -155,13 +170,22 @@ function dsw_daemon_main($base){
         if(substr($target,0,5)==='bind:'){
           $spec=substr($target,5);
           $max_pending=8;
-          $last_colon=strrpos($spec,':');
-          if($last_colon!==false){
-            $tail=substr($spec,$last_colon+1);
-            if(preg_match('/^\d+$/',$tail)){$max_pending=(int)$tail;$spec=substr($spec,0,$last_colon);}
+          $candidate_timeout_ms=30000;
+          if(strpos($spec,'|')!==false){
+            $fields=explode('|',$spec);
+            $spec=$fields[0];
+            if(isset($fields[1]) && preg_match('/^\d+$/',$fields[1]))$max_pending=(int)$fields[1];
+            if(isset($fields[2]) && preg_match('/^\d+$/',$fields[2]))$candidate_timeout_ms=(int)$fields[2];
+          } else {
+            $last_colon=strrpos($spec,':');
+            if($last_colon!==false){
+              $tail=substr($spec,$last_colon+1);
+              if(preg_match('/^\d+$/',$tail)){$max_pending=(int)$tail;$spec=substr($spec,0,$last_colon);}
+            }
           }
           if($max_pending<1)$max_pending=1;
           if($max_pending>64)$max_pending=64;
+          if($candidate_timeout_ms<0)$candidate_timeout_ms=0;
           if($spec===''){$outbox.=dsw_enc($tid,6,$sid,0,'');continue;}
           $errno2=0;$errstr2='';
           $srv=@stream_socket_server('tcp://'.$spec,$errno2,$errstr2,STREAM_SERVER_BIND|STREAM_SERVER_LISTEN);
@@ -174,7 +198,7 @@ function dsw_daemon_main($base){
             if(!filter_var($ip,FILTER_VALIDATE_IP))$ip='127.0.0.1';
             $bound=$ip.':'.$portPart;
           }
-          $streams[$sid]=array('sock'=>$srv,'tid'=>$tid,'seq'=>0,'send_window'=>$pw,'out'=>'','client_fin'=>false,'target_fin'=>false,'shut'=>false,'udp'=>false,'inbuf'=>'','emit'=>dsw_bind_record(1,$bound),'bind'=>true,'listening'=>true,'peer'=>'','pending'=>array(),'presented'=>null,'next_cid'=>1,'max_pending'=>$max_pending,'bind_ctrl'=>'');
+          $streams[$sid]=array('sock'=>$srv,'tid'=>$tid,'seq'=>0,'send_window'=>$pw,'out'=>'','client_fin'=>false,'target_fin'=>false,'shut'=>false,'udp'=>false,'inbuf'=>'','emit'=>dsw_bind_record(1,$bound),'bind'=>true,'listening'=>true,'peer'=>'','pending'=>array(),'presented'=>null,'next_cid'=>1,'max_pending'=>$max_pending,'candidate_timeout_ms'=>$candidate_timeout_ms,'bind_ctrl'=>'');
           $outbox.=dsw_enc($tid,2,$sid,0,pack('N',262144));
           continue;
         }
@@ -216,7 +240,11 @@ function dsw_daemon_main($base){
             $streams[$sid]['bind_ctrl']=substr($streams[$sid]['bind_ctrl'],5+$clen);
             if($tag===1 && $clen===4){
               $cid=unpack('N',$ctrl)[1];
-              if(!isset($streams[$sid]['pending'][$cid])) continue;
+              if(!isset($streams[$sid]['pending'][$cid])){
+                $outbox.=dsw_enc($streams[$sid]['tid'],6,$sid,0,'');
+                foreach($streams[$sid]['pending'] as $bp)@fclose($bp['sock']);
+                @fclose($streams[$sid]['sock']);unset($streams[$sid]);break;
+              }
               $psock=$streams[$sid]['pending'][$cid]['sock'];
               foreach($streams[$sid]['pending'] as $k=>$bp){if($k!==$cid)@fclose($bp['sock']);}
               $streams[$sid]['pending']=array();
@@ -268,7 +296,7 @@ function dsw_daemon_main($base){
         if($st['send_window']>0 && strlen($st['emit'])<262144)$read[]=$st['sock'];
       } elseif($st['bind']){
         if($st['listening']){
-          $read[]=$st['sock'];
+          if(count($st['pending'])<(int)$st['max_pending'])$read[]=$st['sock'];
         } else {
           if(!$st['target_fin'] && $st['send_window']>0)$read[]=$st['sock'];
           if($st['out']!=='')$write[]=$st['sock'];
@@ -358,13 +386,12 @@ function dsw_daemon_main($base){
           }
           if($st['bind'] && $st['listening']){
             $accepted=false;
-            while(($conn=@stream_socket_accept($sock,0))!==false){
+            while(count($streams[$sid]['pending'])<(int)$streams[$sid]['max_pending'] && ($conn=@stream_socket_accept($sock,0))!==false){
               @stream_set_blocking($conn,false);
-              if(count($streams[$sid]['pending'])>=(int)$streams[$sid]['max_pending']){@fclose($conn);continue;}
               $peer=(string)@stream_socket_get_name($conn,true);
               if($peer==='')$peer='0.0.0.0:0';
               $cid=$streams[$sid]['next_cid']++;
-              $streams[$sid]['pending'][$cid]=array('sock'=>$conn,'peer'=>$peer);
+              $streams[$sid]['pending'][$cid]=array('sock'=>$conn,'peer'=>$peer,'at'=>microtime(true));
               $accepted=true;
             }
             if($accepted){dsw_bind_present($streams[$sid]);$last_activity=microtime(true);}
