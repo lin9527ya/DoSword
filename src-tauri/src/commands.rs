@@ -4522,6 +4522,150 @@ pub async fn tunnel_close(
     .await
 }
 
+/// 启动绑定到某条隧道的本地 SOCKS5 入口（仅回环地址）。
+/// 目标先经确定性拦截（云元数据 / 链路本地）与可选 CIDR 白/黑名单，再建立逻辑流。
+#[tauri::command]
+pub async fn tunnel_socks_start(
+    tunnel_id: String,
+    bind: Option<String>,
+    window_ms: Option<u64>,
+    allowed_cidrs: Option<Vec<String>>,
+    denied_cidrs: Option<Vec<String>>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let options = crate::tunnel::socks5::Socks5Options {
+            bind: bind.unwrap_or_else(|| crate::tunnel::socks5::DEFAULT_SOCKS_BIND.to_string()),
+            window_ms: window_ms.unwrap_or(crate::tunnel::webshell::DEFAULT_PULL_WINDOW_MS),
+            allowed_cidrs: allowed_cidrs.unwrap_or_default(),
+            denied_cidrs: denied_cidrs.unwrap_or_default(),
+        };
+        let gate = policy::GateRequest::new(
+            "tunnel.socks_start",
+            policy::Caller::Human,
+            serde_json::json!({
+                "tunnel_id": tunnel_id,
+                "bind": options.bind,
+                "window_ms": options.window_ms,
+                "allowed_cidrs": options.allowed_cidrs,
+                "denied_cidrs": options.denied_cidrs,
+            }),
+        );
+        policy::run(state, gate, || {
+            {
+                let servers = state
+                    .tunnel_socks
+                    .lock()
+                    .map_err(|_| "SOCKS5 注册表锁异常".to_string())?;
+                if let Some((existing_id, existing)) = servers
+                    .iter()
+                    .find(|(_, server)| server.tunnel_id() == tunnel_id)
+                {
+                    return Err(format!(
+                        "该隧道已启动本地 SOCKS5 入口：{existing_id}（{}）",
+                        existing.local_addr()
+                    ));
+                }
+            }
+            let client = crate::tunnel::carrier_client(state, &tunnel_id)?
+                .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
+            let server = crate::tunnel::socks5::Socks5TunnelServer::start(
+                tunnel_id.clone(),
+                client,
+                options.clone(),
+            )?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let local_addr = server.local_addr().to_string();
+            let port = server.port();
+            {
+                let mut servers = state
+                    .tunnel_socks
+                    .lock()
+                    .map_err(|_| "SOCKS5 注册表锁异常".to_string())?;
+                if let Some((existing_id, existing)) = servers
+                    .iter()
+                    .find(|(_, server)| server.tunnel_id() == tunnel_id)
+                {
+                    server.stop();
+                    return Err(format!(
+                        "该隧道已启动本地 SOCKS5 入口：{existing_id}（{}）",
+                        existing.local_addr()
+                    ));
+                }
+                servers.insert(id.clone(), server);
+            }
+            if let Ok(database) = state.database.lock() {
+                let _ = database.record_audit(
+                    None,
+                    None,
+                    "tunnel.socks.start",
+                    "success",
+                    &format!("id={id} tunnel={tunnel_id} addr={local_addr}"),
+                );
+            }
+            Ok(serde_json::json!({
+                "id": id,
+                "tunnelId": tunnel_id,
+                "localAddr": local_addr,
+                "port": port,
+            }))
+        })
+    })
+    .await
+}
+
+/// 停止指定的本地 SOCKS5 入口并记录审计。
+#[tauri::command]
+pub async fn tunnel_socks_stop(id: String, app: AppHandle) -> Result<(), String> {
+    blocking(app, move |state| {
+        let server = {
+            let mut servers = state
+                .tunnel_socks
+                .lock()
+                .map_err(|_| "SOCKS5 注册表锁异常".to_string())?;
+            servers
+                .remove(&id)
+                .ok_or_else(|| format!("本地 SOCKS5 实例不存在：{id}"))?
+        };
+        server.stop();
+        let tunnel_id = server.tunnel_id().to_string();
+        if let Ok(database) = state.database.lock() {
+            let _ = database.record_audit(
+                None,
+                None,
+                "tunnel.socks.stop",
+                "success",
+                &format!("id={id} tunnel={tunnel_id}"),
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// 列出当前本地 SOCKS5 入口。
+#[tauri::command]
+pub async fn tunnel_socks_list(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    blocking(app, |state| {
+        let servers = state
+            .tunnel_socks
+            .lock()
+            .map_err(|_| "SOCKS5 注册表锁异常".to_string())?;
+        Ok(servers
+            .iter()
+            .map(|(id, server)| {
+                serde_json::json!({
+                    "id": id,
+                    "tunnelId": server.tunnel_id(),
+                    "localAddr": server.local_addr(),
+                    "port": server.port(),
+                })
+            })
+            .collect())
+    })
+    .await
+}
+
 /// 经已部署的真实 WebShell 载体完成一次请求-响应转发（目标为 `host:port`，
 /// 请求/响应载荷为 Base64）。目标经策略网关 `tunnel.forward` 校验。
 #[tauri::command]
@@ -6172,6 +6316,7 @@ mod tests {
             policy: crate::policy::PolicyEngine::new(),
             jobs: crate::ops::jobs::JobRegistry::new(),
             tunnels: Mutex::new(std::collections::HashMap::new()),
+            tunnel_socks: Mutex::new(std::collections::HashMap::new()),
         }
     }
 

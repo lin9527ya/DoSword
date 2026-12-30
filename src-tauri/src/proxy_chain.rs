@@ -51,7 +51,10 @@ pub fn dial_chain(
     Ok(stream)
 }
 
-fn socks5_greet(stream: &mut TcpStream, auth: Option<&(String, String)>) -> Result<(), String> {
+pub(crate) fn socks5_greet(
+    stream: &mut TcpStream,
+    auth: Option<&(String, String)>,
+) -> Result<(), String> {
     let methods: Vec<u8> = if auth.is_some() {
         vec![0x00, 0x02]
     } else {
@@ -97,7 +100,7 @@ fn socks5_greet(stream: &mut TcpStream, auth: Option<&(String, String)>) -> Resu
     }
 }
 
-fn socks5_connect(stream: &mut TcpStream, host: &str, port: u16) -> Result<(), String> {
+pub(crate) fn socks5_connect(stream: &mut TcpStream, host: &str, port: u16) -> Result<(), String> {
     let mut request = vec![0x05, 0x01, 0x00];
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         request.push(0x01);
@@ -246,7 +249,7 @@ fn handle_client(
     Ok(())
 }
 
-fn server_handshake(stream: &mut TcpStream) -> Result<(String, u16), String> {
+pub(crate) fn server_handshake(stream: &mut TcpStream) -> Result<(String, u16), String> {
     let mut head = [0u8; 2];
     stream
         .read_exact(&mut head)

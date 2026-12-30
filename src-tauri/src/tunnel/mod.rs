@@ -15,7 +15,11 @@
 pub mod carrier;
 pub mod frame;
 pub mod mux;
+pub mod socks5;
 pub mod webshell;
+
+#[cfg(test)]
+pub(crate) mod test_util;
 
 use std::time::{Duration, Instant};
 
@@ -294,6 +298,7 @@ impl TunnelSession {
 
     /// 关闭隧道并写账本 `tunnel.close`（含流量统计与残留流数量）。
     pub fn close(self, state: &AppState) -> Result<TunnelStats, String> {
+        stop_socks_servers_for_tunnel(state, &self.tunnel_id);
         if let Some(carrier) = &self.carrier {
             carrier.client.destroy();
             webshell::cleanup_remote_payload(state, carrier);
@@ -471,6 +476,18 @@ pub fn forward_once(
     input: &[u8],
     max_ms: u64,
 ) -> Result<Vec<u8>, String> {
+    if state
+        .tunnel_socks
+        .lock()
+        .map(|servers| {
+            servers
+                .values()
+                .any(|server| server.tunnel_id() == tunnel_id)
+        })
+        .unwrap_or(false)
+    {
+        return Err("该隧道正在运行本地 SOCKS5 入口，请先停止后再执行单次转发".to_string());
+    }
     let client = carrier_client(state, tunnel_id)?
         .ok_or_else(|| "该隧道未部署 WebShell 载体：打开时请提供 sessionId".to_string())?;
     let host = peer_host(target);
@@ -488,6 +505,28 @@ pub fn forward_once(
     )
     .target(&host);
     policy::run(state, gate, || client.transact(target, input, max_ms))
+}
+
+/// 停止绑定到指定隧道的所有本地 SOCKS5 入口（隧道关闭 / 过期回收时调用）。
+pub fn stop_socks_servers_for_tunnel(state: &AppState, tunnel_id: &str) -> usize {
+    let removed: Vec<socks5::Socks5TunnelServer> = {
+        let Ok(mut servers) = state.tunnel_socks.lock() else {
+            return 0;
+        };
+        let ids: Vec<String> = servers
+            .iter()
+            .filter(|(_, server)| server.tunnel_id() == tunnel_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| servers.remove(&id))
+            .collect()
+    };
+    let count = removed.len();
+    for server in &removed {
+        server.stop();
+    }
+    count
 }
 
 /// 关闭活跃隧道并写 `tunnel.close` 账本。

@@ -73,6 +73,9 @@ pub struct AppState {
     jobs: ops::jobs::JobRegistry,
     /// P5 活跃隧道注册表（tunnel_id → 会话；TTL 到期由 registry_* 回收并写账本）。
     tunnels: Mutex<std::collections::HashMap<String, crate::tunnel::TunnelSession>>,
+    /// P5 本地 SOCKS5 入口（socks_id → 本地监听器；绑定到某条活跃隧道）。
+    tunnel_socks:
+        Mutex<std::collections::HashMap<String, crate::tunnel::socks5::Socks5TunnelServer>>,
 }
 
 /// W4 断点续传：上传检查点。
@@ -309,6 +312,7 @@ pub fn build_app_state(
         policy: policy::PolicyEngine::new(),
         jobs: ops::jobs::JobRegistry::new(),
         tunnels: Mutex::new(std::collections::HashMap::new()),
+        tunnel_socks: Mutex::new(std::collections::HashMap::new()),
     };
     // 启动对账：上次进程中断遗留的 PENDING 记录追加 IN_DOUBT 标记；
     // queued/running 任务标记为 interrupted。
@@ -474,6 +478,9 @@ pub fn run() {
             commands::tunnel_list,
             commands::tunnel_close,
             commands::tunnel_forward_once,
+            commands::tunnel_socks_start,
+            commands::tunnel_socks_stop,
+            commands::tunnel_socks_list,
             commands::kg_upsert_fact,
             commands::kg_add_hypothesis,
             commands::kg_promote_hypothesis,

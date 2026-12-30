@@ -7,6 +7,33 @@
 
 ## [未发布]
 
+### 新增（P5 本地 SOCKS5 入口，2026-12-30）
+
+- **本地 SOCKS5 入口**（`src-tauri/src/tunnel/socks5.rs`）：
+  - 每条隧道最多一个本地回环 SOCKS5 监听（默认 `127.0.0.1:1080`，仅允许回环绑定；运行期间拒绝同隧道的 `tunnel_forward_once`，避免同一载体队列被并发 `pull` 争抢）；
+  - 单个共享 `MuxEngine` + 持续 `pull` 循环承载多路本地逻辑流；本地 `CONNECT host:port`
+    → `open_stream_to(target)` → 等 PHP 端点 `OPEN_OK` 才回 SOCKS5 成功应答，
+    目标拒绝/超时映射为 `0x05` / `0x04`；
+  - 双向桥接：隧道→本地按帧投递并透传半关闭；本地→隧道受每流发送窗口约束，
+    `Blocked` 时暂存待发缓冲并在 `WINDOW_UPDATE` 后继续；
+  - `pull` 窗口结束或载体故障时通知并关闭本地连接，自动重建下一轮 `pull`；
+  - 目标确定性拦截 `TargetGuard` / `is_forbidden_target`：云元数据域名与链路本地/
+    未指定 IP 一律拒绝，支持可选 `allowedCidrs` / `deniedCidrs`（配置列表时仅允许
+    IP 字面量目标）；
+  - 命令 `tunnel_socks_start`（先 ping 载体，经策略网关 `tunnel.socks_start` L2 并写账本/审计）
+    / `tunnel_socks_stop` / `tunnel_socks_list`；隧道关闭或 TTL 过期自动停止绑定监听；
+  - `src/api.ts` 补充 `tunnelOpen/List/Close/ForwardOnce` 与 `tunnelSocksStart/Stop/List`
+    TS 类型与封装。
+- **测试**：`tunnel::socks5::tests::local_socks5_relays_two_streams_through_real_php_carrier`
+  （真实 PHP 内置服务器 + 持续 TCP 回显目标，两条并发本地 SOCKS5 连接各两次往返 +
+  元数据目标 `rep=2`），`forbidden_targets_and_cidr_guard_are_enforced`；后端 `dosword`
+  单测 303 项通过，前端 72 项通过。
+- **边界**：受 PHP 同步 SAPI 的 `pull` 窗口（默认 15s / 上限 30s）限制，窗口结束会断开
+  该窗口内 SOCKS5 连接并由 pump 重建下一轮；仅 TCP CONNECT（无 UDP/认证），未做域名
+  解析后的 IP 策略复检（见 `docs/15` 第 3 节）。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
+
 ### 新增（P5 真实 WebShell 隧道载体，2026-12-30）
 
 - **PHP 隧道端点**（`src-tauri/src/tunnel/webshell.rs`）：

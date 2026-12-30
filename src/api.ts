@@ -182,6 +182,53 @@ export type KgStats = {
   untrustedWithheld: number;
 };
 
+export type TunnelStats = {
+  framesSent: number;
+  framesReceived: number;
+  bytesSent: number;
+  bytesReceived: number;
+  streamsOpened: number;
+  streamsClosed: number;
+  streamsReset: number;
+};
+
+export type TunnelSummary = {
+  tunnelId: string;
+  carrierMode: string;
+  ttlSecs: number;
+  maxStreams: number;
+  maxBandwidthBytesPerSec: number;
+  activeStreams: number;
+  stats: TunnelStats;
+  expired: boolean;
+  carrierReady: boolean;
+  carrierEndpoint: string | null;
+};
+
+export type TunnelOpenRequest = {
+  peer: string;
+  carrierMode?: string | null;
+  ttlSecs?: number | null;
+  maxStreams?: number | null;
+  maxBandwidthBytesPerSec?: number | null;
+  sessionId?: string | null;
+  remoteDir?: string | null;
+};
+
+export type TunnelSocksInfo = {
+  id: string;
+  tunnelId: string;
+  localAddr: string;
+  port: number;
+};
+
+export type TunnelSocksStartOptions = {
+  bind?: string | null;
+  windowMs?: number | null;
+  allowedCidrs?: string[] | null;
+  deniedCidrs?: string[] | null;
+};
+
 export type KgQuery = {
   nodeType?: string | null;
   track?: string | null;
@@ -523,6 +570,38 @@ export const api = {
   }) => invoke<OpEnvelope>("op_invoke", { request }),
   opJobList: (limit?: number) =>
     invoke<OpJob[]>("op_job_list", { limit: limit ?? null }),
+
+  // --- P5 隧道载体与本地 SOCKS5 入口 ---
+  tunnelOpen: (request: TunnelOpenRequest) =>
+    invoke<TunnelSummary>("tunnel_open", { request }),
+  tunnelList: () => invoke<TunnelSummary[]>("tunnel_list"),
+  tunnelClose: (tunnelId: string) =>
+    invoke<TunnelStats>("tunnel_close", { tunnelId }),
+  tunnelForwardOnce: (
+    tunnelId: string,
+    target: string,
+    payloadB64: string,
+    maxMs?: number,
+  ) =>
+    invoke<string>("tunnel_forward_once", {
+      tunnelId,
+      target,
+      payloadB64,
+      maxMs: maxMs ?? null,
+    }),
+  tunnelSocksStart: (
+    tunnelId: string,
+    options: TunnelSocksStartOptions = {},
+  ) =>
+    invoke<TunnelSocksInfo>("tunnel_socks_start", {
+      tunnelId,
+      bind: options.bind ?? null,
+      windowMs: options.windowMs ?? null,
+      allowedCidrs: options.allowedCidrs ?? null,
+      deniedCidrs: options.deniedCidrs ?? null,
+    }),
+  tunnelSocksStop: (id: string) => invoke<void>("tunnel_socks_stop", { id }),
+  tunnelSocksList: () => invoke<TunnelSocksInfo[]>("tunnel_socks_list"),
 
   // --- P7 目标知识图谱 ---
   kgQuery: (query: KgQuery) => invoke<KgGraph>("kg_query", { query }),
