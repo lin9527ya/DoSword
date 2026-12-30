@@ -41,6 +41,7 @@ import { ErrorBanner, Metric, Panel, UpwardPageSizeSelect } from "../components/
 import { applyTheme, THEME_KEY, currentTheme } from "../theme";
 import { useToast } from "../components/Toast";
 import { PluginStudioModal } from "../components/PluginStudioModal";
+import { SocksLocksPanel } from "../components/SocksLocksPanel";
 
 type SettingsTab =
   | "security"
@@ -696,6 +697,9 @@ export function SettingsView() {
           </div>
         </Panel>
       )}
+
+      {/* 1b. 本地 SOCKS5 认证锁定状态与到期提醒 */}
+      {activeTab === "security" && <SocksLocksPanel />}
 
       {/* 2. 通信性能与代理 */}
       {activeTab === "network" && (

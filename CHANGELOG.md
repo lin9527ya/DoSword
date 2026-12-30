@@ -7,6 +7,27 @@
 
 ## [未发布]
 
+### 新增（P5 锁定状态前端面板与到期提醒，2026-12-30）
+
+- **SOCKS5 锁定状态面板**（`src/components/SocksLocksPanel.tsx` + `SettingsView`）：
+  - 在「系统设置 → 安全门禁」内嵌 `SocksLocksPanel`，每 5s 轮询
+    `tunnel_socks_list`，以每 1s tick 的本地 deadline 展示每个入口的 IP / 用户名 /
+    全局锁定及剩余倒计时；剩余 ≤10s 标记「即将到期」，归零标记「已到期」；
+  - 到期提醒：剩余 ≤10s 经 Toast 推送一次「锁定即将到期」，归零推送一次「锁定已到期」；
+    提醒状态按锁定键跟踪，锁定消失/刷新后清理，重新锁定到更长期限时重新武装；
+  - 逐项解锁（IP → `sourceIp`、用户名 → `username`、全局 → 空对象清空全部）与单入口
+    「全部解锁」，操作中禁用按钮，失败 Toast + 错误提示；支持刷新、加载/空态/错误横幅；
+  - 导出 `toTimedServers` / `remainingSecs` / `lockScopeLabel` 纯函数与可注入的
+    `SocksLockClient`，便于单测。
+- **测试**：
+  - 新增 `src/components/SocksLocksPanel.test.tsx`（4 项）：逐项/全部解锁调用参数；
+    无入口与无锁定空态；假时钟下「即将到期」与「已到期」Toast 提醒；加载失败错误；
+  - 前端 `pnpm test` 76 项通过（新增 4 项），`pnpm check` / `pnpm lint` /
+    `pnpm check:ipc` 通过；后端未改动（323 项保持通过）。
+- **边界**：面板内提醒仅在挂载期间生效（无后台常驻提醒）；轮询间隔默认 5s，倒计时
+  以本地 deadline 计算并随轮询校正；全局锁通过空对象 `unlock`（清空全部锁定）解除。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 本地 SOCKS5 渐进退避与全局阈值，2026-12-30）
 
 - **渐进退避**（`tunnel/socks5.rs` `AuthLimiter` + `server_socks5_handshake`）：
