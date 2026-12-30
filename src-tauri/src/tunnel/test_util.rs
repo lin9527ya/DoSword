@@ -65,6 +65,133 @@ impl Drop for PhpServer {
     }
 }
 
+/// Python 内置 CGI 服务器（`http.server --cgi`）：用于验证 Python / Node CGI 隧道端点。
+pub(crate) struct CgiServer {
+    child: Child,
+    pub(crate) port: u16,
+    dir: PathBuf,
+}
+
+impl CgiServer {
+    pub(crate) fn start(dir: PathBuf) -> Self {
+        let port = free_port();
+        let script = r#"
+import http.server, os, subprocess, sys, urllib.parse
+ROOT = os.path.realpath(sys.argv[2])
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    wbufsize = 0
+    def log_message(self, *a): pass
+    def do_GET(self): self.handle_req()
+    def do_POST(self): self.handle_req()
+    def handle_req(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(parsed.path)
+        full = os.path.realpath(os.path.join(ROOT, path.lstrip('/')))
+        if (not full.startswith(ROOT + os.sep) or not os.path.isfile(full)
+                or not os.access(full, os.X_OK)):
+            body = b'not found'
+            self.send_response(404)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        length = int(self.headers.get('Content-Length') or 0)
+        data = self.rfile.read(length) if length > 0 else b''
+        env = dict(os.environ)
+        env.update({
+            'GATEWAY_INTERFACE': 'CGI/1.1',
+            'REQUEST_METHOD': self.command,
+            'QUERY_STRING': parsed.query,
+            'SCRIPT_NAME': path,
+            'PATH_INFO': path,
+            'PATH_TRANSLATED': full,
+            'SERVER_NAME': self.server.server_address[0],
+            'SERVER_PORT': str(self.server.server_address[1]),
+            'SERVER_PROTOCOL': 'HTTP/1.0',
+            'REMOTE_ADDR': self.client_address[0],
+            'CONTENT_LENGTH': str(len(data)),
+            'CONTENT_TYPE': self.headers.get('Content-Type', ''),
+        })
+        for key, value in self.headers.items():
+            name = 'HTTP_' + key.upper().replace('-', '_')
+            if name not in ('HTTP_CONTENT_LENGTH', 'HTTP_CONTENT_TYPE'):
+                env[name] = value
+        proc = subprocess.Popen([full], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=env)
+        try:
+            if data:
+                proc.stdin.write(data)
+            proc.stdin.close()
+        except Exception:
+            pass
+        status = 200
+        out_headers = []
+        while True:
+            line = proc.stdout.readline()
+            if not line or line in (b'\r\n', b'\n'):
+                break
+            text = line.decode('latin-1').strip('\r\n')
+            if ':' not in text:
+                continue
+            key, value = text.split(':', 1)
+            if key.lower() == 'status':
+                try:
+                    status = int(value.strip().split()[0])
+                except Exception:
+                    pass
+            else:
+                out_headers.append((key.strip(), value.strip()))
+        self.send_response(status)
+        for key, value in out_headers:
+            if key.lower() not in ('content-length', 'transfer-encoding', 'connection'):
+                self.send_header(key, value)
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        try:
+            while True:
+                chunk = proc.stdout.read1(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        finally:
+            proc.stdout.close()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+http.server.ThreadingHTTPServer.allow_reuse_address = True
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)
+srv.daemon_threads = True
+srv.serve_forever()
+"#;
+        let child = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(port.to_string())
+            .arg(&dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动 Python CGI 测试服务器");
+        let server = Self { child, port, dir };
+        if !crate::protocol::wait_http_ready(port, 10_000) {
+            panic!("Python CGI 测试服务器未在预期时间内就绪");
+        }
+        server
+    }
+}
+
+impl Drop for CgiServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// 一次性 TCP 目标：读完全部输入后回 `prefix + input` 并关闭连接。
 pub(crate) struct EchoTarget {
     pub(crate) port: u16,
@@ -260,7 +387,15 @@ impl Protocol for FileOnlyProtocol {
         content: &[u8],
         _settings: &AppSettings,
     ) -> Result<(), ProtocolError> {
-        std::fs::write(path, content).map_err(|error| ProtocolError::ServerError(error.to_string()))
+        std::fs::write(path, content)
+            .map_err(|error| ProtocolError::ServerError(error.to_string()))?;
+        // 测试 CGI 端点（Python / Node）需要可执行位。
+        #[cfg(unix)]
+        if path.ends_with(".py") || path.ends_with(".js") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
+        Ok(())
     }
     fn delete_path(
         &self,

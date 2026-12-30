@@ -7,6 +7,40 @@
 
 ## [未发布]
 
+### 新增（P5 其它运行时隧道端点，2026-12-30）
+
+- **运行时隧道端点模板块**（新增 `src-tauri/src/tunnel/endpoints.rs`）：
+  - `TunnelRuntime`（PHP / JSP / ASPX / Python / Node）按协议 id 或 endpoint 后缀识别，
+    扩展名映射 `.php/.jsp/.aspx/.py/.js`；经典 ASP（`builtin.asp.v1`）明确拒绝；
+  - JSP / ASPX / Python / Node 四个端点模板共享 PHP 端点的 HTTP DualChannel 协议
+    （`ping` / `resolve` / `probe_stream` / `push` / `pull` / `stop` / `destroy` / `start`），
+    令牌仅嵌 SHA-256 哈希并常量时间校验；`start` 返回 `ok=false`（非持久旧版每 pull
+    窗口 TCP 中继），支持 OPEN/DATA/WINDOW_UPDATE/HALF_CLOSE/RESET/HEARTBEAT 与双向窗口更新；
+  - Python 为 CGI 脚本；Node 同时支持 CGI 与 `node endpoint.js [port]` 独立 HTTP 服务；
+    JSP 使用 `SocketChannel`、ASPX 使用 `Socket` 非阻塞中继；JSP/ASPX 模板当前仅做载荷
+    构造/结构校验，未在 Servlet/IIS 容器端到端执行。
+- **部署集成**（`webshell.rs` / `commands.rs` / `tunnel/mod.rs`）：
+  - 新增 `deploy_tunnel_carrier`（按会话协议/端点后缀选择运行时）与
+    `deploy_runtime_carrier`；`DeployedCarrier` 记录 `runtime`；
+    `deploy_php_carrier` 保留兼容；`open_tunnel_with_carrier_sync` 改用
+    `deploy_tunnel_carrier`；
+  - Python/Node 部署后尽力执行 `chmod 755`（CGI 可执行位，失败忽略）；非 PHP 端点
+    跳过 PHP daemon `?op=start`，保持 `persistent=false`（SOCKS5 UDP/BIND 回 `rep=0x07`）。
+- **测试**：
+  - 新增 `endpoints::tests::runtime_detection_and_extensions` 与
+    `payloads_embed_hash_and_not_placeholder`（四运行时哈希嵌入/标记/结构）；
+  - 新增 `webshell::tests::deploy_python_endpoint_round_trip_through_cgi`（真实 CGI
+    测试服务：ping/probe/parse resolve/小载荷 + 300 KiB 大载荷 WINDOW_UPDATE 往返，
+    非持久模式，端点不含明文令牌）；
+  - 新增 `webshell::tests::deploy_node_endpoint_round_trip_through_cgi`（真实 CGI
+    测试服务：resolve + `transact` 往返，非持久模式，端点不含明文令牌）；
+  - 测试夹具 `CgiServer`（Python 线程化 CGI 测试服务器，转发全部 `HTTP_*` 头并流式
+    回写）与 `FileOnlyProtocol` 对 `.py/.js` 写入后设置 0755；
+  - 后端 `dosword` 单测 327 项通过，前端 76 项通过（未改动）。
+- **边界**：非 PHP 端点无持久 daemon（UDP ASSOCIATE / BIND 不可用，pull 窗口结束仍重置
+  连接）；Python/Node 依赖 CGI/脚本可执行配置；JSP/ASPX 未做真实容器端到端验证。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 锁定状态前端面板与到期提醒，2026-12-30）
 
 - **SOCKS5 锁定状态面板**（`src/components/SocksLocksPanel.tsx` + `SettingsView`）：

@@ -4470,7 +4470,7 @@ fn open_tunnel_with_carrier_sync(
                     let active = sessions.get_mut(session_id)?;
                     (active.state.clone(), active.info.current_dir.clone())
                 };
-                crate::tunnel::webshell::deploy_php_carrier(
+                crate::tunnel::webshell::deploy_tunnel_carrier(
                     ctx.protocol,
                     session_state.as_ref(),
                     &ctx.settings,

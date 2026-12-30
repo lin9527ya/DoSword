@@ -13,6 +13,7 @@
 //! 当前通过 [`MuxEngine`] 帧交换测试完整语义；载体层就绪后直接复用本模块。
 
 pub mod carrier;
+mod endpoints;
 pub mod frame;
 pub mod mux;
 pub mod socks5;
@@ -793,6 +794,7 @@ mod tests {
             ..CarrierProbe::default()
         };
         session.carrier = Some(webshell::DeployedCarrier {
+            runtime: webshell::TunnelRuntime::Php,
             client: webshell::PhpCarrierClient::new(
                 "http://127.0.0.1:1/.dsw_t_test.php",
                 "test-token",
