@@ -36,7 +36,6 @@ const MIN_WINDOW_MS: u64 = 500;
 const MAX_PENDING_UPSTREAM: usize = 1024 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCAL_READ_POLL: Duration = Duration::from_millis(30);
-const BIND_PEER_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct Socks5Options {
@@ -69,6 +68,8 @@ pub struct Socks5Options {
     pub bind_port_min: Option<u16>,
     /// BIND 入站对端端口范围上限（含；`None` 不限制）。
     pub bind_port_max: Option<u16>,
+    /// BIND 空闲超时（秒，默认 120；0 表示关闭）：涵盖等待入站对端与桥接期间无流量。
+    pub bind_idle_timeout_secs: u64,
 }
 
 impl Default for Socks5Options {
@@ -89,6 +90,7 @@ impl Default for Socks5Options {
             bind_denied_cidrs: Vec::new(),
             bind_port_min: None,
             bind_port_max: None,
+            bind_idle_timeout_secs: 120,
         }
     }
 }
@@ -637,6 +639,8 @@ struct ConnectionContext {
     /// BIND 在目标侧监听的地址字面量。
     bind_host: String,
     bind_peer_policy: BindPeerPolicy,
+    /// BIND 空闲超时；`None` 表示不启用（配置为 0）。
+    bind_idle_timeout: Option<Duration>,
     tunnel_id: String,
     auth_limiter: Arc<AuthLimiter>,
     audit: Option<SocksAuditSink>,
@@ -741,6 +745,8 @@ impl Socks5TunnelServer {
             options.bind_port_min,
             options.bind_port_max,
         )?;
+        let bind_idle_timeout = (options.bind_idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(options.bind_idle_timeout_secs));
         let auth_limiter = Arc::new(AuthLimiter::new(
             options.auth_max_failures,
             options.auth_username_max_failures,
@@ -756,6 +762,7 @@ impl Socks5TunnelServer {
             client: client.clone(),
             bind_host,
             bind_peer_policy,
+            bind_idle_timeout,
             tunnel_id: tunnel_id.clone(),
             auth_limiter: Arc::clone(&auth_limiter),
             audit,
@@ -1558,13 +1565,24 @@ fn handle_connect(mut client: TcpStream, ctx: Arc<ConnectionContext>, host: Stri
         generation,
         rx,
         events,
-        (Vec::new(), Vec::new()),
+        BridgeOptions {
+            from_tunnel: Vec::new(),
+            to_tunnel: Vec::new(),
+            idle_timeout: None,
+        },
     );
 }
 
+struct BridgeOptions {
+    /// 已解出的首段下行数据（BIND 对端可能抢跑）。
+    from_tunnel: Vec<u8>,
+    /// 对端确认前本地已写入的待发数据。
+    to_tunnel: Vec<u8>,
+    /// 空闲超时（BIND 启用；CONNECT 为 None）。
+    idle_timeout: Option<Duration>,
+}
+
 /// 把本地 SOCKS5 TCP 连接与一条逻辑流双向桥接（CONNECT / BIND 建立后共用）。
-/// `initial_from_tunnel` 为已解出的首段下行数据（BIND 对端可能抢跑），
-/// `initial_to_tunnel` 为对端确认前本地已写入的待发数据。
 fn bridge_stream(
     mut client: TcpStream,
     ctx: &ConnectionContext,
@@ -1572,9 +1590,13 @@ fn bridge_stream(
     generation: u64,
     rx: mpsc::Receiver<PumpEvent>,
     mut events: VecDeque<PumpEvent>,
-    prelude: (Vec<u8>, Vec<u8>),
+    options: BridgeOptions,
 ) {
-    let (initial_from_tunnel, initial_to_tunnel) = prelude;
+    let BridgeOptions {
+        from_tunnel: initial_from_tunnel,
+        to_tunnel: initial_to_tunnel,
+        idle_timeout,
+    } = options;
     let _ = client.set_read_timeout(Some(LOCAL_READ_POLL));
     let _ = client.set_write_timeout(Some(Duration::from_secs(10)));
     if !initial_from_tunnel.is_empty() && client.write_all(&initial_from_tunnel).is_err() {
@@ -1587,9 +1609,15 @@ fn bridge_stream(
     let mut local_fin = false;
     let mut local_fin_sent = false;
     let mut remote_fin = false;
+    let mut last_activity = Instant::now();
 
     'bridge: loop {
         if ctx.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(limit) = idle_timeout
+            && last_activity.elapsed() >= limit
+        {
             break;
         }
         // 1) 投递隧道下行事件（Data / Fin / Reset / Closed）
@@ -1607,6 +1635,7 @@ fn bridge_stream(
             match event {
                 PumpEvent::Opened | PumpEvent::WindowUpdated => {}
                 PumpEvent::Data(bytes) => {
+                    last_activity = Instant::now();
                     if client.write_all(&bytes).is_err() {
                         break 'bridge;
                     }
@@ -1665,6 +1694,7 @@ fn bridge_stream(
                     true
                 }
                 Ok(count) => {
+                    last_activity = Instant::now();
                     if pending.is_empty() {
                         match pump_send(&ctx.inner, stream_id, generation, &buf[..count]) {
                             Ok(0) => pending.extend_from_slice(&buf[..count]),
@@ -1731,18 +1761,27 @@ fn parse_bind_addr(payload: &[u8]) -> Option<SocketAddr> {
         .ok()
 }
 
+enum BindPeerReject {
+    /// 守卫/对端 CIDR/端口策略拒绝：该候选对端被关闭，监听继续等待后续入站连接。
+    Policy,
+    /// 期望对端不匹配或域名解析失败：整个 BIND 以该 SOCKS 应答码失败结束。
+    Mismatch(u8),
+}
+
 fn validate_bind_peer(
     ctx: &ConnectionContext,
     expected_host: &str,
     expected_port: u16,
     peer: SocketAddr,
-) -> Result<(), u8> {
+) -> Result<(), BindPeerReject> {
     if ctx.guard.check(&peer.ip().to_string()).is_err() {
-        return Err(0x02);
+        return Err(BindPeerReject::Policy);
     }
-    ctx.bind_peer_policy.check(peer)?;
+    if ctx.bind_peer_policy.check(peer).is_err() {
+        return Err(BindPeerReject::Policy);
+    }
     if expected_port != 0 && peer.port() != expected_port {
-        return Err(0x02);
+        return Err(BindPeerReject::Mismatch(0x02));
     }
     let wildcard = expected_host.is_empty() || expected_host == "0.0.0.0" || expected_host == "::";
     if wildcard {
@@ -1752,12 +1791,12 @@ fn validate_bind_peer(
         if peer.ip() == ip {
             return Ok(());
         }
-        return Err(0x02);
+        return Err(BindPeerReject::Mismatch(0x02));
     }
     match ctx.client.resolve_host(expected_host) {
         Ok(ips) if ips.iter().any(|ip| *ip == peer.ip()) => Ok(()),
-        Ok(_) => Err(0x02),
-        Err(_) => Err(0x04),
+        Ok(_) => Err(BindPeerReject::Mismatch(0x02)),
+        Err(_) => Err(BindPeerReject::Mismatch(0x04)),
     }
 }
 
@@ -1864,12 +1903,41 @@ fn handle_bind(
 
     // 等待对端入站（PEER 控制记录）；同时检测 SOCKS 客户端断开并缓存抢跑数据
     let mut early_client = Vec::new();
-    let peer_deadline = Instant::now() + BIND_PEER_TIMEOUT;
-    let peer = loop {
+    let mut peer_deadline = ctx.bind_idle_timeout.map(|limit| Instant::now() + limit);
+    let peer = 'wait_peer: loop {
         match take_bind_record(&mut recv_buf) {
             Ok(Some((2, payload))) => {
                 if let Some(addr) = parse_bind_addr(&payload) {
-                    break addr;
+                    match validate_bind_peer(&ctx, &expected_host, expected_port, addr) {
+                        Ok(()) => {
+                            // 通知 daemon 接受该候选对端，开始将其 socket 作为桥接端
+                            if pump_send(&ctx.inner, stream_id, generation, &[1, 0, 0, 0, 0])
+                                .is_err()
+                            {
+                                cleanup_stream(&ctx.inner, stream_id, generation);
+                                return;
+                            }
+                            break 'wait_peer addr;
+                        }
+                        Err(BindPeerReject::Policy) => {
+                            // 策略拒绝该候选：关闭它并继续监听后续入站连接
+                            if pump_send(&ctx.inner, stream_id, generation, &[2, 0, 0, 0, 0])
+                                .is_err()
+                            {
+                                cleanup_stream(&ctx.inner, stream_id, generation);
+                                return;
+                            }
+                            recv_buf.clear();
+                            peer_deadline =
+                                ctx.bind_idle_timeout.map(|limit| Instant::now() + limit);
+                            continue 'wait_peer;
+                        }
+                        Err(BindPeerReject::Mismatch(code)) => {
+                            cleanup_stream(&ctx.inner, stream_id, generation);
+                            let _ = send_socks_reply_addr(&mut client, code, None);
+                            return;
+                        }
+                    }
                 }
                 cleanup_stream(&ctx.inner, stream_id, generation);
                 let _ = send_socks_reply_addr(&mut client, 0x01, None);
@@ -1883,7 +1951,9 @@ fn handle_bind(
                 return;
             }
         }
-        if ctx.stop.load(Ordering::Relaxed) || Instant::now() >= peer_deadline {
+        if ctx.stop.load(Ordering::Relaxed)
+            || peer_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
             cleanup_stream(&ctx.inner, stream_id, generation);
             let _ = send_socks_reply_addr(&mut client, 0x04, None);
             return;
@@ -1937,11 +2007,6 @@ fn handle_bind(
         }
     };
 
-    if let Err(code) = validate_bind_peer(&ctx, &expected_host, expected_port, peer) {
-        cleanup_stream(&ctx.inner, stream_id, generation);
-        let _ = send_socks_reply_addr(&mut client, code, None);
-        return;
-    }
     if send_socks_reply_addr(&mut client, 0x00, Some(peer)).is_err() {
         cleanup_stream(&ctx.inner, stream_id, generation);
         return;
@@ -1954,7 +2019,11 @@ fn handle_bind(
         generation,
         rx,
         events,
-        (leftover_from_tunnel, early_client),
+        BridgeOptions {
+            from_tunnel: leftover_from_tunnel,
+            to_tunnel: early_client,
+            idle_timeout: ctx.bind_idle_timeout,
+        },
     );
 }
 
@@ -2643,6 +2712,7 @@ mod tests {
                 bind_allowed_cidrs: vec!["127.0.0.0/8".into()],
                 bind_port_min: Some(1),
                 bind_port_max: Some(65535),
+                bind_idle_timeout_secs: 2,
                 ..Socks5Options::default()
             },
         )
@@ -2695,7 +2765,14 @@ mod tests {
         let mut from_peer = [0u8; 9];
         ctrl.read_exact(&mut from_peer).unwrap();
         assert_eq!(&from_peer, b"from-peer");
-        ctrl.shutdown(Shutdown::Both).ok();
+        // 空闲超时（bindIdleTimeoutSecs=2）：无流量后关闭 SOCKS 连接与对端
+        std::thread::sleep(Duration::from_millis(2300));
+        let mut idle_end = [0u8; 1];
+        let idle_read = ctrl.read(&mut idle_end);
+        assert!(
+            matches!(idle_read, Ok(0) | Err(_)),
+            "BIND 桥接空闲超时应关闭连接：{idle_read:?}"
+        );
         peer_handle.join().unwrap();
 
         // 2) 指定期望对端不匹配：对端连入后第二应答必须失败（rep=0x02）
@@ -2987,8 +3064,9 @@ mod tests {
                 username: None,
                 password: None,
                 bind_host: "127.0.0.1".into(),
-                // 只允许 10.0.0.0/8 对端，实际连入为 127.0.0.1 → 应拒绝
+                // 只允许 10.0.0.0/8 对端，实际连入为 127.0.0.1 → 应逐个拒绝
                 bind_allowed_cidrs: vec!["10.0.0.0/8".into()],
+                bind_idle_timeout_secs: 1,
                 ..Socks5Options::default()
             },
         )
@@ -3005,15 +3083,30 @@ mod tests {
         ctrl.read_exact(&mut first).unwrap();
         assert_eq!(first[1], 0x00);
         let bound_port = u16::from_be_bytes([first[8], first[9]]);
-        let peer = std::thread::spawn(move || {
-            let _ = TcpStream::connect(("127.0.0.1", bound_port));
-            std::thread::sleep(Duration::from_millis(300));
-        });
+
+        // 连续两个入站对端都不在白名单：每个都被关闭，监听器继续保持
+        for attempt in 0..2 {
+            let peer = std::thread::spawn(move || {
+                let mut stream = TcpStream::connect(("127.0.0.1", bound_port))
+                    .expect("对端连接目标侧 BIND 监听端口");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut end = [0u8; 1];
+                matches!(stream.read(&mut end), Ok(0) | Err(_))
+            });
+            assert!(
+                peer.join().unwrap(),
+                "第 {} 个不符合 BIND 策略的对端应被关闭",
+                attempt + 1
+            );
+        }
+
+        // 无合格对端且静默超过 bindIdleTimeoutSecs=1 → 第二应答超时失败 rep=0x04
         let mut second = [0u8; 10];
         ctrl.read_exact(&mut second).unwrap();
         assert_eq!(second[0], 0x05);
-        assert_eq!(second[1], 0x02, "对端不在 BIND CIDR 白名单应回 rep=0x02");
-        peer.join().unwrap();
+        assert_eq!(second[1], 0x04, "无合格对端时 BIND 空闲超时应回 rep=0x04");
         socks.stop();
         deployed.client.destroy();
     }

@@ -4543,6 +4543,7 @@ pub async fn tunnel_socks_start(
     bind_denied_cidrs: Option<Vec<String>>,
     bind_port_min: Option<u16>,
     bind_port_max: Option<u16>,
+    bind_idle_timeout_secs: Option<u64>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let audit_app = app.clone();
@@ -4565,6 +4566,8 @@ pub async fn tunnel_socks_start(
             bind_denied_cidrs: bind_denied_cidrs.unwrap_or_default(),
             bind_port_min,
             bind_port_max,
+            bind_idle_timeout_secs: bind_idle_timeout_secs
+                .unwrap_or(defaults.bind_idle_timeout_secs),
         };
         let gate = policy::GateRequest::new(
             "tunnel.socks_start",

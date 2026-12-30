@@ -7,6 +7,33 @@
 
 ## [未发布]
 
+### 新增（P5 BIND 多入站连接与空闲超时，2026-12-30）
+
+- **BIND 多入站候选**（`tunnel/socks5.rs` + PHP daemon）：
+  - PHP daemon 监听收到入站连接后不再立即关闭监听，而是暂存候选 socket 并向客户端
+    发送 `Peer` 控制记录、等待控制决定（`ACCEPT=[1,0,0,0,0]` / `REJECT=[2,0,0,0,0]`）；
+  - 客户端策略拒绝（`TargetGuard` / `bindAllowedCidrs` / `bindDeniedCidrs` /
+    `bindPortMin` / `bindPortMax`）时发送 `REJECT`，daemon 关闭该候选并继续监听后续
+    入站连接；合格候选发送 `ACCEPT` 后 daemon 关闭监听、切换为数据桥接并回第二应答；
+  - 期望对端不匹配/域名解析失败仍立即以失败第二应答结束；RESET/清理同时关闭监听、
+    挂起候选与当前 socket，避免泄漏。
+- **BIND 空闲超时**：
+  - `Socks5Options` / `tunnel_socks_start` 新增 `bind_idle_timeout_secs`（默认 120，
+    0 关闭）；`src/api.ts` 同步 `bindIdleTimeoutSecs`；
+  - 等待对端阶段超过空闲时间回第二应答 `rep=0x04` 并清理（每次候选被拒绝后重新计时）；
+  - 桥接阶段（`bridge_stream`）无上下行流量超过空闲时间自动关闭 SOCKS 连接并 RESET
+    目标流；CONNECT 流不启用该空闲超时。
+- **测试更新**：
+  - `socks5_bind_peer_policy_rejects_disallowed_peer`：连续两个不在白名单的入站候选均被
+    关闭且监听保持，静默超过 1s 后第二应答 `rep=0x04`；
+  - `socks5_bind_accepts_inbound_peer_through_real_php_carrier`：开启
+    `bindIdleTimeoutSecs=2`，完成往返后无流量 2.3s 验证连接被空闲超时关闭；期望对端
+    不匹配仍回 `rep=0x02`；后端 `dosword` 单测 310 项通过，前端 72 项通过。
+- **边界**：一个 BIND 关联最终仍只桥接一个合格对端（多候选为顺序评估，不支持多对端
+  并发复用）；策略/空闲参数为服务器级固定配置。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
+
 ### 新增（P5 BIND 期望对端 CIDR/端口范围策略，2026-12-30）
 
 - **BIND 入站对端策略**（`tunnel/socks5.rs` `BindPeerPolicy`）：

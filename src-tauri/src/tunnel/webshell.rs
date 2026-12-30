@@ -165,7 +165,7 @@ function dsw_daemon_main($base){
             if(!filter_var($ip,FILTER_VALIDATE_IP))$ip='127.0.0.1';
             $bound=$ip.':'.$portPart;
           }
-          $streams[$sid]=array('sock'=>$srv,'tid'=>$tid,'seq'=>0,'send_window'=>$pw,'out'=>'','client_fin'=>false,'target_fin'=>false,'shut'=>false,'udp'=>false,'inbuf'=>'','emit'=>dsw_bind_record(1,$bound),'bind'=>true,'listening'=>true,'peer'=>'');
+          $streams[$sid]=array('sock'=>$srv,'tid'=>$tid,'seq'=>0,'send_window'=>$pw,'out'=>'','client_fin'=>false,'target_fin'=>false,'shut'=>false,'udp'=>false,'inbuf'=>'','emit'=>dsw_bind_record(1,$bound),'bind'=>true,'listening'=>true,'peer'=>'','awaiting_decision'=>false,'pending_sock'=>null,'bind_ctrl'=>'');
           $outbox.=dsw_enc($tid,2,$sid,0,pack('N',262144));
           continue;
         }
@@ -192,13 +192,50 @@ function dsw_daemon_main($base){
             $streams[$sid]['inbuf']=substr($streams[$sid]['inbuf'],4+$ulen);
             @fwrite($streams[$sid]['sock'],$dgram);
           }
+        } elseif(!empty($streams[$sid]['bind']) && $streams[$sid]['awaiting_decision']){
+          $streams[$sid]['bind_ctrl'].=$payload;
+          while(isset($streams[$sid]) && $streams[$sid]['awaiting_decision'] && strlen($streams[$sid]['bind_ctrl'])>=5){
+            $tag=ord($streams[$sid]['bind_ctrl'][0]);
+            $clen=unpack('N',substr($streams[$sid]['bind_ctrl'],1,4))[1];
+            if($clen>1024){
+              $outbox.=dsw_enc($streams[$sid]['tid'],6,$sid,0,'');
+              if(!empty($streams[$sid]['pending_sock']))@fclose($streams[$sid]['pending_sock']);
+              @fclose($streams[$sid]['sock']);unset($streams[$sid]);break;
+            }
+            if(strlen($streams[$sid]['bind_ctrl'])<5+$clen) break;
+            $streams[$sid]['bind_ctrl']=substr($streams[$sid]['bind_ctrl'],5+$clen);
+            if($tag===1){
+              $psock=$streams[$sid]['pending_sock'];
+              if(!$psock){
+                $outbox.=dsw_enc($streams[$sid]['tid'],6,$sid,0,'');
+                @fclose($streams[$sid]['sock']);unset($streams[$sid]);break;
+              }
+              @fclose($streams[$sid]['sock']);
+              $streams[$sid]['sock']=$psock;
+              $streams[$sid]['pending_sock']=null;
+              $streams[$sid]['listening']=false;
+              $streams[$sid]['awaiting_decision']=false;
+              if($streams[$sid]['bind_ctrl']!==''){$streams[$sid]['out'].=$streams[$sid]['bind_ctrl'];$streams[$sid]['bind_ctrl']='';}
+              $last_activity=microtime(true);
+            } elseif($tag===2){
+              if(!empty($streams[$sid]['pending_sock']))@fclose($streams[$sid]['pending_sock']);
+              $streams[$sid]['pending_sock']=null;
+              $streams[$sid]['awaiting_decision']=false;
+              $streams[$sid]['bind_ctrl']='';
+              $last_activity=microtime(true);
+            } else {
+              $outbox.=dsw_enc($streams[$sid]['tid'],6,$sid,0,'');
+              if(!empty($streams[$sid]['pending_sock']))@fclose($streams[$sid]['pending_sock']);
+              @fclose($streams[$sid]['sock']);unset($streams[$sid]);break;
+            }
+          }
         } else {
           $streams[$sid]['out'].=$payload;
         }
       }
       elseif($type===4){if($plen===4){$delta=unpack('N',$payload)[1];$streams[$sid]['send_window']+=$delta;}}
       elseif($type===5){if($streams[$sid]['udp']){@fclose($streams[$sid]['sock']);unset($streams[$sid]);}else{$streams[$sid]['client_fin']=true;}}
-      elseif($type===6){@fclose($streams[$sid]['sock']);unset($streams[$sid]);}
+      elseif($type===6){if(!empty($streams[$sid]['pending_sock']))@fclose($streams[$sid]['pending_sock']);@fclose($streams[$sid]['sock']);unset($streams[$sid]);}
     }
     if($off<$len)$inbuf=substr($data,$off);
     foreach($streams as $sid=>$st){
@@ -222,7 +259,7 @@ function dsw_daemon_main($base){
         if($st['send_window']>0 && strlen($st['emit'])<262144)$read[]=$st['sock'];
       } elseif($st['bind']){
         if($st['listening']){
-          $read[]=$st['sock'];
+          if(!$st['awaiting_decision'])$read[]=$st['sock'];
         } else {
           if(!$st['target_fin'] && $st['send_window']>0)$read[]=$st['sock'];
           if($st['out']!=='')$write[]=$st['sock'];
@@ -316,9 +353,8 @@ function dsw_daemon_main($base){
               @stream_set_blocking($conn,false);
               $peer=(string)@stream_socket_get_name($conn,true);
               if($peer==='')$peer='0.0.0.0:0';
-              @fclose($sock);
-              $streams[$sid]['sock']=$conn;
-              $streams[$sid]['listening']=false;
+              $streams[$sid]['pending_sock']=$conn;
+              $streams[$sid]['awaiting_decision']=true;
               $streams[$sid]['peer']=$peer;
               $streams[$sid]['emit'].=dsw_bind_record(2,$peer);
               $last_activity=microtime(true);
@@ -373,7 +409,7 @@ function dsw_daemon_main($base){
   }
   if($puller)@fclose($puller);
   foreach($pending as $p){@fclose($p['sock']);}
-  foreach($streams as $st){@fclose($st['sock']);}
+  foreach($streams as $st){if(!empty($st['pending_sock']))@fclose($st['pending_sock']);@fclose($st['sock']);}
   @fclose($server);
   $info=dsw_daemon_info($base);
   if($info && isset($info['pid']) && (int)$info['pid']===getmypid())@unlink($base.'.daemon');
