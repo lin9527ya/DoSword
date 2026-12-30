@@ -58,6 +58,9 @@ regex.workspace = true
 parking_lot.workspace = true
 ts-rs.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking", "charset", "cookies", "socks"] }
+# WebSocket FullDuplex 载体：直接复用 reqwest 已引入的 rustls/ring 与根证书
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
 dosword-sdk = { path = "../crates/dosword-sdk" }
 dosword-plugin-echo = { path = "../crates/dosword-plugin-echo" }

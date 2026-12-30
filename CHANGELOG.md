@@ -7,6 +7,46 @@
 
 ## [未发布]
 
+### 新增（P5 WebSocket FullDuplex 与 ShortPoll 降级，2026-12-30）
+
+- **WebSocket FullDuplex 载体**（新增 `src-tauri/src/tunnel/ws.rs` + `PhpCarrierClient` 集成）：
+  - 同步 RFC 6455 客户端：`?op=ws` + `X-DSW-Tunnel-Token` Upgrade，内置 SHA-1 校验
+    `Sec-WebSocket-Accept`，支持 `ws://` / `wss://`（rustls，`tls_verify` 遵循设置）；
+  - 独立 I/O 线程读写解耦：写路径 mpsc 队列，读路径 20ms 超时轮询解析二进制/续帧/
+    掩码控制帧（ping 自动回 pong、close 清理），完整隧道帧派发到通道；
+  - `PhpCarrierClient::probe` 在 `ping` 声明 `websocket:true` 时实际发起一次 Upgrade
+    验证（配置上游代理时跳过）；`enable_full_duplex()` 后 `push_frames` 将一批帧编码为
+    一条二进制 WS 消息、`pull_stream` 按 `max_ms` 窗口消费下行帧，`stop_pull` 通过
+    `pull_stop` 唤醒而不关闭连接；
+  - Node 独立端点（`node endpoint.js [port]`）新增 `upgrade` 处理：鉴权、握手、WS 分帧，
+    并以与 HTTP pull 相同的 TCP 多流状态机双向转发；ping 在独立模式声明
+    `websocket:true`，CGI 模式不声明；其它运行时/无 WS 端点回退 HTTP 载体。
+- **ShortPoll 降级**：
+  - `deploy_runtime_carrier` 在 `select_carrier` 得 ShortPoll 时尝试启用常驻端点
+    （目前仅 PHP daemon），成功则 `client.set_short_poll(true)` 并保留 ShortPoll
+    决策；非持久端点删除端点并明确拒绝；
+  - `pull_stream` 在 ShortPoll 模式以 `SHORT_POLL_WINDOW_MS=300ms` 循环执行短 `pull`
+    （每次携带 daemon outbox 游标续传，受 `max_ms` 总窗口与 `pull_stop` 控制），
+    上行仍走短 POST `push`，可穿透强制缓冲反代并保持目标连接；
+  - `PhpCarrierClient` 新增 `is_full_duplex()` / `is_short_poll()` /
+    `set_short_poll()` / `enable_full_duplex()`。
+- **测试与依赖**：
+  - 依赖新增 `rustls`（ring/std/tls12）与 `webpki-roots`（复用现有 Cargo.lock 中
+    reqwest 已引入的版本/缓存）；
+  - 新增 `ws::tests::rfc6455_accept_vector_and_sha1` 与
+    `extracts_fragmented_and_control_frames`；
+  - 新增 `webshell::tests::node_standalone_websocket_full_duplex_round_trip`
+    （Node 独立端点真实 WS：probe Upgrade → FullDuplex → 小载荷 + 200 KiB 往返）；
+  - 新增 `webshell::tests::php_buffered_proxy_falls_back_to_short_poll_with_persistent_daemon`
+    （`BufferingProxy` + PHP daemon：probe 判定缓冲 → ShortPoll → 两次 transact）；
+  - 新增测试夹具 `BufferingProxy`（强制缓冲响应反代）；
+  - 后端 `dosword` 单测 331 项通过，前端 76 项通过（未改动）。
+- **边界**：WebSocket 服务端仅 Node 独立端点实现，PHP/JSP/ASPX/Python 端点仍走 HTTP
+  （配置上游代理时不尝试 WS）；`wss://` 已接入 rustls 但测试仅覆盖 `ws://`；
+  ShortPoll 需 PHP 常驻 daemon，非 PHP 端点缓冲时仍拒绝；HTTP/2 双向流与
+  `HalfDuplexChunked` 未实现。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
 ### 新增（P5 其它运行时隧道端点，2026-12-30）
 
 - **运行时隧道端点模板块**（新增 `src-tauri/src/tunnel/endpoints.rs`）：

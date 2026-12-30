@@ -1504,7 +1504,289 @@ async function doPull(params, out) {
   out.end();
 }
 
-async function handle(method, params, token, readBody, out) {
+
+function wsFrame(opcode, payload) {
+  const p = Buffer.isBuffer(payload) ? payload : Buffer.from(payload || "");
+  let header;
+  if (p.length < 126) {
+    header = Buffer.from([0x80 | opcode, p.length]);
+  } else if (p.length <= 65535) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(p.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(p.length), 2);
+  }
+  return Buffer.concat([header, p]);
+}
+function parseWsClientFrames(state, chunk) {
+  if (chunk && chunk.length) state.buf = Buffer.concat([state.buf, chunk]);
+  const out = [];
+  while (state.buf.length >= 2) {
+    const b0 = state.buf[0];
+    const b1 = state.buf[1];
+    const fin = (b0 & 0x80) !== 0;
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let len = b1 & 0x7f;
+    let off = 2;
+    if (len === 126) {
+      if (state.buf.length < 4) break;
+      len = state.buf.readUInt16BE(2);
+      off = 4;
+    } else if (len === 127) {
+      if (state.buf.length < 10) break;
+      const rawLen = state.buf.readBigUInt64BE(2);
+      if (rawLen > BigInt(8 * 1024 * 1024)) { state.error = "ws frame too large"; break; }
+      len = Number(rawLen);
+      off = 10;
+    }
+    if (!masked) { state.error = "ws frame not masked"; break; }
+    if (len > 8 * 1024 * 1024) { state.error = "ws frame too large"; break; }
+    if (state.buf.length < off + 4 + len) break;
+    const mask = state.buf.subarray(off, off + 4);
+    const payload = Buffer.from(state.buf.subarray(off + 4, off + 4 + len));
+    for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+    state.buf = state.buf.subarray(off + 4 + len);
+    if (opcode === 0x8) { out.push({ opcode: 0x8, payload }); break; }
+    if (opcode === 0x9) { out.push({ opcode: 0x9, payload }); continue; }
+    if (opcode === 0xA) continue;
+    if (opcode === 0x2) {
+      if (!fin) { state.frag = payload; state.fragActive = true; }
+      else out.push({ opcode: 0x2, payload });
+    } else if (opcode === 0x0) {
+      if (!state.fragActive) { state.error = "ws bad continuation"; break; }
+      state.frag = Buffer.concat([state.frag, payload]);
+      if (fin) {
+        out.push({ opcode: 0x2, payload: state.frag });
+        state.frag = Buffer.alloc(0);
+        state.fragActive = false;
+      }
+    } else { state.error = "ws bad opcode"; break; }
+  }
+  return out;
+}
+
+function handleWsUpgrade(req, socket, head) {
+  const url = new URL(req.url || "/", "http://localhost");
+  if (url.searchParams.get("op") !== "ws") { socket.destroy(); return; }
+  const token = req.headers["x-dsw-tunnel-token"] || "";
+  if (!authOk(String(token))) {
+    socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 9\r\n\r\nAUTH_FAIL");
+    socket.destroy();
+    return;
+  }
+  const key = req.headers["sec-websocket-key"];
+  if (!key) {
+    socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  const accept = crypto.createHash("sha1")
+    .update(String(key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    .digest("base64");
+  socket.setNoDelay(true);
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  const state = {
+    buf: Buffer.from(head || []),
+    frag: Buffer.alloc(0),
+    fragActive: false,
+    error: null,
+    closed: false,
+    inbuf: Buffer.alloc(0),
+  };
+  const streams = new Map();
+  const wsWriteFrame = (opcode, payload) => {
+    if (state.closed) return;
+    try { socket.write(wsFrame(opcode, payload)); } catch (e) {}
+  };
+  const emit = (tid, typ, sid, seq, payload) => {
+    if (state.closed) return;
+    wsWriteFrame(0x2, enc(tid, typ, sid, seq, payload));
+  };
+  const streamFail = (st) => {
+    if (st.failed) return;
+    st.failed = true;
+    try { st.sock.destroy(); } catch (e) {}
+    if (streams.get(st.sid) === st) streams.delete(st.sid);
+    emit(st.tid, 6, st.sid, 0);
+  };
+  const streamFlush = (st) => {
+    if (st.failed || !st.connected) return;
+    if (st.outQueue.length > 0) {
+      const chunk = st.outQueue;
+      st.outQueue = Buffer.alloc(0);
+      try {
+        st.sock.write(chunk, () => {
+          if (st.failed) return;
+          st.acked += chunk.length;
+          if (st.acked >= INIT_WIN / 2) {
+            const delta = st.acked;
+            st.acked = 0;
+            emit(st.tid, 4, st.sid, 0, u32(delta));
+          }
+        });
+      } catch (e) { streamFail(st); return; }
+    }
+    if (st.clientFin && !st.shut && st.outQueue.length === 0) {
+      st.shut = true;
+      try { st.sock.end(); } catch (e) {}
+    }
+  };
+  const streamPump = (st) => {
+    if (st.failed) return;
+    while (st.pending.length > 0 && st.sendWindow > 0) {
+      const headChunk = st.pending[0];
+      const take = Math.min(headChunk.length, MAX_FRAME, st.sendWindow);
+      const piece = headChunk.subarray(0, take);
+      st.sendWindow -= take;
+      emit(st.tid, 3, st.sid, st.seq++, piece);
+      if (take === headChunk.length) st.pending.shift();
+      else st.pending[0] = headChunk.subarray(take);
+    }
+    if (st.pending.length > 0 || st.sendWindow <= 0) {
+      if (!st.paused) { st.paused = true; try { st.sock.pause(); } catch (e) {} }
+    } else if (st.paused) {
+      st.paused = false;
+      try { st.sock.resume(); } catch (e) {}
+    }
+  };
+  const processFrame = (f) => {
+    if (f.typ === 7) { emit(f.tid, 7, 0, 0); return; }
+    if (f.typ === 1) {
+      if (streams.has(f.sid) || f.payload.length < 4) {
+        emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      const pw = f.payload.readUInt32BE(0);
+      const target = f.payload.subarray(4).toString("utf8").trim();
+      if (!target || /[\s\x00-\x1f]/.test(target)) {
+        emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      let host = "";
+      let port = 0;
+      if (target.startsWith("[")) {
+        const end = target.indexOf("]");
+        if (end > 0) {
+          host = target.slice(1, end);
+          port = parseInt(target.slice(end + 2), 10);
+        }
+      } else {
+        const idx = target.lastIndexOf(":");
+        if (idx > 0) {
+          host = target.slice(0, idx);
+          port = parseInt(target.slice(idx + 1), 10);
+        }
+      }
+      if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+        emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      const sock = net.connect({ host, port });
+      sock.setNoDelay(true);
+      const st = {
+        sock, tid: f.tid, sid: f.sid, seq: 0, sendWindow: pw,
+        outQueue: Buffer.alloc(0), pending: [], clientFin: false,
+        targetFin: false, shut: false, connected: false, failed: false,
+        paused: false, acked: 0,
+      };
+      sock.on("connect", () => {
+        if (st.failed) return;
+        st.connected = true;
+        emit(st.tid, 2, st.sid, 0, u32(INIT_WIN));
+        streamFlush(st);
+      });
+      sock.on("data", (chunk) => {
+        if (st.failed) return;
+        st.pending.push(Buffer.from(chunk));
+        streamPump(st);
+      });
+      sock.on("end", () => {
+        if (st.failed || st.targetFin) return;
+        st.targetFin = true;
+        emit(st.tid, 5, st.sid, st.seq++);
+      });
+      sock.on("close", () => {
+        if (st.failed) return;
+        if (!st.targetFin) {
+          st.targetFin = true;
+          emit(st.tid, 5, st.sid, st.seq++);
+        }
+        st.failed = true;
+        if (streams.get(st.sid) === st) streams.delete(st.sid);
+      });
+      sock.on("error", () => streamFail(st));
+      streams.set(f.sid, st);
+      return;
+    }
+    const st = streams.get(f.sid);
+    if (!st || st.failed) return;
+    if (f.typ === 3) {
+      st.outQueue = Buffer.concat([st.outQueue, f.payload]);
+      streamFlush(st);
+    } else if (f.typ === 4 && f.payload.length === 4) {
+      st.sendWindow += f.payload.readUInt32BE(0);
+      streamPump(st);
+    } else if (f.typ === 5) {
+      st.clientFin = true;
+      if (st.connected && st.outQueue.length === 0 && !st.shut) {
+        st.shut = true;
+        try { st.sock.end(); } catch (e) {}
+      }
+    } else if (f.typ === 6) {
+      st.failed = true;
+      try { st.sock.destroy(); } catch (e) {}
+      streams.delete(f.sid);
+    }
+  };
+  const cleanup = () => {
+    if (state.closed) return;
+    state.closed = true;
+    for (const st of streams.values()) {
+      st.failed = true;
+      try { st.sock.destroy(); } catch (e) {}
+    }
+    streams.clear();
+  };
+  const processSocketData = (chunk) => {
+    if (state.error || state.closed) return;
+    const messages = parseWsClientFrames(state, chunk);
+    for (const message of messages) {
+      if (message.opcode === 0x8) {
+        wsWriteFrame(0x8, Buffer.alloc(0));
+        state.closed = true;
+        try { socket.end(); } catch (e) {}
+        cleanup();
+        return;
+      }
+      if (message.opcode === 0x9) {
+        wsWriteFrame(0xA, message.payload);
+        continue;
+      }
+      if (message.opcode === 0x2) {
+        const parsed = parseFrames(Buffer.concat([state.inbuf, message.payload]));
+        state.inbuf = parsed.rest;
+        for (const frame of parsed.frames) processFrame(frame);
+      }
+    }
+    if (state.error) {
+      wsWriteFrame(0x8, Buffer.from([0x03, 0xe8]));
+      try { socket.end(); } catch (e) {}
+      cleanup();
+    }
+  };
+  socket.on("data", (chunk) => processSocketData(chunk));
+  socket.on("error", cleanup);
+  socket.on("close", cleanup);
+  if (state.buf.length > 0) processSocketData(Buffer.alloc(0));
+}
+
+async function handle(method, params, token, readBody, out, wsAvailable) {
   if (!authOk(token)) {
     out.start("text/plain", "403 Forbidden");
     out.write(Buffer.from("AUTH_FAIL"));
@@ -1513,7 +1795,9 @@ async function handle(method, params, token, readBody, out) {
   }
   const op = params.get("op") || "ping";
   if (op === "ping") {
-    sendJson(out, { ok: true, runtime: "node", version: process.version });
+    const info = { ok: true, runtime: "node", version: process.version };
+    if (wsAvailable) info.websocket = true;
+    sendJson(out, info);
     return;
   }
   if (op === "start") {
@@ -1604,7 +1888,7 @@ async function runCgi() {
   const token = process.env.HTTP_X_DSW_TUNNEL_TOKEN || "";
   const params = new URLSearchParams(process.env.QUERY_STRING || "");
   const method = process.env.REQUEST_METHOD || "GET";
-  try { await handle(method, params, token, readCgiBody, out); } catch (e) {}
+  try { await handle(method, params, token, readCgiBody, out, false); } catch (e) {}
 }
 
 function runServer() {
@@ -1625,8 +1909,12 @@ function runServer() {
       req.on("end", () => resolve(tooBig ? Buffer.alloc(MAX_PUSH + 1) : Buffer.concat(chunks)));
       req.on("error", () => resolve(Buffer.concat(chunks)));
     });
-    void handle(req.method || "GET", params, String(token), readBody, out)
+    void handle(req.method || "GET", params, String(token), readBody, out, true)
       .catch(() => { try { out.end(); } catch (e) {} });
+  });
+  server.on("upgrade", (req, socket, head) => {
+    try { handleWsUpgrade(req, socket, head); }
+    catch (e) { try { socket.destroy(); } catch (_) {} }
   });
   server.listen(port, "0.0.0.0", () => {});
 }

@@ -21,6 +21,7 @@
 
 use std::io::{self, Read};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -45,6 +46,8 @@ pub const MAX_PUSH_BYTES: usize = 1024 * 1024;
 pub const MAX_PULL_WINDOW_MS: u64 = 30_000;
 /// 默认 `pull` 流式窗口（毫秒）。
 pub const DEFAULT_PULL_WINDOW_MS: u64 = 15_000;
+/// ShortPoll 降级时每次短轮询的拉取窗口（毫秒）。
+pub const SHORT_POLL_WINDOW_MS: u64 = 300;
 
 const PHP_TUNNEL_TEMPLATE: &str = r##"<?php
 @ini_set('display_errors','0');@error_reporting(0);@set_time_limit(0);
@@ -636,6 +639,14 @@ pub struct PhpCarrierClient {
     persistent: Arc<AtomicBool>,
     /// 常驻模式下服务端 outbox 的绝对字节游标（最后已处理完整帧的末尾偏移）。
     cursor: Arc<AtomicU64>,
+    /// WebSocket FullDuplex 连接配置（从 AppSettings 提取）。
+    ws_config: super::ws::WsConfig,
+    /// 已建立的 WebSocket FullDuplex 会话（`Some` 时收发走全双工连接）。
+    ws: Arc<Mutex<Option<Arc<super::ws::WsSession>>>>,
+    /// ShortPoll 降级标记：`pull_stream` 内部循环执行短窗口拉取。
+    short_poll: Arc<AtomicBool>,
+    /// ShortPoll/WebSocket 当前拉取循环的提前停止标记（`stop_pull` 唤醒）。
+    pull_stop: Arc<AtomicBool>,
 }
 
 impl PhpCarrierClient {
@@ -650,12 +661,53 @@ impl PhpCarrierClient {
             client: crate::protocol::transport::build_client(settings),
             persistent: Arc::new(AtomicBool::new(false)),
             cursor: Arc::new(AtomicU64::new(0)),
+            ws_config: super::ws::WsConfig::from_settings(settings),
+            ws: Arc::new(Mutex::new(None)),
+            short_poll: Arc::new(AtomicBool::new(false)),
+            pull_stop: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn ws_session(&self) -> Option<Arc<super::ws::WsSession>> {
+        self.ws
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
+    }
+
+    /// 当前是否使用 WebSocket FullDuplex 载体。
+    pub fn is_full_duplex(&self) -> bool {
+        self.ws_session().is_some()
+    }
+
+    /// 当前是否使用 ShortPoll 短轮询降级。
+    pub fn is_short_poll(&self) -> bool {
+        self.short_poll.load(Ordering::SeqCst)
+    }
+
+    /// 建立 WebSocket FullDuplex 连接并切换 `push_frames` / `pull_stream` 到全双工路径。
+    pub fn enable_full_duplex(&self) -> Result<(), String> {
+        let session =
+            super::ws::WsSession::connect(&self.endpoint_url, &self.token, &self.ws_config)?;
+        *self
+            .ws
+            .lock()
+            .map_err(|_| "WebSocket 状态锁异常".to_string())? = Some(session);
+        self.short_poll.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// 启用/关闭 ShortPoll 降级（部署器在探测到反代强制缓冲时开启）。
+    pub fn set_short_poll(&self, enabled: bool) {
+        self.short_poll.store(enabled, Ordering::SeqCst);
     }
 
     /// 启用常驻 PHP 端点（`?op=start` 拉起后台 CLI daemon）。
     /// 返回是否处于常驻模式；失败时保持旧版每请求载体路径（`false`）。
     pub fn ensure_persistent(&self) -> bool {
+        if self.is_full_duplex() {
+            return false;
+        }
         let response = self
             .client
             .get(self.op_url("start", &[]))
@@ -827,10 +879,22 @@ impl PhpCarrierClient {
 
     /// 完整能力探测（心跳/空闲上限取保守值），交给 `select_carrier` 决策。
     pub fn probe(&self) -> Result<CarrierProbe, String> {
-        let _ = self.ping()?;
+        let ping = self.ping()?;
         let stream_ok = self.probe_stream();
+        // 端点若在 ping 中声明支持 WebSocket，则实际发起一次 Upgrade 握手验证
+        // （同时验证反代是否透传 Upgrade，不仅信任端点声明）。
+        let upgrade_supported = self.ws_config.allowed
+            && ping.get("websocket") == Some(&Value::Bool(true))
+            && match super::ws::WsSession::connect(&self.endpoint_url, &self.token, &self.ws_config)
+            {
+                Ok(session) => {
+                    session.close();
+                    true
+                }
+                Err(_) => false,
+            };
         Ok(CarrierProbe {
-            upgrade_supported: false,
+            upgrade_supported,
             chunked_response_flush: false,
             request_streaming: false,
             buffering_detected: !stream_ok,
@@ -853,6 +917,10 @@ impl PhpCarrierClient {
                 "单次 push 超过上限（{} > {MAX_PUSH_BYTES}）",
                 body.len()
             ));
+        }
+        if let Some(session) = self.ws_session() {
+            session.send_binary(&body)?;
+            return Ok(body.len());
         }
         let response = self
             .client
@@ -886,7 +954,39 @@ impl PhpCarrierClient {
         max_ms: u64,
         mut on_frame: impl FnMut(Frame) -> bool,
     ) -> Result<(), String> {
+        if let Some(session) = self.ws_session() {
+            return session.recv_frames(max_ms.clamp(200, MAX_PULL_WINDOW_MS), &mut on_frame);
+        }
+        if self.is_short_poll() {
+            self.pull_stop.store(false, Ordering::SeqCst);
+            let deadline =
+                Instant::now() + Duration::from_millis(max_ms.clamp(200, MAX_PULL_WINDOW_MS));
+            loop {
+                if self.pull_stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(());
+                }
+                let window_ms = (remaining.as_millis() as u64).clamp(200, SHORT_POLL_WINDOW_MS);
+                let stopped = self.pull_http_once(window_ms, &mut on_frame)?;
+                if stopped || self.pull_stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+            }
+        }
         let max_ms = max_ms.clamp(200, MAX_PULL_WINDOW_MS);
+        let _ = self.pull_http_once(max_ms, &mut on_frame)?;
+        Ok(())
+    }
+
+    /// 执行一次 HTTP `pull` 拉取；返回 `true` 表示回调要求停止。
+    fn pull_http_once(
+        &self,
+        max_ms: u64,
+        on_frame: &mut impl FnMut(Frame) -> bool,
+    ) -> Result<bool, String> {
         let mut cursor = self.cursor.load(Ordering::SeqCst);
         let response = self
             .client
@@ -908,26 +1008,30 @@ impl PhpCarrierClient {
                 Ok(Some(frame)) => {
                     let frame_len = (FRAME_HEADER_LEN + frame.payload.len()) as u64;
                     if !on_frame(frame) {
-                        break;
+                        return Ok(true);
                     }
                     cursor = cursor.saturating_add(frame_len);
                     self.cursor.store(cursor, Ordering::SeqCst);
                 }
-                Ok(None) => break,
+                Ok(None) => return Ok(false),
                 Err(error) => {
                     if error.kind() == io::ErrorKind::InvalidData {
                         return Err(format!("隧道载体下行帧解析失败：{error}"));
                     }
                     // 连接被代理/窗口终止：当前帧未完成则游标未前移，下次重连重发。
-                    break;
+                    return Ok(false);
                 }
             }
         }
-        Ok(())
     }
 
     /// 通知服务端 pull 循环退出（用于客户端提前结束）。
     pub fn stop_pull(&self) {
+        self.pull_stop.store(true, Ordering::SeqCst);
+        if let Some(session) = self.ws_session() {
+            session.request_stop_pull();
+            return;
+        }
         let _ = self
             .client
             .get(self.op_url("stop", &[]))
@@ -938,6 +1042,9 @@ impl PhpCarrierClient {
 
     /// 清理服务端临时队列状态（关闭隧道时调用）。
     pub fn destroy(&self) {
+        if let Some(session) = self.ws_session() {
+            session.close();
+        }
         let _ = self
             .client
             .get(self.op_url("destroy", &[]))
@@ -1195,7 +1302,7 @@ pub fn deploy_runtime_carrier(
         let _ = protocol.delete_path(session, &remote_path, settings);
         return Err(format!("隧道载体上传成功但探测失败：{error}"));
     }
-    let probe = match client.probe() {
+    let mut probe = match client.probe() {
         Ok(probe) => probe,
         Err(error) => {
             let _ = protocol.delete_path(session, &remote_path, settings);
@@ -1203,22 +1310,35 @@ pub fn deploy_runtime_carrier(
             return Err(format!("隧道载体能力探测失败：{error}"));
         }
     };
-    let decision = super::carrier::select_carrier(&probe);
-    if decision.mode == CarrierMode::ShortPoll {
-        let _ = protocol.delete_path(session, &remote_path, settings);
-        client.destroy();
-        return Err(format!(
-            "目标链路缓冲了流式响应，无法建立 {} DualChannel 隧道端点（请关闭反代缓冲或改用其它载体）",
-            runtime.label()
-        ));
+    let mut decision = crate::tunnel::carrier::select_carrier(&probe);
+    if decision.mode == CarrierMode::FullDuplex
+        && let Err(_error) = client.enable_full_duplex()
+    {
+        // Upgrade 握手失败（例如反代拦截）：去掉全双工能力后按原优先级降级。
+        probe.upgrade_supported = false;
+        decision = super::carrier::select_carrier(&probe);
     }
-    // 仅 PHP 端点支持常驻 CLI daemon；其它运行时保持非持久每 pull 窗口模式。
-    let persistent = if runtime == TunnelRuntime::Php {
+    let mut persistent = false;
+    if decision.mode == CarrierMode::ShortPoll {
+        // ShortPoll 依赖常驻端点跨短轮询请求保持目标流状态；目前仅 PHP daemon 提供。
+        if runtime == TunnelRuntime::Php {
+            let _ = client.ensure_persistent();
+            persistent = client.is_persistent();
+        }
+        if !persistent {
+            let _ = protocol.delete_path(session, &remote_path, settings);
+            client.destroy();
+            return Err(format!(
+                "目标链路缓冲了流式响应，且 {} 端点无法启用常驻模式，不能建立 ShortPoll 隧道载体（请关闭反代缓冲或改用其它载体）",
+                runtime.label()
+            ));
+        }
+        client.set_short_poll(true);
+    } else if decision.mode != CarrierMode::FullDuplex && runtime == TunnelRuntime::Php {
+        // 仅 PHP 端点支持常驻 CLI daemon；其它运行时保持非持久每 pull 窗口模式。
         let _ = client.ensure_persistent();
-        client.is_persistent()
-    } else {
-        false
-    };
+        persistent = client.is_persistent();
+    }
     Ok(DeployedCarrier {
         runtime,
         persistent,
@@ -1453,5 +1573,120 @@ mod tests {
             .expect("经 Node 端点完成往返");
         assert_eq!(reply, b"JS:hello node endpoint");
         deployed.client.destroy();
+    }
+
+    #[test]
+    fn node_standalone_websocket_full_duplex_round_trip() {
+        if !tool_available("node") {
+            eprintln!("跳过：未检测到 node");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dsw-tunnel-ws-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "ws-full-duplex-test-token";
+        let token_hash = crate::policy::sha256_hex(token);
+        let payload = crate::tunnel::endpoints::build_payload(TunnelRuntime::Node, &token_hash)
+            .expect("构建 Node 端点载荷");
+        let script = dir.join("tunnel.js");
+        std::fs::write(&script, payload).unwrap();
+        let port = free_port();
+        let mut child = std::process::Command::new("node")
+            .arg(&script)
+            .arg(port.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动 Node 独立隧道服务");
+        assert!(
+            crate::protocol::wait_http_ready(port, 10_000),
+            "Node 独立隧道服务未就绪"
+        );
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(
+            format!("http://127.0.0.1:{port}/shell.js"),
+            token,
+            &settings,
+        );
+        let probe = client.probe().expect("探测 Node WebSocket 载体");
+        assert!(
+            probe.upgrade_supported,
+            "独立 Node 端点应声明并接受 WebSocket Upgrade"
+        );
+        let decision = crate::tunnel::carrier::select_carrier(&probe);
+        assert_eq!(decision.mode, CarrierMode::FullDuplex);
+        client
+            .enable_full_duplex()
+            .expect("建立 WebSocket 全双工会话");
+        assert!(client.is_full_duplex());
+
+        let target = EchoTarget::start(b"WS:");
+        let reply = client
+            .transact(&target.addr(), b"hello ws full duplex", 5000)
+            .expect("经 WebSocket FullDuplex 完成小载荷往返");
+        assert_eq!(reply, b"WS:hello ws full duplex");
+
+        let big_target = EchoTarget::start(b"WSBIG:");
+        let big = vec![b'w'; 200 * 1024];
+        let big_reply = client
+            .transact(&big_target.addr(), &big, 10_000)
+            .expect("经 WebSocket FullDuplex 完成大载荷往返");
+        assert_eq!(big_reply.len(), 6 + big.len());
+        assert_eq!(&big_reply[..6], b"WSBIG:");
+        assert_eq!(&big_reply[6..], &big[..]);
+
+        client.destroy();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn php_buffered_proxy_falls_back_to_short_poll_with_persistent_daemon() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-shortpoll-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let php = PhpServer::start(dir.clone());
+        let proxy = BufferingProxy::start(php.port);
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", proxy.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("经缓冲反代部署 PHP ShortPoll 载体");
+        assert_eq!(deployed.decision.mode, CarrierMode::ShortPoll);
+        assert!(deployed.persistent, "ShortPoll 需要常驻 PHP daemon");
+        assert!(deployed.client.is_short_poll());
+
+        let target = EchoTarget::start(b"SP:");
+        let reply = deployed
+            .client
+            .transact(&target.addr(), b"hello short poll", 6000)
+            .expect("ShortPoll 短轮询往返");
+        assert_eq!(reply, b"SP:hello short poll");
+
+        let target2 = EchoTarget::start(b"SP2:");
+        let reply2 = deployed
+            .client
+            .transact(&target2.addr(), b"second short poll", 6000)
+            .expect("ShortPoll 连续第二次往返");
+        assert_eq!(reply2, b"SP2:second short poll");
+
+        deployed.client.destroy();
+        drop(proxy);
+        drop(php);
     }
 }

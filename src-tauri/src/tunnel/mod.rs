@@ -18,6 +18,7 @@ pub mod frame;
 pub mod mux;
 pub mod socks5;
 pub mod webshell;
+mod ws;
 
 #[cfg(test)]
 pub(crate) mod test_util;

@@ -192,6 +192,87 @@ impl Drop for CgiServer {
     }
 }
 
+/// 强制缓冲响应体的 HTTP 反代测试夹具：等待上游响应完整结束后再一次性返回，
+/// 用于验证 `probe_stream` 检测缓冲与 `ShortPoll` 降级路径。
+pub(crate) struct BufferingProxy {
+    child: Child,
+    pub(crate) port: u16,
+}
+
+impl BufferingProxy {
+    pub(crate) fn start(upstream_port: u16) -> Self {
+        let port = free_port();
+        let script = r#"
+import http.server, http.client, sys
+UP = int(sys.argv[2])
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    wbufsize = 0
+    def log_message(self, *a): pass
+    def do_GET(self): self.proxy()
+    def do_POST(self): self.proxy()
+    def proxy(self):
+        length = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(length) if length > 0 else None
+        headers = {}
+        for key, value in self.headers.items():
+            if key.lower() in ('host', 'connection', 'accept-encoding', 'content-length'):
+                continue
+            headers[key] = value
+        if body is not None:
+            headers['Content-Length'] = str(len(body))
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', UP, timeout=15)
+            conn.request(self.command, self.path,
+                         body=body if body is not None else None, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            status = resp.status
+            out_headers = resp.getheaders()
+            conn.close()
+        except Exception as exc:
+            data = ('proxy error: ' + str(exc)).encode()
+            status = 502
+            out_headers = [('Content-Type', 'text/plain')]
+        self.send_response(status)
+        for key, value in out_headers:
+            if key.lower() in ('transfer-encoding', 'connection', 'content-length'):
+                continue
+            self.send_header(key, value)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.wfile.write(data)
+        self.wfile.flush()
+http.server.ThreadingHTTPServer.allow_reuse_address = True
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)
+srv.daemon_threads = True
+srv.serve_forever()
+"#;
+        let child = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(port.to_string())
+            .arg(upstream_port.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动缓冲反代测试夹具");
+        let proxy = Self { child, port };
+        if !crate::protocol::wait_http_ready(port, 10_000) {
+            panic!("缓冲反代测试夹具未在预期时间内就绪");
+        }
+        proxy
+    }
+}
+
+impl Drop for BufferingProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// 一次性 TCP 目标：读完全部输入后回 `prefix + input` 并关闭连接。
 pub(crate) struct EchoTarget {
     pub(crate) port: u16,
