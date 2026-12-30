@@ -7,6 +7,34 @@
 
 ## [未发布]
 
+### 新增（P5 按用户名维度限速与手工解锁，2026-12-30）
+
+- **用户名维度限速**（`tunnel/socks5.rs`）：
+  - `AuthLimiter` 改为按源 IP 与用户名两个维度分别维护滑动窗口失败计数并独立锁定；
+  - `Socks5Options` / `tunnel_socks_start` 新增 `auth_username_max_failures`（默认 5，
+    0 关闭）；用户名状态表上限 2048 条并及时清理过期项；
+  - 用户名锁定时在 RFC 1929 认证阶段直接回 `[1,1]`（不进入密码校验），锁定期内
+    不新增审计；认证成功后同时清除该 IP 与用户名的失败计数；
+  - `SocksAuditAlert` 新增 `scope`（`ip`/`username`）与 `username` 字段；审计
+    `tunnel.socks.auth_failed` / `tunnel.socks.auth_lockout`、Tauri 事件
+    `dosword://audit-alert` 与前端 Toast 均带上作用域/用户名（仍不含密码原文）。
+- **手工解锁**：
+  - `Socks5TunnelServer::{auth_locks, unlock_auth}`；`tunnel_socks_list` 返回当前锁定
+    清单（scope/target/remainingSecs，向上取整到秒）；新增 `tunnel_socks_unlock`
+    命令按 `sourceIp`/`username` 解锁（留空则清空该维度或全部）并写
+    `tunnel.socks.unlock` 审计；
+  - `src/api.ts` 新增 `TunnelSocksAuthLock` / `TunnelSocksUnlockResult` 与
+    `tunnelSocksUnlock` 封装，`TunnelSocksStartOptions` 补
+    `authUsernameMaxFailures`。
+- **测试**：新增 `auth_limiter_separates_ip_and_username_and_unlocks`（IP/用户名独立
+  计数与锁定、摘要、按维度/全部解锁、成功重置）与
+  `socks5_username_rate_limit_and_manual_unlock`（真实 PHP daemon：用户名词值锁定、
+  锁定期拒绝、手工解锁后恢复转发）；后端 `dosword` 单测 308 项通过，前端 72 项通过。
+- **边界**：无渐进退避/全局阈值、无锁定到期前自动提醒；用户名状态表上限 2048；
+  见 `docs/15` 第 3 节。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13`。
+
+
 ### 新增（P5 认证失败限速与审计告警，2026-12-30）
 
 - **认证失败限速**（`tunnel/socks5.rs` `AuthLimiter`）：

@@ -4538,6 +4538,7 @@ pub async fn tunnel_socks_start(
     auth_max_failures: Option<u32>,
     auth_window_secs: Option<u64>,
     auth_lockout_secs: Option<u64>,
+    auth_username_max_failures: Option<u32>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let audit_app = app.clone();
@@ -4554,6 +4555,8 @@ pub async fn tunnel_socks_start(
             auth_max_failures: auth_max_failures.unwrap_or(defaults.auth_max_failures),
             auth_window_secs: auth_window_secs.unwrap_or(defaults.auth_window_secs),
             auth_lockout_secs: auth_lockout_secs.unwrap_or(defaults.auth_lockout_secs),
+            auth_username_max_failures: auth_username_max_failures
+                .unwrap_or(defaults.auth_username_max_failures),
         };
         let gate = policy::GateRequest::new(
             "tunnel.socks_start",
@@ -4597,11 +4600,17 @@ pub async fn tunnel_socks_start(
                             ("tunnel.socks.auth_lockout", "alert")
                         }
                     };
+                    let scope = match alert.scope {
+                        crate::tunnel::socks5::SocksAuditScope::Ip => "ip",
+                        crate::tunnel::socks5::SocksAuditScope::Username => "username",
+                    };
                     let detail = format!(
-                        "socks={} tunnel={} source={} attempts={}/{} lockout={}s {}",
+                        "socks={} tunnel={} scope={} source={} username={} attempts={}/{} lockout={}s {}",
                         socks_id,
                         alert.tunnel_id,
+                        scope,
                         alert.source,
+                        alert.username.as_deref().unwrap_or("-"),
                         alert.attempts,
                         alert.max_attempts,
                         alert.lockout_secs,
@@ -4618,6 +4627,8 @@ pub async fn tunnel_socks_start(
                             "outcome": outcome,
                             "message": alert.message,
                             "source": alert.source,
+                            "username": alert.username,
+                            "scope": scope,
                             "detail": detail,
                             "tunnelId": alert.tunnel_id,
                             "socksId": socks_id,
@@ -4702,6 +4713,62 @@ pub async fn tunnel_socks_stop(id: String, app: AppHandle) -> Result<(), String>
     .await
 }
 
+/// 手工解除 SOCKS5 认证失败锁定（`source_ip` / `username` 为空时解除该维度全部或全部）。
+#[tauri::command]
+pub async fn tunnel_socks_unlock(
+    id: String,
+    source_ip: Option<String>,
+    username: Option<String>,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let ip = match source_ip.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+            Some(text) => Some(
+                text.parse::<std::net::IpAddr>()
+                    .map_err(|_| format!("sourceIp 不是合法 IP：{text}"))?,
+            ),
+            None => None,
+        };
+        let username = username.filter(|value| !value.is_empty());
+        let (tunnel_id, counts, locks) = {
+            let servers = state
+                .tunnel_socks
+                .lock()
+                .map_err(|_| "SOCKS5 注册表锁异常".to_string())?;
+            let server = servers
+                .get(&id)
+                .ok_or_else(|| format!("本地 SOCKS5 实例不存在：{id}"))?;
+            let tunnel_id = server.tunnel_id().to_string();
+            let counts = server.unlock_auth(ip, username.as_deref());
+            let locks = server.auth_locks();
+            (tunnel_id, counts, locks)
+        };
+        if let Ok(database) = state.database.lock() {
+            let _ = database.record_audit(
+                None,
+                None,
+                "tunnel.socks.unlock",
+                "success",
+                &format!(
+                    "id={id} tunnel={tunnel_id} sourceIp={} username={} unlockedIps={} unlockedUsernames={}",
+                    ip.map(|ip| ip.to_string()).unwrap_or_else(|| "*".to_string()),
+                    username.as_deref().unwrap_or("*"),
+                    counts.ips,
+                    counts.usernames
+                ),
+            );
+        }
+        Ok(serde_json::json!({
+            "id": id,
+            "tunnelId": tunnel_id,
+            "unlockedIps": counts.ips,
+            "unlockedUsernames": counts.usernames,
+            "locks": locks,
+        }))
+    })
+    .await
+}
+
 /// 列出当前本地 SOCKS5 入口。
 #[tauri::command]
 pub async fn tunnel_socks_list(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
@@ -4718,6 +4785,7 @@ pub async fn tunnel_socks_list(app: AppHandle) -> Result<Vec<serde_json::Value>,
                     "tunnelId": server.tunnel_id(),
                     "localAddr": server.local_addr(),
                     "port": server.port(),
+                    "locks": server.auth_locks(),
                 })
             })
             .collect())

@@ -481,6 +481,7 @@ pub fn run() {
             commands::tunnel_socks_start,
             commands::tunnel_socks_stop,
             commands::tunnel_socks_list,
+            commands::tunnel_socks_unlock,
             commands::kg_upsert_fact,
             commands::kg_add_hypothesis,
             commands::kg_promote_hypothesis,

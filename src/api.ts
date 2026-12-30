@@ -215,11 +215,27 @@ export type TunnelOpenRequest = {
   remoteDir?: string | null;
 };
 
+export type TunnelSocksAuthLock = {
+  /** "ip" | "username" */
+  scope: string;
+  target: string;
+  remainingSecs: number;
+};
+
 export type TunnelSocksInfo = {
   id: string;
   tunnelId: string;
   localAddr: string;
   port: number;
+  locks?: TunnelSocksAuthLock[];
+};
+
+export type TunnelSocksUnlockResult = {
+  id: string;
+  tunnelId: string;
+  unlockedIps: number;
+  unlockedUsernames: number;
+  locks: TunnelSocksAuthLock[];
 };
 
 export type TunnelSocksStartOptions = {
@@ -233,6 +249,7 @@ export type TunnelSocksStartOptions = {
   authMaxFailures?: number | null;
   authWindowSecs?: number | null;
   authLockoutSecs?: number | null;
+  authUsernameMaxFailures?: number | null;
 };
 
 export type KgQuery = {
@@ -611,9 +628,19 @@ export const api = {
       authMaxFailures: options.authMaxFailures ?? null,
       authWindowSecs: options.authWindowSecs ?? null,
       authLockoutSecs: options.authLockoutSecs ?? null,
+      authUsernameMaxFailures: options.authUsernameMaxFailures ?? null,
     }),
   tunnelSocksStop: (id: string) => invoke<void>("tunnel_socks_stop", { id }),
   tunnelSocksList: () => invoke<TunnelSocksInfo[]>("tunnel_socks_list"),
+  tunnelSocksUnlock: (
+    id: string,
+    options: { sourceIp?: string | null; username?: string | null } = {},
+  ) =>
+    invoke<TunnelSocksUnlockResult>("tunnel_socks_unlock", {
+      id,
+      sourceIp: options.sourceIp ?? null,
+      username: options.username ?? null,
+    }),
 
   // --- P7 目标知识图谱 ---
   kgQuery: (query: KgQuery) => invoke<KgGraph>("kg_query", { query }),
