@@ -7,6 +7,27 @@
 
 ## [未发布]
 
+### 新增（P5 JSP 模板 Java Servlet 语义夹具执行验证，2026-12-31）
+
+- **JSP 可执行夹具**（新增 `scripts/jsp-harness/DswJspHarness.java`）：
+  - 将 JSP 页面指令导入、`<%! %>` 声明与 `<% %>` 脚本片段转换为普通 Java 类，
+    借助 JDK 编译器 API 运行时编译；
+  - 使用 JDK `HttpServer` + `HttpServletRequest`/`HttpServletResponse` 动态代理
+    （含 `ServletInputStream`/`ServletOutputStream` 最小实现）执行 JSP 端点逻辑，
+    覆盖 header/parameter/inputStream/outputStream/status/header 等模板使用的方法；
+  - 支持 `java.io.tmpdir` 隔离节点状态与 `DSW_MESH_*` 环境变量配置。
+- **测试**：
+  - 新增 `endpoints::tests::jsp_template_executes_c2_mailbox_through_java_harness`：
+    验证 JSP ping、空消息拒绝、二进制消息投递 id=1、拉取/清空、再次投递 id=2；
+  - 新增 `endpoints::tests::jsp_template_mesh_relay_forwards_to_owner_via_java_harness`：
+    两个隔离 JSP 夹具节点 A/B，经 B 以 `X-DSW-Mesh-Node: a` 转发 POST 到 A，
+    校验 owner 响应头与 A 邮箱数据、伪造签名 403 `MESH_AUTH_FAIL`、未知 owner
+    502 `MESH_PEER_UNAVAILABLE`；
+  - 后端 `dosword` 单测 371 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：该夹具是 Java Servlet API 语义执行环境，不是 Tomcat/Jetty 容器；
+  JSP 的真实 Servlet 容器与 ASPX 的 IIS 容器仍需后续验证；ASPX 仍仅静态校验。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 WebSocket / HTTP 分块流支持上游 SOCKS5 代理，2026-12-31）
 
 - **SOCKS5 原始连接握手**（`src-tauri/src/tunnel/ws.rs`、`src-tauri/src/tunnel/http_stream.rs`）：
