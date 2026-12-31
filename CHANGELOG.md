@@ -7,6 +7,25 @@
 
 ## [未发布]
 
+### 新增（P5 Python/Node daemon BIND 队列满背压对齐，2026-12-31）
+
+- **Node daemon BIND overflow FIFO**（`src-tauri/src/tunnel/endpoints.rs`）：
+  - BIND stream 新增有界 `overflow` 队列（上限 64）：pending 队列满时新连接暂停
+    (`conn.pause()`) 后进入 overflow，不立即关闭也不进入候选池；
+  - 候选槽位释放（REJECT、候选超时清理、候选对端断开）时 `bindAdmitOverflow`
+    按 FIFO 晋升挂起连接并分配下一个 `cid`、重置入队时间后呈现；ACCEPT/stream 清理
+    时销毁全部 overflow 连接；超过 64 条才直接关闭新连接；
+  - Python daemon 继续使用监听 socket 内核 backlog 背压，无需改动。
+- **测试**：
+  - 新增 `socks5::tests::socks5_bind_queue_full_backpressures_for_python_and_node_daemons`：
+    Python / Node 真实 CGI daemon 上以原始 Mux 客户端（`maxPendingPeers=1`）验证
+    peer2 在队列满时保持打开，REJECT cid1 后 peer1 关闭、peer2 晋升为 cid2 并完成
+    ACCEPT 后双向数据桥接；
+  - 后端 `dosword` 单测 360 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：Node BIND 的 overflow FIFO 是应用层模拟，并非真正暂停内核 accept；
+  超过 64 条洪泛连接仍会被关闭；Python/PHP 使用内核 backlog。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 单次转发自动重绑，2026-12-31）
 
 - **单次事务自动重绑**（`tunnel/webshell.rs` + `tunnel/mod.rs` + `commands.rs` + `src/api.ts`）：

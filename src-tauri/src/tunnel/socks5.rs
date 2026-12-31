@@ -6241,4 +6241,64 @@ mod tests {
             deployed.client.destroy();
         }
     }
+
+    #[test]
+    fn socks5_bind_queue_full_backpressures_for_python_and_node_daemons() {
+        for runtime in [
+            crate::tunnel::webshell::TunnelRuntime::Python,
+            crate::tunnel::webshell::TunnelRuntime::Node,
+        ] {
+            let Some((_server, deployed)) = deploy_cgi_socks_test_carrier(runtime) else {
+                continue;
+            };
+            let mut session = RawBindSession::open(
+                &deployed.client,
+                &bind_open_target("127.0.0.1", 1, Some(Duration::from_secs(30))),
+            );
+            let bound = session.wait_bound(Duration::from_secs(10));
+
+            let mut peer1 = TcpStream::connect(bound).unwrap();
+            let (cid1, addr1) = session.next_peer(Duration::from_secs(10));
+            assert_eq!(addr1.port(), peer1.local_addr().unwrap().port());
+
+            // 队列上限 1：新连接不应被立即关闭/晋升，保持打开形成背压。
+            let mut peer2 = TcpStream::connect(bound).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            assert!(
+                peer_open(&mut peer2),
+                "{} daemon 队列满时新连接应保持打开背压",
+                runtime.label()
+            );
+
+            session.send_decision(2, cid1);
+            assert!(
+                peer_closed(&mut peer1, Duration::from_secs(5)),
+                "{} 被拒绝候选应被关闭",
+                runtime.label()
+            );
+            let (cid2, addr2) = session.next_peer(Duration::from_secs(10));
+            assert_eq!(cid2, cid1 + 1);
+            assert_eq!(
+                addr2.port(),
+                peer2.local_addr().unwrap().port(),
+                "{} 槽位释放后应晋升挂起的 peer2",
+                runtime.label()
+            );
+
+            session.send_decision(1, cid2);
+            blocking_peer(&mut peer2);
+            peer2.write_all(b"from-backpressured-peer").unwrap();
+            assert_eq!(
+                session.wait_data(b"from-backpressured-peer".len(), Duration::from_secs(10)),
+                b"from-backpressured-peer"
+            );
+            session.send_raw(b"to-peer");
+            let mut reply = [0u8; 7];
+            peer2.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"to-peer");
+
+            session.shutdown();
+            deployed.client.destroy();
+        }
+    }
 }

@@ -3595,6 +3595,12 @@ function daemonMain(base) {
           }
           st.pending.clear();
         }
+        if (st.overflow) {
+          for (const item of st.overflow) {
+            try { item.sock.destroy(); } catch (e) {}
+          }
+          st.overflow.length = 0;
+        }
       } else {
         st.sock.destroy();
       }
@@ -3628,6 +3634,19 @@ function daemonMain(base) {
       streamPumpBind(st);
       return;
     }
+  }
+  function bindAdmitOverflow(st) {
+    if (st.failed || !st.listening) return;
+    let admitted = false;
+    while (st.pending.size < st.maxPending && st.overflow.length > 0) {
+      const item = st.overflow.shift();
+      if (item.sock.destroyed) continue;
+      item.cid = st.nextCid++;
+      item.at = Date.now();
+      st.pending.set(item.cid, item);
+      admitted = true;
+    }
+    if (admitted) bindPresent(st);
   }
   function streamPumpUdp(st) {
     if (st.failed) return;
@@ -3729,7 +3748,7 @@ function daemonMain(base) {
           sock: null, server: null, bind: true, listening: true, udp: false,
           tid: f.tid, sid: f.sid, seq: 0, sendWindow: pw,
           outQueue: Buffer.alloc(0), pending: new Map(), presented: null,
-          nextCid: 1, maxPending, candidateTimeoutMs,
+          overflow: [], nextCid: 1, maxPending, candidateTimeoutMs,
           bindEmit: Buffer.alloc(0), bindCtrl: Buffer.alloc(0),
           clientFin: false, targetFin: false, shut: false, connected: false,
           failed: false, paused: false, acked: 0,
@@ -3738,28 +3757,35 @@ function daemonMain(base) {
         try {
           server = net.createServer((conn) => {
             if (st.failed || !st.listening) { try { conn.destroy(); } catch (e) {} return; }
-            if (st.pending.size >= st.maxPending) {
-              // Node net.Server 无法暂停 accept：队列满时拒绝新连接（无内核 backlog 背压）
-              try { conn.destroy(); } catch (e) {}
-              return;
-            }
             conn.setNoDelay(true);
             conn.pause();
-            const cid = st.nextCid++;
             const peer = formatSockAddr(conn.remoteAddress, conn.remotePort);
-            const entry = { sock: conn, peer, at: Date.now() };
-            st.pending.set(cid, entry);
+            const entry = { sock: conn, peer, at: Date.now(), cid: null };
             const onGone = () => {
-              if (st.pending.get(cid) === entry) {
-                st.pending.delete(cid);
-                if (st.presented === cid) st.presented = null;
+              if (entry.cid === null) {
+                const idx = st.overflow.indexOf(entry);
+                if (idx >= 0) st.overflow.splice(idx, 1);
+              } else if (st.pending.get(entry.cid) === entry) {
+                st.pending.delete(entry.cid);
+                if (st.presented === entry.cid) st.presented = null;
+                bindAdmitOverflow(st);
                 bindPresent(st);
               }
             };
             conn.on("error", onGone);
             conn.on("close", onGone);
+            if (st.pending.size < st.maxPending) {
+              entry.cid = st.nextCid++;
+              st.pending.set(entry.cid, entry);
+              bindPresent(st);
+            } else if (st.overflow.length < 64) {
+              // Node net.Server 无法暂停 accept：用有界 overflow 队列挂起连接，
+              // 外部表现为连接保持打开、不进入候选池；槽位释放后按 FIFO 晋升。
+              st.overflow.push(entry);
+            } else {
+              try { conn.destroy(); } catch (e) {}
+            }
             lastActivity = Date.now();
-            bindPresent(st);
           });
         } catch (e) {
           streamFail(st);
@@ -3909,6 +3935,8 @@ function daemonMain(base) {
               if (otherCid !== cid) { try { item.sock.destroy(); } catch (e) {} }
             }
             st.pending.clear();
+            for (const item of st.overflow) { try { item.sock.destroy(); } catch (e) {} }
+            st.overflow.length = 0;
             st.presented = null;
             if (st.server && st.server.listening) { try { st.server.close(); } catch (e) {} }
             st.sock = chosen.sock;
@@ -3954,6 +3982,7 @@ function daemonMain(base) {
               st.pending.delete(cid);
               try { item.sock.destroy(); } catch (e) {}
             }
+            bindAdmitOverflow(st);
             bindPresent(st);
             lastActivity = Date.now();
           } else {
@@ -4089,7 +4118,10 @@ function daemonMain(base) {
           pruned = true;
         }
       }
-      if (pruned) bindPresent(st);
+      if (pruned) {
+        bindAdmitOverflow(st);
+        bindPresent(st);
+      }
     }
     for (const [sid, st] of Array.from(streams.entries())) {
       if (st.failed && streams.get(sid) === st) streams.delete(sid);
