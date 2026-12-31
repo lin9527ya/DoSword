@@ -2714,6 +2714,90 @@ mod tests {
     }
 
     #[test]
+    fn python_standalone_http_chunked_duplex_round_trip() {
+        if !tool_available("python3") {
+            eprintln!("跳过：未检测到 python3");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-py-httpduplex-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "python-http-duplex-test-token";
+        let token_hash = crate::policy::sha256_hex(token);
+        let payload = crate::tunnel::endpoints::build_payload(TunnelRuntime::Python, &token_hash)
+            .expect("构建 Python 端点载荷");
+        let script = dir.join("tunnel.py");
+        std::fs::write(&script, payload).unwrap();
+        let port = free_port();
+        let mut child = std::process::Command::new("python3")
+            .arg(&script)
+            .arg("serve")
+            .arg(port.to_string())
+            .env("DSW_DISABLE_WS", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动 Python 独立隧道服务（禁用 WS）");
+        assert!(
+            crate::protocol::wait_http_ready(port, 10_000),
+            "Python 独立隧道服务未就绪"
+        );
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(
+            format!("http://127.0.0.1:{port}/shell.py"),
+            token,
+            &settings,
+        );
+        let probe = client.probe().expect("探测 Python HTTP 分块双向流载体");
+        assert!(!probe.upgrade_supported);
+        assert!(probe.request_streaming);
+        assert!(probe.chunked_response_flush);
+        let decision = crate::tunnel::carrier::select_carrier(&probe);
+        assert_eq!(decision.mode, CarrierMode::HalfDuplexChunked);
+        client
+            .enable_half_duplex_chunked()
+            .expect("建立 Python HTTP 分块双向流会话");
+        assert!(client.is_half_duplex_chunked());
+        let health = client.health_check();
+        assert!(
+            health.healthy && health.ok,
+            "Python HTTP 分块流健康检查应通过：{health:?}"
+        );
+        assert_eq!(health.mode, "half_duplex_chunked");
+
+        let target = EchoTarget::start(b"PYHCHUNK:");
+        let reply = client
+            .transact(&target.addr(), b"python http duplex", 5000)
+            .expect("经 Python HalfDuplexChunked 完成小载荷往返");
+        assert_eq!(reply, b"PYHCHUNK:python http duplex");
+
+        let big_prefix = b"PYHCHUNKBIG:";
+        let big_target = EchoTarget::start(big_prefix);
+        let big = vec![b'q'; 64 * 1024];
+        let big_reply = client
+            .transact(&big_target.addr(), &big, 10_000)
+            .expect("经 Python HalfDuplexChunked 完成大载荷往返");
+        assert_eq!(big_reply.len(), big_prefix.len() + big.len());
+        assert_eq!(&big_reply[..big_prefix.len()], big_prefix);
+        assert_eq!(&big_reply[big_prefix.len()..], &big[..]);
+
+        let id = client
+            .c2_mailbox_put(b"py-http-duplex-cgi")
+            .expect("Python HTTP 分块流下 CGI 邮箱投递");
+        assert_eq!(id, 1);
+        let batch = client.c2_mailbox_get(0, 10).expect("CGI 邮箱拉取");
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].data, b"py-http-duplex-cgi");
+
+        client.destroy();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn node_standalone_websocket_full_duplex_round_trip() {
         if !tool_available("node") {
             eprintln!("跳过：未检测到 node");

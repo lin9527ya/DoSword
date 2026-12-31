@@ -7,6 +7,28 @@
 
 ## [未发布]
 
+### 新增（P5 Python 独立服务 HalfDuplexChunked，2026-12-31）
+
+- **Python HTTP/1.1 分块双向流**（`src-tauri/src/tunnel/endpoints.rs`）：
+  - `DswStandaloneHandler` 新增 `?op=duplex`：校验 token 与 `Transfer-Encoding: chunked`，
+    确保常驻 daemon 后将响应头（`Transfer-Encoding: chunked`、`X-Accel-Buffering: no`）
+    立即刷出；
+  - `HttpChunkTransport` 将 puller 广播的每个 DoSword 帧写为 HTTP chunk；
+    `read_chunked_frames` 解析客户端 chunked 请求体并 `q_write` 入队；
+    复用 `ws_attach` / `ws_puller_loop` 的 daemon 单 puller 与 pending 缓冲；
+  - `ping` 声明 `http_duplex:true`；`DSW_DISABLE_WS=1` 时同时隐藏 `websocket` 并禁用
+    `?op=ws`，使客户端探测选择 `HalfDuplexChunked`；
+  - 静态载荷断言增加 `HttpChunkTransport`/`handle_http_duplex`/`http_duplex`。
+- **测试**：
+  - 新增 `tunnel::webshell::tests::python_standalone_http_chunked_duplex_round_trip`：
+    `DSW_DISABLE_WS=1` 的 Python 独立服务，验证探测字段与 HalfDuplexChunked 决策、
+    会话建立、小载荷与 64 KiB 大载荷 Echo 往返、健康检查及 CGI 代理 C2 邮箱；
+  - 后端 `dosword` 单测 374 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：PHP/JSP/ASPX 端点仍不提供 WebSocket 与 HTTP 分块双向流服务端；
+  Python/Node 独立服务的 HalfDuplexChunked 暂不参与主动 Rollover 与 Mesh Relay；
+  HTTP/2 双向流仍未实现。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 Python 独立服务 WebSocket FullDuplex，2026-12-31）
 
 - **Python 独立 HTTP/WS 服务**（`src-tauri/src/tunnel/endpoints.rs`）：

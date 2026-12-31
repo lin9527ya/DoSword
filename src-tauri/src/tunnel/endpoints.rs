@@ -3142,6 +3142,12 @@ def ws_read_frame(rfile):
         payload = bytes(payload[i] ^ mask[i & 3] for i in range(length))
     return (fin, opcode, payload)
 
+def transport_send_frame(active, frame):
+    if hasattr(active, "send_frame"):
+        active.send_frame(frame)
+    else:
+        ws_send_raw(active, 0x2, frame)
+
 def ws_puller_loop(dinfo, stop_evt):
     dsock = None
     try:
@@ -3208,8 +3214,8 @@ def ws_puller_loop(dinfo, stop_evt):
                 for frame in frames:
                     try:
                         with WS_SEND_LOCK:
-                            ws_send_raw(active, 0x2, frame)
-                    except OSError:
+                            transport_send_frame(active, frame)
+                    except Exception:
                         WS_STATE["pending"].append(frame)
                         WS_STATE["active"] = None
                         break
@@ -3250,8 +3256,8 @@ def ws_attach(conn, dinfo):
         for frame in pending:
             try:
                 with WS_SEND_LOCK:
-                    ws_send_raw(conn, 0x2, frame)
-            except OSError:
+                    transport_send_frame(conn, frame)
+            except Exception:
                 WS_STATE["pending"].append(frame)
                 break
     if old is not None and old is not conn:
@@ -3259,7 +3265,7 @@ def ws_attach(conn, dinfo):
             time.sleep(1.5)
             try:
                 old.close()
-            except OSError:
+            except Exception:
                 pass
         threading.Thread(target=close_old, daemon=True).start()
     if start_puller:
@@ -3307,6 +3313,68 @@ def ws_client_loop(rfile, conn):
         else:
             break
 
+class HttpChunkTransport:
+    def __init__(self, wfile, conn):
+        self.wfile = wfile
+        self.conn = conn
+        self.closed = False
+        self.lock = threading.Lock()
+
+    def send_frame(self, payload):
+        if self.closed:
+            raise OSError("transport closed")
+        data = ("%x\r\n" % len(payload)).encode("ascii") + payload + b"\r\n"
+        with self.lock:
+            self.wfile.write(data)
+            self.wfile.flush()
+
+    def finish(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            with self.lock:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+        except Exception:
+            pass
+
+    def close(self):
+        if self.closed:
+            return
+        self.finish()
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+def read_chunked_frames(rfile):
+    while True:
+        line = rfile.readline(256)
+        if not line:
+            break
+        text = line.decode("latin-1").strip()
+        if not text:
+            continue
+        try:
+            size = int(text.split(";")[0].strip(), 16)
+        except ValueError:
+            break
+        if size == 0:
+            while True:
+                trailer = rfile.readline(4096)
+                if not trailer or trailer in (b"\r\n", b"\n"):
+                    break
+            break
+        data = rfile.read(size)
+        if data is None or len(data) < size:
+            break
+        crlf = rfile.read(2)
+        if crlf is None or len(crlf) < 2:
+            break
+        if data:
+            q_write(data)
+
 class DswStandaloneHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *args):
@@ -3326,6 +3394,35 @@ class DswStandaloneHandler(http.server.BaseHTTPRequestHandler):
         except OSError:
             pass
         self.close_connection = True
+    def ws_disabled(self):
+        return os.environ.get("DSW_DISABLE_WS", "").strip() == "1"
+    def handle_http_duplex(self):
+        if not self.token_ok():
+            self.send_plain(403, b"AUTH_FAIL")
+            return
+        if "chunked" not in (self.headers.get("Transfer-Encoding") or "").lower():
+            self.send_plain(400, b"chunked required")
+            return
+        info = daemon_ensure()
+        if not info.get("ok"):
+            self.send_plain(503, b"DAEMON_UNAVAILABLE")
+            return
+        dinfo = daemon_info()
+        if dinfo is None:
+            self.send_plain(503, b"DAEMON_UNAVAILABLE")
+            return
+        self.wfile.write(("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").encode("latin-1"))
+        self.wfile.flush()
+        self.close_connection = True
+        transport = HttpChunkTransport(self.wfile, self.connection)
+        try:
+            ws_attach(transport, dinfo)
+            read_chunked_frames(self.rfile)
+        except Exception:
+            pass
+        finally:
+            ws_detach(transport)
+            transport.finish()
     def handle_ws(self):
         if not self.token_ok():
             self.send_plain(403, b"AUTH_FAIL")
@@ -3436,14 +3533,17 @@ class DswStandaloneHandler(http.server.BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         op = params.get("op", [""])[0]
-        if op == "ws" and self.headers.get("Upgrade", "").lower() == "websocket":
+        if op == "ws" and not self.ws_disabled() and self.headers.get("Upgrade", "").lower() == "websocket":
             self.handle_ws()
             return
         if op == "ping":
             if not self.token_ok():
                 self.send_plain(403, b"AUTH_FAIL")
                 return
-            body = json.dumps({"ok": True, "runtime": "python", "version": sys.version.split()[0], "websocket": True}).encode("utf-8")
+            info = {"ok": True, "runtime": "python", "version": sys.version.split()[0], "http_duplex": True}
+            if not self.ws_disabled():
+                info["websocket"] = True
+            body = json.dumps(info).encode("utf-8")
             self.send_plain(200, body, "application/json")
             return
         if op == "probe_stream":
@@ -3469,6 +3569,10 @@ class DswStandaloneHandler(http.server.BaseHTTPRequestHandler):
         self.proxy_cgi(parsed)
     def do_POST(self):
         parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+        if params.get("op", [""])[0] == "duplex":
+            self.handle_http_duplex()
+            return
         self.proxy_cgi(parsed)
 
 def serve_main(port):
@@ -5856,6 +5960,9 @@ mod tests {
                 assert!(payload.contains("DswStandaloneHandler"));
                 assert!(payload.contains("ws_puller_loop"));
                 assert!(payload.contains("serve_main"));
+                assert!(payload.contains("HttpChunkTransport"));
+                assert!(payload.contains("handle_http_duplex"));
+                assert!(payload.contains("http_duplex"));
             } else if runtime == TunnelRuntime::Node {
                 assert!(payload.contains("daemonEnsure"));
                 assert!(payload.contains("daemon start timeout"));
