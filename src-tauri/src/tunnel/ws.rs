@@ -3,7 +3,8 @@
 //! 与 `PhpCarrierClient` 的 DualChannel 共用同一套 DoSword 隧道帧：每条 WebSocket
 //! 二进制消息承载一批完整帧字节（`push_frames` 一批 / 服务端多帧合并），
 //! 接收方向由独立 I/O 线程持续读取并分发到通道，发送方向通过通道异步写入，
-//! 适合全双工并发收发；支持 `ws://` 与 `wss://`（TLS 校验遵循 `AppSettings.tls_verify`）。
+//! 适合全双工并发收发；支持 `ws://` 与 `wss://`（TLS 校验遵循 `AppSettings.tls_verify`，
+//! 开启严格校验时可通过 `AppSettings.tls_ca_file` 追加私有 CA）。
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -32,6 +33,7 @@ const IO_READ_TIMEOUT_MS: u64 = 20;
 #[derive(Debug, Clone)]
 pub struct WsConfig {
     pub tls_verify: bool,
+    pub tls_ca_file: Option<String>,
     pub timeout: Duration,
     /// 配置了代理时暂不走 WebSocket 直连（回退 HTTP 载体，代理由 reqwest 处理）。
     pub allowed: bool,
@@ -46,6 +48,12 @@ impl WsConfig {
             .is_some_and(|value| !value.is_empty());
         Self {
             tls_verify: settings.tls_verify,
+            tls_ca_file: settings
+                .tls_ca_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
             timeout: Duration::from_secs(settings.default_timeout_secs.clamp(1, 30)),
             allowed: !proxy_configured,
         }
@@ -196,6 +204,19 @@ fn build_tls_config(config: &WsConfig) -> Result<ClientConfig, String> {
     if config.tls_verify {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(path) = config.tls_ca_file.as_deref() {
+            let ders = crate::protocol::transport::load_ca_pem_file(path)?;
+            let certs = ders
+                .into_iter()
+                .map(CertificateDer::from)
+                .collect::<Vec<_>>();
+            let (added, ignored) = roots.add_parsable_certificates(certs);
+            if added == 0 || ignored > 0 {
+                return Err(format!(
+                    "TLS CA 文件包含无效证书（可用 {added} 个，忽略 {ignored} 个）：{path}"
+                ));
+            }
+        }
         Ok(builder.with_root_certificates(roots).with_no_client_auth())
     } else {
         Ok(builder
@@ -898,6 +919,7 @@ mod tests {
         });
         let config = WsConfig {
             tls_verify: true,
+            tls_ca_file: None,
             timeout: Duration::from_secs(2),
             allowed: true,
         };

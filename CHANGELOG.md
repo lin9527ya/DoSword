@@ -7,6 +7,30 @@
 
 ## [未发布]
 
+### 新增（P5 WSS 严格 TLS 校验与自定义 CA 信任，2026-12-31）
+
+- **自定义 CA 信任链**（`crates/dosword-sdk/src/domain.rs`、`src-tauri/src/protocol/transport.rs`、
+  `src-tauri/src/tunnel/ws.rs`、`src-tauri/src/commands.rs`、`dosword-cli`、`src/views/SettingsView.tsx`）：
+  - `AppSettings` 新增 `tls_ca_file: Option<String>`（TS `tlsCaFile`，默认 `null`）：
+    严格 TLS 校验开启时追加信任的 PEM CA 证书包（可含多个 CA），与公开根证书共同作为信任锚；
+  - `protocol::transport::load_ca_pem_file` / `load_extra_ca_der` 统一解析 PEM CA：
+    HTTP blocking/async reqwest 客户端（`add_root_certificate`）与 WSS rustls
+    `RootCertStore`（`add_parsable_certificates`）共用；缺失文件、空证书、非法证书均报错
+    （HTTP 客户端在 CA 失效时回退内置根并输出警告；WSS 直接返回明确错误）；
+  - `update_settings` 落盘前校验 CA 文件可读且包含至少一个 PEM 证书并规范化空白；
+    CLI 新增 `--tls-ca-file <PEM>` 运行期覆盖；设置页安全门禁新增 CA 文件路径输入框。
+- **测试**：
+  - 新增 `tunnel::webshell::tests::node_standalone_wss_strict_tls_with_custom_ca`：
+    openssl 生成测试 CA 与签发证书，Node 独立 HTTPS/WSS 服务在 `tls_verify=true` 且无 CA
+    时探测失败，配置 `tls_ca_file` 后 HTTPS 探测、WSS Upgrade、FullDuplex Echo 往返与健康
+    检查全部通过；
+  - 新增 `protocol::transport::tests::load_ca_pem_file_rejects_missing_and_empty_files`；
+  - 后端 `dosword` 单测 362 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：真实公网 CA 站点仍未做自动化外网测试；CA 文件属于本机路径，仅在开启
+  `tls_verify` 时参与信任锚；HTTP 客户端在运行期 CA 文件被删除/损坏时回退内置根证书并写
+  警告，WSS 则失败并提示具体原因。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 Python/Node daemon BIND 队列满背压对齐，2026-12-31）
 
 - **Node daemon BIND overflow FIFO**（`src-tauri/src/tunnel/endpoints.rs`）：

@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use reqwest::blocking::Client;
+use rustls::pki_types::pem::PemObject;
 
 use dosword_sdk::domain::AppSettings;
 
@@ -23,6 +24,36 @@ pub fn build_client_without_cookie_store(settings: &AppSettings) -> Client {
     build_client_inner(settings, false)
 }
 
+/// 读取一个 PEM 证书包文件（可包含多个 CA 证书），返回 DER 编码的证书列表。
+/// 供所有基于 rustls 的传输栈（reqwest HTTP 与 WebSocket WSS）共用同一套 CA 信任逻辑。
+pub fn load_ca_pem_file(path: &str) -> Result<Vec<Vec<u8>>, String> {
+    let pem =
+        std::fs::read(path).map_err(|error| format!("读取 TLS CA 文件失败（{path}）：{error}"))?;
+    let certs = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("解析 TLS CA 文件失败（{path}）：{error}"))?;
+    if certs.is_empty() {
+        return Err(format!("TLS CA 文件不含任何 PEM 证书：{path}"));
+    }
+    Ok(certs
+        .into_iter()
+        .map(|cert| cert.as_ref().to_vec())
+        .collect())
+}
+
+/// 读取 `AppSettings.tls_ca_file`（未配置或空白时返回空列表）。
+pub fn load_extra_ca_der(settings: &AppSettings) -> Result<Vec<Vec<u8>>, String> {
+    let Some(path) = settings
+        .tls_ca_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(Vec::new());
+    };
+    load_ca_pem_file(path)
+}
+
 fn build_client_inner(settings: &AppSettings, cookie_store: bool) -> Client {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(settings.default_timeout_secs))
@@ -30,6 +61,19 @@ fn build_client_inner(settings: &AppSettings, cookie_store: bool) -> Client {
         .user_agent("DoSword/1.0")
         .cookie_store(cookie_store)
         .danger_accept_invalid_certs(!settings.tls_verify);
+    if settings.tls_verify {
+        match load_extra_ca_der(settings) {
+            Ok(certs) => {
+                for der in certs {
+                    match reqwest::Certificate::from_der(&der) {
+                        Ok(cert) => builder = builder.add_root_certificate(cert),
+                        Err(error) => eprintln!("警告：额外 TLS CA 证书无效，已忽略：{error}"),
+                    }
+                }
+            }
+            Err(error) => eprintln!("警告：{error}；仅使用内置根证书"),
+        }
+    }
     if let Some(proxy) = settings.proxy.as_deref().filter(|value| !value.is_empty())
         && let Ok(proxy) = reqwest::Proxy::all(proxy)
     {
@@ -264,6 +308,19 @@ pub fn build_client_async(settings: &AppSettings) -> reqwest::Client {
         .user_agent("DoSword/1.0")
         .cookie_store(true)
         .danger_accept_invalid_certs(!settings.tls_verify);
+    if settings.tls_verify {
+        match load_extra_ca_der(settings) {
+            Ok(certs) => {
+                for der in certs {
+                    match reqwest::Certificate::from_der(&der) {
+                        Ok(cert) => builder = builder.add_root_certificate(cert),
+                        Err(error) => eprintln!("警告：额外 TLS CA 证书无效，已忽略：{error}"),
+                    }
+                }
+            }
+            Err(error) => eprintln!("警告：{error}；仅使用内置根证书"),
+        }
+    }
     if let Some(proxy) = settings.proxy.as_deref().filter(|value| !value.is_empty())
         && let Ok(proxy) = reqwest::Proxy::all(proxy)
     {
@@ -343,6 +400,26 @@ mod tests {
             ..request
         };
         assert_eq!(send_with(&transport, &failing).unwrap_err(), "boom");
+    }
+
+    #[test]
+    fn load_ca_pem_file_rejects_missing_and_empty_files() {
+        let dir =
+            std::env::temp_dir().join(format!("dsw-ca-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.pem");
+        let error = load_ca_pem_file(missing.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("读取 TLS CA 文件失败"), "{error}");
+        let empty = dir.join("empty.pem");
+        std::fs::write(&empty, "not a certificate").unwrap();
+        let error = load_ca_pem_file(empty.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("不含任何 PEM 证书"), "{error}");
+        let settings = AppSettings {
+            tls_ca_file: Some("   ".into()),
+            ..AppSettings::default()
+        };
+        assert!(load_extra_ca_der(&settings).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 回归：`read_limited` 读上限 +1 字节，调用方据此识别超限。

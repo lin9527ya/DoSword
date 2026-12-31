@@ -661,6 +661,18 @@ export function SettingsView() {
               />
             </label>
 
+            <label>
+              额外信任的 CA 证书文件（PEM，可选；仅开启 TLS 校验时生效）
+              <input
+                type="text"
+                placeholder="/path/to/ca-bundle.pem"
+                value={settings.tlsCaFile ?? ""}
+                onChange={(event) =>
+                  setSettings({ ...settings, tlsCaFile: event.target.value.trim() || null })
+                }
+              />
+            </label>
+
             <label className="toggle-row">
               <div>
                 <strong>允许任意本地路径（导入/导出/下载/备份）</strong>

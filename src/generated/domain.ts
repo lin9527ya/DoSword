@@ -184,6 +184,11 @@ gzipEnabled: boolean,
  */
 tlsVerify: boolean, 
 /**
+ * 额外信任的 CA 证书文件（PEM，可包含多个 CA 证书；仅 `tls_verify = true` 时生效）。
+ * 用于私有 CA 或自签名目标：配置后与内置公开根证书共同作为信任锚。
+ */
+tlsCaFile: string | null, 
+/**
  * 是否允许读写任意本地路径（默认 false：仅限用户目录 / 系统临时目录）。
  * 影响导入导出、下载保存与备份目录；敏感系统目录始终拒绝。
  */

@@ -47,6 +47,9 @@ struct Cli {
     /// 本次运行强制校验 TLS 证书（默认沿用设置）
     #[arg(long, global = true)]
     tls_verify: bool,
+    /// 本次运行追加信任的 CA 证书文件（PEM，仅配合 TLS 校验使用）
+    #[arg(long, global = true)]
+    tls_ca_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -210,6 +213,11 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     if cli.tls_verify {
         settings.tls_verify = true;
+    }
+    if let Some(path) = cli.tls_ca_file.as_deref() {
+        let path_str = path.to_string_lossy().to_string();
+        dosword_lib::load_ca_pem_file(&path_str)?;
+        settings.tls_ca_file = Some(path_str);
     }
     let plugins = load_feature_plugins(&data_dir.join("plugins"));
     let state = build_app_state(database, plugins);

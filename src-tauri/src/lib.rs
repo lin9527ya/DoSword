@@ -23,6 +23,8 @@ pub mod tunnel;
 #[cfg(feature = "wasm")]
 pub mod wasm_plugin;
 
+pub use protocol::transport::load_ca_pem_file;
+
 use std::sync::Mutex;
 
 #[cfg(feature = "wasm")]

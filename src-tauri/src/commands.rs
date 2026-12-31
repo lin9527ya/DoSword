@@ -1987,6 +1987,14 @@ pub async fn update_settings(input: AppSettings, app: AppHandle) -> Result<(), S
         } else {
             input.proxy = None;
         }
+        // 额外 TLS CA 文件路径：规范化并在落盘前校验文件可读且至少包含一个 PEM 证书
+        input.tls_ca_file = input
+            .tls_ca_file
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let Some(path) = input.tls_ca_file.as_deref() {
+            crate::protocol::transport::load_ca_pem_file(path)?;
+        }
         let previous = state
             .database
             .lock()
