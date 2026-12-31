@@ -65,6 +65,7 @@ const ROUTE_RESPONSE_HEADERS: &[&str] = &[
     "x-upstream",
     "x-affinity",
     "x-dsw-route",
+    "x-dsw-mesh-node",
 ];
 
 fn is_sticky_cookie_name(name: &str) -> bool {

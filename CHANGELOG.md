@@ -7,6 +7,33 @@
 
 ## [未发布]
 
+### 新增（P5 跨 Pod Mesh Relay（PHP 端点），2026-12-31）
+
+- **PHP 端点 Mesh Relay 转发**（`src-tauri/src/tunnel/webshell.rs` + `tunnel/lb.rs`）：
+  - 目标侧通过 `DSW_MESH_NODE` 与 `DSW_MESH_CONFIG` JSON（`{secret, peers}`）显式开启，
+    默认关闭；每个响应带 `X-DSW-Mesh-Node: <self>`；客户端 `LbAffinity` 新增捕获
+    `X-DSW-Mesh-Node` 并作为路由头回带，固定首个响应节点为 owner；
+  - 非 owner 收到 `X-DSW-Mesh-Node != self` 时，把方法/路径+查询/请求体转发到
+    `peers[owner]` 内部 URL，并附带 `X-DSW-Mesh-From` / `X-DSW-Mesh-Ts` /
+    `X-DSW-Mesh-Sig = HMAC-SHA256(secret, method\npath?query\nts\nfrom)`；
+  - peer 校验签名与 ±300s 时间窗（失败 403 `MESH_AUTH_FAIL`）；响应过滤 hop-by-hop
+    头，支持 chunked 解码与 `stream_select` 非阻塞流式回写（probe_stream / pull
+    保持实时 flush）；peer 不可达返回 502 `MESH_PEER_UNAVAILABLE` 并带本 Pod
+    `X-DSW-Mesh-Node`（触发客户端 `INSTANCE_LOST` 漂移检测）。
+- **测试**：
+  - 新增 `webshell::tests::mesh_relay_forwards_non_owner_requests_to_owner_pod`：
+    两个独立 `TMPDIR` PHP Pod + `RoundRobinProxy`（无粘性轮询，HTTP/1.1 流式）；
+    ping 命中 Pod A 固定 owner，probe_stream 命中 Pod B 经 HMAC 转发到 Pod A 且
+    保持流式；强制 pull 经 Pod B 转发、transact 往返成功，daemon 仅存在于 owner
+    Pod A；代理统计确认双 Pod 均被命中；
+  - 测试夹具新增 `RoundRobinProxy`（支持强制下一请求到 B 与命中统计），
+    `PhpServer::start_with_env` 支持注入 Mesh 环境变量；
+  - 后端 `dosword` 单测 355 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：仅 PHP 端点实现 Mesh Relay 转发（Python/Node/JSP/ASPX 未接入）；默认关闭，
+  依赖目标侧环境配置；无控制面策略网关开关；转发链路为 HTTP + HMAC 请求签名，
+  未提供 mTLS/隧道加密；要求各 Pod 均可访问同路径端点并配置内部 peer URL。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 Python/Node 常驻 daemon BIND，2026-12-31）
 
 - **Python / Node daemon 支持 `bind:` 伪流**（`src-tauri/src/tunnel/endpoints.rs`）：

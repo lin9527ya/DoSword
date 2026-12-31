@@ -38,6 +38,15 @@ impl PhpServer {
 
     /// 以独立 TMPDIR 启动 PHP 服务器（模拟不同 Pod 的本地临时状态）。
     pub(crate) fn start_with_tmpdir(dir: PathBuf, tmpdir: Option<PathBuf>) -> Self {
+        Self::start_with_env(dir, tmpdir, &[])
+    }
+
+    /// 同时注入自定义环境变量（如 Mesh Relay 的 DSW_MESH_NODE / DSW_MESH_CONFIG）。
+    pub(crate) fn start_with_env(
+        dir: PathBuf,
+        tmpdir: Option<PathBuf>,
+        envs: &[(&str, &str)],
+    ) -> Self {
         let port = free_port();
         let mut command = Command::new("php");
         command
@@ -52,6 +61,9 @@ impl PhpServer {
         }
         if let Some(tmpdir) = tmpdir {
             command.env("TMPDIR", tmpdir);
+        }
+        for (name, value) in envs {
+            command.env(name, value);
         }
         let child = command.spawn().expect("启动 PHP 内置服务器");
         let server = Self { child, port, dir };
@@ -532,6 +544,151 @@ srv.serve_forever()
 }
 
 impl Drop for DriftProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 无粘性轮询反代：每个请求依次转发到 upstream A/B，不加任何 LB 亲和标记，
+/// 用于验证跨 Pod Mesh Relay（非 owner 节点转发请求到 owner 内部端点）。
+pub(crate) struct RoundRobinProxy {
+    child: Child,
+    pub(crate) port: u16,
+}
+
+impl RoundRobinProxy {
+    pub(crate) fn start(upstream_a: u16, upstream_b: u16) -> Self {
+        let port = free_port();
+        let script = r#"
+import http.server, http.client, sys, threading, json
+UPS = [int(sys.argv[2]), int(sys.argv[3])]
+LOCK = threading.Lock()
+STATE = {"next": 0, "hits": [0, 0], "forced": None}
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    wbufsize = 0
+    def log_message(self, *a): pass
+    def do_GET(self): self.proxy()
+    def do_POST(self): self.proxy()
+    def control(self):
+        if self.path.startswith('/__force'):
+            idx = 1 if 'to=b' in self.path else 0
+            with LOCK:
+                STATE['forced'] = idx
+            data = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return True
+        if self.path == '/__stats':
+            with LOCK:
+                data = json.dumps(STATE).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return True
+        return False
+    def proxy(self):
+        if self.control():
+            return
+        with LOCK:
+            if STATE['forced'] is not None:
+                idx = STATE['forced']
+                STATE['forced'] = None
+            else:
+                idx = STATE['next']
+                STATE['next'] = 1 - idx
+            STATE['hits'][idx] += 1
+        up = UPS[idx]
+        length = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(length) if length > 0 else None
+        headers = {}
+        for key, value in self.headers.items():
+            if key.lower() in ('host', 'accept-encoding', 'content-length'):
+                continue
+            headers[key] = value
+        headers['Connection'] = 'close'
+        if body is not None:
+            headers['Content-Length'] = str(len(body))
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', up, timeout=20)
+            conn.request(self.command, self.path,
+                         body=body if body is not None else None, headers=headers)
+            resp = conn.getresponse()
+        except Exception as exc:
+            data = ('proxy error: ' + str(exc)).encode()
+            self.send_response(502)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        self.send_response(resp.status)
+        for key, value in resp.getheaders():
+            if key.lower() in ('transfer-encoding', 'connection', 'content-length'):
+                continue
+            self.send_header(key, value)
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        try:
+            while True:
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        finally:
+            conn.close()
+http.server.ThreadingHTTPServer.allow_reuse_address = True
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)
+srv.daemon_threads = True
+srv.serve_forever()
+"#;
+        let child = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(port.to_string())
+            .arg(upstream_a.to_string())
+            .arg(upstream_b.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动轮询反代测试夹具");
+        let proxy = Self { child, port };
+        if !crate::protocol::wait_tcp_ready(port, 10_000) {
+            panic!("轮询反代测试夹具未在预期时间内就绪");
+        }
+        proxy
+    }
+
+    pub(crate) fn force_next_to_b(&self) {
+        let body = reqwest::blocking::Client::new()
+            .get(format!("http://127.0.0.1:{}/__force?to=b", self.port))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .expect("强制轮询反代下一请求")
+            .text()
+            .expect("读取强制结果");
+        assert!(body.contains("true"), "强制轮询反代失败：{body}");
+    }
+
+    pub(crate) fn stats(&self) -> String {
+        reqwest::blocking::Client::new()
+            .get(format!("http://127.0.0.1:{}/__stats", self.port))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .expect("读取轮询反代统计")
+            .text()
+            .expect("统计文本")
+    }
+}
+
+impl Drop for RoundRobinProxy {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

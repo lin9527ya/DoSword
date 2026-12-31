@@ -463,6 +463,105 @@ function dsw_daemon_main($base){
   if($info && isset($info['pid']) && (int)$info['pid']===getmypid())@unlink($base.'.daemon');
   @unlink($stop_file);
 }
+function dsw_mesh_header_lines($sock){
+  $status=0;$headers=array();
+  $line=@fgets($sock,4096);
+  if($line===false)return array(0,array());
+  if(preg_match('#^HTTP/\S+\s+(\d{3})#',$line,$m))$status=(int)$m[1];
+  while(($line=@fgets($sock,4096))!==false){
+    $line=rtrim($line,"\r\n");
+    if($line==='')break;
+    $pos=strpos($line,':');
+    if($pos===false)continue;
+    $headers[]=array(trim(substr($line,0,$pos)),trim(substr($line,$pos+1)));
+  }
+  return array($status,$headers);
+}
+function dsw_mesh_forward($peer_url,$self,$secret,$owner){
+  $p=@parse_url($peer_url);
+  if(!is_array($p) || empty($p['host'])){header('X-DSW-Mesh-Node: '.$self);http_response_code(502);header('Content-Type: text/plain');echo 'MESH_PEER_UNAVAILABLE';return;}
+  $scheme=isset($p['scheme'])?strtolower((string)$p['scheme']):'http';
+  if($scheme!=='http' && $scheme!=='https'){header('X-DSW-Mesh-Node: '.$self);http_response_code(502);header('Content-Type: text/plain');echo 'MESH_PEER_UNAVAILABLE';return;}
+  $host=(string)$p['host'];
+  $port=isset($p['port'])?(int)$p['port']:($scheme==='https'?443:80);
+  $path=isset($p['path'])&&$p['path']!==''?(string)$p['path']:'/';
+  $q=isset($_SERVER['QUERY_STRING'])?(string)$_SERVER['QUERY_STRING']:'';
+  $target=$path.($q!==''?'?'.$q:'');
+  $method=isset($_SERVER['REQUEST_METHOD'])?strtoupper((string)$_SERVER['REQUEST_METHOD']):'GET';
+  $body='';
+  if($method==='POST'){$body=@file_get_contents('php://input');if($body===false)$body='';}
+  $ts=(string)time();
+  $sig=hash_hmac('sha256',$method."\n".$target."\n".$ts."\n".$self,$secret);
+  $head=$method.' '.$target." HTTP/1.0\r\n";
+  $host_header=strpos($host,':')!==false?'['.$host.']':$host;
+  if(!($scheme==='http'&&$port===80) && !($scheme==='https'&&$port===443))$host_header.=':'.$port;
+  $head.='Host: '.$host_header."\r\nConnection: close\r\n";
+  $tok=isset($_SERVER['HTTP_X_DSW_TUNNEL_TOKEN'])?(string)$_SERVER['HTTP_X_DSW_TUNNEL_TOKEN']:'';
+  if($tok!=='')$head.='X-DSW-Tunnel-Token: '.$tok."\r\n";
+  $ct=isset($_SERVER['CONTENT_TYPE'])?(string)$_SERVER['CONTENT_TYPE']:'';
+  if($ct!=='')$head.='Content-Type: '.str_replace(array("\r","\n"),'',$ct)."\r\n";
+  $head.='X-DSW-Mesh-Node: '.$owner."\r\n";
+  $head.='X-DSW-Mesh-From: '.$self."\r\n";
+  $head.='X-DSW-Mesh-Ts: '.$ts."\r\n";
+  $head.='X-DSW-Mesh-Sig: '.$sig."\r\n";
+  $head.='Content-Length: '.strlen($body)."\r\n\r\n";
+  $remote=($scheme==='https'?'ssl://':'').$host;
+  $sock=@fsockopen($remote,$port,$errno,$errstr,5);
+  if(!$sock){header('X-DSW-Mesh-Node: '.$self);http_response_code(502);header('Content-Type: text/plain');echo 'MESH_PEER_UNAVAILABLE';return;}
+  stream_set_timeout($sock,30);
+  @fwrite($sock,$head);
+  if($body!==''){$off=0;$len=strlen($body);while($off<$len){$n=@fwrite($sock,substr($body,$off,65536));if($n===false||$n===0)break;$off+=$n;}}
+  @fflush($sock);
+  list($status,$headers)=dsw_mesh_header_lines($sock);
+  if($status<=0){@fclose($sock);header('X-DSW-Mesh-Node: '.$self);http_response_code(502);header('Content-Type: text/plain');echo 'MESH_PEER_UNAVAILABLE';return;}
+  @ini_set('output_buffering','0');@ini_set('zlib.output_compression','0');while(ob_get_level()>0){@ob_end_flush();}ob_implicit_flush(true);
+  http_response_code($status);
+  $chunked=false;$got_owner=false;
+  foreach($headers as $h){
+    $name=$h[0];$val=$h[1];$lower=strtolower($name);
+    if(in_array($lower,array('connection','transfer-encoding','content-length','keep-alive','server','date','x-powered-by'),true)){
+      if($lower==='transfer-encoding' && stripos($val,'chunked')!==false)$chunked=true;
+      continue;
+    }
+    if($lower==='x-dsw-mesh-node')$got_owner=true;
+    header($name.': '.$val,false);
+  }
+  if(!$got_owner)header('X-DSW-Mesh-Node: '.$owner);
+  @flush();
+  if($chunked){
+    while(!feof($sock)){
+      $line=@fgets($sock,512);if($line===false)break;
+      $line=trim($line);if($line==='')continue;
+      $parts=explode(';',$line);$size=hexdec(trim($parts[0]));
+      if($size<=0){while(($line=@fgets($sock,512))!==false && trim($line)!==''){}break;}
+      $left=$size;
+      while($left>0 && !feof($sock)){
+        $chunk=@fread($sock,min(8192,$left));
+        if($chunk===false || $chunk==='')break;
+        echo $chunk;@flush();$left-=strlen($chunk);
+        if(connection_aborted())break 2;
+      }
+      @fread($sock,2);
+    }
+  }else{
+    @stream_set_blocking($sock,false);
+    while(!feof($sock)){
+      $r=array($sock);$w=null;$e=null;
+      $n=@stream_select($r,$w,$e,0,200000);
+      if($n===false)break;
+      if($n>0){
+        $chunk=@fread($sock,8192);
+        if($chunk===false || $chunk===''){
+          if(@feof($sock))break;
+          continue;
+        }
+        echo $chunk;@flush();
+      }
+      if(connection_aborted())break;
+    }
+  }
+  @fclose($sock);
+}
 if(PHP_SAPI==='cli' && isset($argv[1]) && $argv[1]==='daemon'){dsw_daemon_main(isset($argv[2])?$argv[2]:'');exit;}
 $dsw_tok_hash='__TOKEN_HASH__';
 $dsw_tk=isset($_SERVER['HTTP_X_DSW_TUNNEL_TOKEN'])?(string)$_SERVER['HTTP_X_DSW_TUNNEL_TOKEN']:'';
@@ -470,6 +569,31 @@ if($dsw_tk==='' || !function_exists('hash_equals') || !hash_equals($dsw_tok_hash
 $dsw_op=isset($_GET['op'])?(string)$_GET['op']:'ping';
 $dsw_base=rtrim(sys_get_temp_dir(),'/\\').DIRECTORY_SEPARATOR.'dsw_t_'.substr($dsw_tok_hash,0,24);
 header('Cache-Control: no-store');header('X-Accel-Buffering: no');
+$dsw_mesh_node=getenv('DSW_MESH_NODE');
+$dsw_mesh_cfg=getenv('DSW_MESH_CONFIG');
+if(is_string($dsw_mesh_node) && $dsw_mesh_node!=='' && is_string($dsw_mesh_cfg) && $dsw_mesh_cfg!=='' && @is_file($dsw_mesh_cfg)){
+  $dsw_mesh=@json_decode((string)@file_get_contents($dsw_mesh_cfg),true);
+  if(is_array($dsw_mesh) && isset($dsw_mesh['secret']) && is_string($dsw_mesh['secret']) && $dsw_mesh['secret']!==''){
+    $dsw_from=isset($_SERVER['HTTP_X_DSW_MESH_FROM'])?trim((string)$_SERVER['HTTP_X_DSW_MESH_FROM']):'';
+    if($dsw_from!==''){
+      $mts=isset($_SERVER['HTTP_X_DSW_MESH_TS'])?(string)$_SERVER['HTTP_X_DSW_MESH_TS']:'';
+      $msig=isset($_SERVER['HTTP_X_DSW_MESH_SIG'])?(string)$_SERVER['HTTP_X_DSW_MESH_SIG']:'';
+      $muri=isset($_SERVER['REQUEST_URI'])?(string)$_SERVER['REQUEST_URI']:'';
+      $mmethod=isset($_SERVER['REQUEST_METHOD'])?strtoupper((string)$_SERVER['REQUEST_METHOD']):'GET';
+      $mexp=hash_hmac('sha256',$mmethod."\n".$muri."\n".$mts."\n".$dsw_from,$dsw_mesh['secret']);
+      if(!preg_match('/^\d+$/',$mts) || abs(time()-(int)$mts)>300 || !hash_equals($mexp,$msig)){http_response_code(403);header('Content-Type: text/plain');echo 'MESH_AUTH_FAIL';exit;}
+    }
+    $dsw_owner=isset($_SERVER['HTTP_X_DSW_MESH_NODE'])?trim((string)$_SERVER['HTTP_X_DSW_MESH_NODE']):'';
+    if($dsw_owner!=='' && $dsw_owner!==$dsw_mesh_node){
+      $dsw_peers=isset($dsw_mesh['peers']) && is_array($dsw_mesh['peers'])?$dsw_mesh['peers']:array();
+      $dsw_peer=isset($dsw_peers[$dsw_owner]) && is_string($dsw_peers[$dsw_owner])?trim($dsw_peers[$dsw_owner]):'';
+      if($dsw_peer===''){header('X-DSW-Mesh-Node: '.$dsw_mesh_node);http_response_code(502);header('Content-Type: text/plain');echo 'MESH_PEER_UNAVAILABLE';exit;}
+      dsw_mesh_forward($dsw_peer,$dsw_mesh_node,$dsw_mesh['secret'],$dsw_owner);
+      exit;
+    }
+    header('X-DSW-Mesh-Node: '.$dsw_mesh_node);
+  }
+}
 if($dsw_op==='ping'){header('Content-Type: application/json');echo json_encode(array('ok'=>true,'php'=>PHP_VERSION,'sapi'=>PHP_SAPI));exit;}
 if($dsw_op==='start'){header('Content-Type: application/json');echo json_encode(dsw_ensure_daemon($dsw_base));exit;}
 if($dsw_op==='resolve'){header('Content-Type: application/json');$host=isset($_GET['host'])?trim((string)$_GET['host']):'';if($host==='' || strlen($host)>253 || preg_match('/[\s\x00-\x1f]/',$host)){echo json_encode(array('ok'=>false,'error'=>'bad host'));exit;}$ips=array();$v4=@gethostbynamel($host);if(is_array($v4)){foreach($v4 as $ip){if(filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4))$ips[$ip]=true;}}$aaaa=@dns_get_record($host,DNS_AAAA);if(is_array($aaaa)){foreach($aaaa as $rec){if(isset($rec['ipv6']) && filter_var($rec['ipv6'],FILTER_VALIDATE_IP,FILTER_FLAG_IPV6))$ips[$rec['ipv6']]=true;}}if(filter_var($host,FILTER_VALIDATE_IP)){$ips[$host]=true;}echo json_encode(array('ok'=>true,'ips'=>array_keys($ips)));exit;}
@@ -2842,6 +2966,139 @@ while True:
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mesh_relay_forwards_non_owner_requests_to_owner_pod() {
+        if !php_available() || cfg!(windows) || !tool_available("python3") {
+            eprintln!("跳过：需要 POSIX 上的 php 与 python3");
+            return;
+        }
+        let root_a =
+            std::env::temp_dir().join(format!("dsw-mesh-a-{}", uuid::Uuid::new_v4().simple()));
+        let root_b =
+            std::env::temp_dir().join(format!("dsw-mesh-b-{}", uuid::Uuid::new_v4().simple()));
+        let web_a = root_a.join("web");
+        let web_b = root_b.join("web");
+        let tmp_a = root_a.join("tmp");
+        let tmp_b = root_b.join("tmp");
+        std::fs::create_dir_all(&web_a).unwrap();
+        std::fs::create_dir_all(&web_b).unwrap();
+        std::fs::create_dir_all(&tmp_a).unwrap();
+        std::fs::create_dir_all(&tmp_b).unwrap();
+        let cfg_a = root_a.join("mesh.json");
+        let cfg_b = root_b.join("mesh.json");
+        let php_a = PhpServer::start_with_env(
+            root_a.clone(),
+            Some(tmp_a.clone()),
+            &[
+                ("DSW_MESH_NODE", "pod-a"),
+                ("DSW_MESH_CONFIG", cfg_a.to_str().unwrap()),
+            ],
+        );
+        let php_b = PhpServer::start_with_env(
+            root_b.clone(),
+            Some(tmp_b.clone()),
+            &[
+                ("DSW_MESH_NODE", "pod-b"),
+                ("DSW_MESH_CONFIG", cfg_b.to_str().unwrap()),
+            ],
+        );
+        let settings = AppSettings::default();
+        let shell_a = format!("http://127.0.0.1:{}/web/shell.php", php_a.port);
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_a,
+            web_a.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 owner Pod A PHP 载体");
+        assert!(deployed.persistent);
+        let filename = std::path::Path::new(&deployed.remote_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        std::fs::copy(&deployed.remote_path, web_b.join(&filename))
+            .expect("复制载体端点文件到 Pod B");
+        let url_a = format!("http://127.0.0.1:{}/web/{filename}", php_a.port);
+        let url_b = format!("http://127.0.0.1:{}/web/{filename}", php_b.port);
+        let secret = "mesh-test-secret-0123456789";
+        std::fs::write(
+            &cfg_a,
+            serde_json::json!({"secret": secret, "peers": {"pod-b": url_b}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &cfg_b,
+            serde_json::json!({"secret": secret, "peers": {"pod-a": url_a}}).to_string(),
+        )
+        .unwrap();
+
+        let proxy = RoundRobinProxy::start(php_a.port, php_b.port);
+        let client = PhpCarrierClient::new(
+            format!("http://127.0.0.1:{}/web/{filename}", proxy.port),
+            deployed.token.clone(),
+            &settings,
+        );
+        // 第一个请求（ping）落到 Pod A，客户端捕获并固定 X-DSW-Mesh-Node: pod-a。
+        client.ping().expect("经轮询 LB ping Pod A");
+        assert_eq!(
+            client
+                .lb_affinity()
+                .route_headers
+                .get("x-dsw-mesh-node")
+                .map(String::as_str),
+            Some("pod-a")
+        );
+        // 第二个请求（probe_stream）落到 Pod B，由 Pod B 验签/转发到 owner Pod A。
+        assert!(
+            client.probe_stream(),
+            "经 Pod B 转发到 Pod A 的 probe_stream 应保持流式"
+        );
+        assert!(client.ensure_persistent(), "常驻 start 应转发并命中 Pod A");
+
+        proxy.force_next_to_b();
+        client
+            .pull_stream(600, |_| true)
+            .expect("经 Pod B 转发的 pull 流应正常结束");
+        let target = EchoTarget::start(b"MESH:");
+        let reply = client
+            .transact(&target.addr(), b"cross-pod-relay", 5000)
+            .expect("经 Mesh Relay 完成往返");
+        assert_eq!(reply, b"MESH:cross-pod-relay");
+        let health = client.health_check();
+        assert!(health.healthy && health.ok, "{health:?}");
+        assert_eq!(
+            health
+                .affinity
+                .route_headers
+                .get("x-dsw-mesh-node")
+                .map(String::as_str),
+            Some("pod-a")
+        );
+        let stats: Value = serde_json::from_str(&proxy.stats()).expect("代理统计");
+        assert!(
+            stats["hits"][0].as_u64().unwrap_or(0) >= 1
+                && stats["hits"][1].as_u64().unwrap_or(0) >= 1,
+            "轮询代理应同时命中 Pod A/B：{stats}"
+        );
+        let hash = crate::policy::sha256_hex(&deployed.token);
+        let daemon_a = tmp_a.join(format!("dsw_t_{}.daemon", &hash[..24]));
+        let daemon_b = tmp_b.join(format!("dsw_t_{}.daemon", &hash[..24]));
+        assert!(daemon_a.exists(), "owner Pod A 应持有 daemon 状态");
+        assert!(
+            !daemon_b.exists(),
+            "Pod B 不应本地启动 daemon（请求应转发到 owner）"
+        );
+        client.destroy();
+        deployed.client.destroy();
+        drop(proxy);
+        drop(php_b);
+        drop(php_a);
     }
 
     #[test]
