@@ -87,7 +87,7 @@ pub(crate) fn build_payload(runtime: TunnelRuntime, token_hash: &str) -> Option<
     Some(template.replace("__TOKEN_HASH__", token_hash))
 }
 
-const JSP_TUNNEL_TEMPLATE: &str = r###"<%@ page language="java" session="false" trimDirectiveWhitespaces="true" import="java.io.*,java.net.*,java.security.*,java.nio.*,java.nio.channels.*,java.nio.charset.StandardCharsets,java.util.*" %><%!
+const JSP_TUNNEL_TEMPLATE: &str = r###"<%@ page language="java" session="false" trimDirectiveWhitespaces="true" import="java.io.*,java.net.*,java.security.*,java.nio.*,java.nio.channels.*,java.nio.charset.StandardCharsets,java.util.*,java.util.regex.*,javax.crypto.*,javax.crypto.spec.*" %><%!
 static final String TOKEN_HASH = "__TOKEN_HASH__";
 static final int MAX_FRAME = 16384;
 static final int INIT_WIN = 262144;
@@ -244,6 +244,167 @@ static boolean dswMailSave(String base, DswMailState state) {
         if (fos != null) try { fos.close(); } catch (Exception e) {}
     }
 }
+static String dswEnv(String name) {
+    String v = System.getenv(name);
+    return v == null ? "" : v.trim();
+}
+static String dswMeshConfigText() {
+    String node = dswEnv("DSW_MESH_NODE");
+    String path = dswEnv("DSW_MESH_CONFIG");
+    if (node.isEmpty() || path.isEmpty()) return null;
+    File f = new File(path);
+    if (!f.isFile()) return null;
+    FileInputStream fis = null;
+    try {
+        fis = new FileInputStream(f);
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] b = new byte[4096];
+        int n;
+        while ((n = fis.read(b)) > 0) bos.write(b, 0, n);
+        return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+    } catch (Exception e) {
+        return null;
+    } finally {
+        if (fis != null) try { fis.close(); } catch (Exception e) {}
+    }
+}
+static String dswMeshSecret(String text) {
+    Matcher m = Pattern.compile("\"secret\"\\s*:\\s*\"([^\"]+)\"").matcher(text);
+    return m.find() ? m.group(1) : "";
+}
+static Map<String, String> dswMeshPeers(String text) {
+    Map<String, String> map = new LinkedHashMap<String, String>();
+    Matcher block = Pattern.compile("\"peers\"\\s*:\\s*\\{([^}]*)\\}").matcher(text);
+    if (block.find()) {
+        Matcher m = Pattern.compile("\"([^\"]+)\"\\s*:\\s*\"([^\"]+)\"").matcher(block.group(1));
+        while (m.find()) map.put(m.group(1), m.group(2));
+    }
+    return map;
+}
+static String dswMeshHmac(String secret, String message) {
+    try {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] raw = mac.doFinal(message.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.length; i++) {
+            int v = raw[i] & 255;
+            if (v < 16) sb.append('0');
+            sb.append(Integer.toHexString(v));
+        }
+        return sb.toString();
+    } catch (Exception e) { return ""; }
+}
+static boolean dswMeshEqual(String a, String b) {
+    return a != null && b != null && MessageDigest.isEqual(
+            a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
+}
+static void dswMeshForward(String peerUrl, String selfNode, String secret, String owner,
+        HttpServletRequest request, HttpServletResponse response) {
+    HttpURLConnection conn = null;
+    InputStream in = null;
+    try {
+        URL url = new URL(peerUrl);
+        String scheme = url.getProtocol().toLowerCase();
+        if (!scheme.equals("http") && !scheme.equals("https")) throw new Exception("bad scheme");
+        String path = url.getPath();
+        if (path == null || path.isEmpty()) path = "/";
+        String q = request.getQueryString();
+        String target = path + ((q != null && !q.isEmpty()) ? "?" + q : "");
+        String method = request.getMethod().toUpperCase();
+        byte[] body = new byte[0];
+        if (method.equals("POST")) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            InputStream rin = request.getInputStream();
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = rin.read(b)) > 0) bos.write(b, 0, n);
+            body = bos.toByteArray();
+        }
+        long ts = System.currentTimeMillis() / 1000L;
+        String sig = dswMeshHmac(secret, method + "\n" + target + "\n" + ts + "\n" + selfNode);
+        String authority = url.getHost();
+        int port = url.getPort() > 0 ? url.getPort() : url.getDefaultPort();
+        if (port > 0 && !((scheme.equals("http") && port == 80) || (scheme.equals("https") && port == 443))) {
+            authority = authority + ":" + port;
+        }
+        URL full = new URL(scheme + "://" + authority + target);
+        conn = (HttpURLConnection) full.openConnection();
+        conn.setRequestMethod(method);
+        conn.setInstanceFollowRedirects(false);
+        conn.setUseCaches(false);
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(30000);
+        conn.setRequestProperty("X-DSW-Mesh-Node", owner);
+        conn.setRequestProperty("X-DSW-Mesh-From", selfNode);
+        conn.setRequestProperty("X-DSW-Mesh-Ts", String.valueOf(ts));
+        conn.setRequestProperty("X-DSW-Mesh-Sig", sig);
+        conn.setRequestProperty("Accept-Encoding", "identity");
+        String tok = request.getHeader("X-DSW-Tunnel-Token");
+        if (tok != null) conn.setRequestProperty("X-DSW-Tunnel-Token", tok);
+        String ct = request.getContentType();
+        if (ct != null) conn.setRequestProperty("Content-Type", ct);
+        if (method.equals("POST")) {
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode(body.length);
+            java.io.OutputStream os = conn.getOutputStream();
+            os.write(body);
+            os.flush();
+            os.close();
+        }
+        int status = conn.getResponseCode();
+        response.setStatus(status);
+        boolean gotOwner = false;
+        Map<String, List<String>> headers = conn.getHeaderFields();
+        if (headers != null) {
+            for (Map.Entry<String, List<String>> e : headers.entrySet()) {
+                String name = e.getKey();
+                if (name == null) continue;
+                String lower = name.toLowerCase();
+                if (lower.equals("connection") || lower.equals("transfer-encoding")
+                        || lower.equals("content-length") || lower.equals("keep-alive")
+                        || lower.equals("server") || lower.equals("date")
+                        || lower.equals("x-powered-by")) continue;
+                if (lower.equals("x-dsw-mesh-node")) gotOwner = true;
+                List<String> vals = e.getValue();
+                if (vals != null) {
+                    for (String v : vals) response.addHeader(name, v);
+                }
+            }
+        }
+        if (!gotOwner) response.setHeader("X-DSW-Mesh-Node", owner);
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("X-Accel-Buffering", "no");
+        try {
+            in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+        } catch (Exception e) { in = null; }
+        if (in == null) {
+            try { in = conn.getInputStream(); } catch (Exception e) { in = null; }
+        }
+        ServletOutputStream so = response.getOutputStream();
+        if (in != null) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                so.write(buf, 0, n);
+                so.flush();
+            }
+        }
+        so.flush();
+    } catch (Exception e) {
+        try {
+            response.setStatus(502);
+            response.setHeader("X-DSW-Mesh-Node", selfNode);
+            response.setContentType("text/plain");
+            ServletOutputStream errOut = response.getOutputStream();
+            errOut.write("MESH_PEER_UNAVAILABLE".getBytes(StandardCharsets.UTF_8));
+            errOut.flush();
+        } catch (Exception e2) {}
+    } finally {
+        if (in != null) try { in.close(); } catch (Exception e) {}
+        if (conn != null) try { conn.disconnect(); } catch (Exception e) {}
+    }
+}
 static int readI32(byte[] b, int off) {
     return ((b[off] & 255) << 24) | ((b[off + 1] & 255) << 16)
             | ((b[off + 2] & 255) << 8) | (b[off + 3] & 255);
@@ -369,6 +530,54 @@ if (op == null || op.isEmpty()) op = "ping";
 String base = qBase();
 response.setHeader("Cache-Control", "no-store");
 response.setHeader("X-Accel-Buffering", "no");
+String dswMeshNode = dswEnv("DSW_MESH_NODE");
+String dswMeshText = dswMeshConfigText();
+if (!dswMeshNode.isEmpty() && dswMeshText != null) {
+    String dswMeshSecret = dswMeshSecret(dswMeshText);
+    if (!dswMeshSecret.isEmpty()) {
+        String dswMeshFrom = request.getHeader("X-DSW-Mesh-From");
+        if (dswMeshFrom != null) dswMeshFrom = dswMeshFrom.trim(); else dswMeshFrom = "";
+        if (!dswMeshFrom.isEmpty()) {
+            String dswMeshTs = request.getHeader("X-DSW-Mesh-Ts");
+            if (dswMeshTs != null) dswMeshTs = dswMeshTs.trim(); else dswMeshTs = "";
+            String dswMeshSig = request.getHeader("X-DSW-Mesh-Sig");
+            if (dswMeshSig != null) dswMeshSig = dswMeshSig.trim(); else dswMeshSig = "";
+            String dswMeshUri = request.getRequestURI();
+            String dswMeshQs = request.getQueryString();
+            if (dswMeshQs != null && !dswMeshQs.isEmpty()) dswMeshUri = dswMeshUri + "?" + dswMeshQs;
+            String dswMeshMethod = request.getMethod().toUpperCase();
+            String dswMeshExpect = dswMeshHmac(dswMeshSecret,
+                    dswMeshMethod + "\n" + dswMeshUri + "\n" + dswMeshTs + "\n" + dswMeshFrom);
+            boolean dswMeshFresh = false;
+            try {
+                long dswTs = Long.parseLong(dswMeshTs);
+                dswMeshFresh = Math.abs(System.currentTimeMillis() / 1000L - dswTs) <= 300;
+            } catch (Exception e) {}
+            if (!dswMeshFresh || !dswMeshEqual(dswMeshExpect, dswMeshSig)) {
+                response.setStatus(403);
+                response.setContentType("text/plain");
+                out.print("MESH_AUTH_FAIL");
+                return;
+            }
+        }
+        String dswOwner = request.getHeader("X-DSW-Mesh-Node");
+        if (dswOwner != null) dswOwner = dswOwner.trim(); else dswOwner = "";
+        if (!dswOwner.isEmpty() && !dswOwner.equals(dswMeshNode)) {
+            Map<String, String> dswPeers = dswMeshPeers(dswMeshText);
+            String dswPeer = dswPeers.get(dswOwner);
+            if (dswPeer == null || dswPeer.trim().isEmpty()) {
+                response.setStatus(502);
+                response.setHeader("X-DSW-Mesh-Node", dswMeshNode);
+                response.setContentType("text/plain");
+                out.print("MESH_PEER_UNAVAILABLE");
+                return;
+            }
+            dswMeshForward(dswPeer.trim(), dswMeshNode, dswMeshSecret, dswOwner, request, response);
+            return;
+        }
+        response.setHeader("X-DSW-Mesh-Node", dswMeshNode);
+    }
+}
 if (op.equals("ping")) {
     response.setContentType("application/json");
     out.print("{\"ok\":true,\"runtime\":\"jsp\"}");
@@ -684,7 +893,7 @@ so.flush();
 return;
 %>"###;
 
-const ASPX_TUNNEL_TEMPLATE: &str = r###"<%@ Page Language="C#" ValidateRequest="false" %><%@ Import Namespace="System" %><%@ Import Namespace="System.IO" %><%@ Import Namespace="System.Net" %><%@ Import Namespace="System.Net.Sockets" %><%@ Import Namespace="System.Security.Cryptography" %><%@ Import Namespace="System.Text" %><%@ Import Namespace="System.Collections.Generic" %><%@ Import Namespace="System.Threading" %><script runat="server">
+const ASPX_TUNNEL_TEMPLATE: &str = r###"<%@ Page Language="C#" ValidateRequest="false" %><%@ Import Namespace="System" %><%@ Import Namespace="System.IO" %><%@ Import Namespace="System.Net" %><%@ Import Namespace="System.Net.Sockets" %><%@ Import Namespace="System.Security.Cryptography" %><%@ Import Namespace="System.Text" %><%@ Import Namespace="System.Collections.Generic" %><%@ Import Namespace="System.Threading" %><%@ Import Namespace="System.Web" %><%@ Import Namespace="System.Text.RegularExpressions" %><script runat="server">
 static readonly string TOKEN_HASH = "__TOKEN_HASH__";
 const int DSW_MAX_FRAME = 16384;
 const int DSW_INIT_WIN = 262144;
@@ -917,6 +1126,136 @@ static string DswJsonStr(string text) {
     }
     return sb.ToString();
 }
+static string DswEnv(string name) {
+    string v = Environment.GetEnvironmentVariable(name);
+    return v == null ? "" : v.Trim();
+}
+static string DswMeshConfigText() {
+    string node = DswEnv("DSW_MESH_NODE");
+    string path = DswEnv("DSW_MESH_CONFIG");
+    if (node.Length == 0 || path.Length == 0) return null;
+    try {
+        if (!File.Exists(path)) return null;
+        return File.ReadAllText(path, Encoding.UTF8);
+    } catch (Exception) { return null; }
+}
+static string DswMeshSecret(string text) {
+    Match m = Regex.Match(text, "\"secret\"\\s*:\\s*\"([^\"]+)\"");
+    return m.Success ? m.Groups[1].Value : "";
+}
+static Dictionary<string, string> DswMeshPeers(string text) {
+    Dictionary<string, string> map = new Dictionary<string, string>();
+    Match block = Regex.Match(text, "\"peers\"\\s*:\\s*\\{([^}]*)\\}");
+    if (block.Success) {
+        foreach (Match m in Regex.Matches(block.Groups[1].Value, "\"([^\"]+)\"\\s*:\\s*\"([^\"]+)\"")) {
+            map[m.Groups[1].Value] = m.Groups[2].Value;
+        }
+    }
+    return map;
+}
+static string DswMeshHmac(string secret, string message) {
+    using (HMACSHA256 h = new HMACSHA256(Encoding.UTF8.GetBytes(secret))) {
+        byte[] hash = h.ComputeHash(Encoding.UTF8.GetBytes(message));
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+        return sb.ToString();
+    }
+}
+static bool DswConstEquals(string a, string b) {
+    if (a == null || b == null) return false;
+    byte[] ba = Encoding.UTF8.GetBytes(a);
+    byte[] bb = Encoding.UTF8.GetBytes(b);
+    int diff = ba.Length ^ bb.Length;
+    int n = Math.Min(ba.Length, bb.Length);
+    for (int i = 0; i < n; i++) diff |= ba[i] ^ bb[i];
+    return diff == 0;
+}
+static void DswMeshForward(string peerUrl, string selfNode, string secret, string owner, HttpRequest request, HttpResponse response) {
+    try {
+        Uri uri = new Uri(peerUrl);
+        if (uri.Scheme != "http" && uri.Scheme != "https") throw new Exception("bad scheme");
+        string origQuery = request.Url.Query;
+        string target = uri.AbsolutePath + (string.IsNullOrEmpty(origQuery) ? "" : origQuery);
+        string method = (request.HttpMethod ?? "GET").ToUpperInvariant();
+        byte[] body = new byte[0];
+        if (method == "POST") {
+            using (MemoryStream ms = new MemoryStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = request.InputStream.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
+                body = ms.ToArray();
+            }
+        }
+        long ts = DswNowSecs();
+        string sig = DswMeshHmac(secret, method + "\n" + target + "\n" + ts + "\n" + selfNode);
+        string fullUrl = uri.Scheme + "://" + uri.Authority + target;
+        HttpWebRequest wr = (HttpWebRequest)WebRequest.Create(fullUrl);
+        wr.Method = method;
+        wr.AllowAutoRedirect = false;
+        wr.Timeout = 30000;
+        wr.ReadWriteTimeout = 30000;
+        wr.KeepAlive = false;
+        wr.ProtocolVersion = HttpVersion.Version10;
+        wr.Headers["X-DSW-Mesh-Node"] = owner;
+        wr.Headers["X-DSW-Mesh-From"] = selfNode;
+        wr.Headers["X-DSW-Mesh-Ts"] = ts.ToString();
+        wr.Headers["X-DSW-Mesh-Sig"] = sig;
+        string tok = request.Headers["X-DSW-Tunnel-Token"];
+        if (!string.IsNullOrEmpty(tok)) wr.Headers["X-DSW-Tunnel-Token"] = tok;
+        string ct = request.ContentType;
+        if (!string.IsNullOrEmpty(ct)) wr.ContentType = ct;
+        if (method == "POST") {
+            wr.ContentLength = body.Length;
+            using (Stream rs = wr.GetRequestStream()) rs.Write(body, 0, body.Length);
+        }
+        HttpWebResponse resp = null;
+        try {
+            resp = (HttpWebResponse)wr.GetResponse();
+        } catch (WebException we) {
+            resp = we.Response as HttpWebResponse;
+            if (resp == null) throw;
+        }
+        try {
+            response.StatusCode = (int)resp.StatusCode;
+            bool gotOwner = false;
+            string[] keys = resp.Headers.AllKeys;
+            for (int i = 0; i < keys.Length; i++) {
+                string name = keys[i];
+                if (string.IsNullOrEmpty(name)) continue;
+                string lower = name.ToLowerInvariant();
+                if (lower == "connection" || lower == "transfer-encoding" || lower == "content-length"
+                    || lower == "keep-alive" || lower == "server" || lower == "date"
+                    || lower == "x-powered-by") continue;
+                if (lower == "x-dsw-mesh-node") gotOwner = true;
+                response.AddHeader(name, resp.Headers[name]);
+            }
+            if (!gotOwner) response.AddHeader("X-DSW-Mesh-Node", owner);
+            response.AddHeader("Cache-Control", "no-store");
+            response.AddHeader("X-Accel-Buffering", "no");
+            using (Stream src = resp.GetResponseStream()) {
+                if (src != null) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = src.Read(buf, 0, buf.Length)) > 0) {
+                        response.OutputStream.Write(buf, 0, n);
+                        response.OutputStream.Flush();
+                    }
+                }
+            }
+            response.Flush();
+        } finally {
+            resp.Close();
+        }
+    } catch (Exception) {
+        try {
+            response.Clear();
+            response.StatusCode = 502;
+            response.AddHeader("X-DSW-Mesh-Node", selfNode);
+            response.ContentType = "text/plain";
+            response.Write("MESH_PEER_UNAVAILABLE");
+        } catch (Exception) {}
+    }
+}
 void DswProcess() {
     string tk = Request.Headers["X-DSW-Tunnel-Token"];
     if (!DswAuth(tk)) {
@@ -930,6 +1269,46 @@ void DswProcess() {
     string basePath = DswQBase();
     Response.AddHeader("Cache-Control", "no-store");
     Response.AddHeader("X-Accel-Buffering", "no");
+    string dswMeshNode = DswEnv("DSW_MESH_NODE");
+    string dswMeshText = DswMeshConfigText();
+    if (dswMeshNode.Length > 0 && dswMeshText != null) {
+        string dswMeshSecret = DswMeshSecret(dswMeshText);
+        if (dswMeshSecret.Length > 0) {
+            string dswMeshFrom = (Request.Headers["X-DSW-Mesh-From"] ?? "").Trim();
+            if (dswMeshFrom.Length > 0) {
+                string dswMeshTs = (Request.Headers["X-DSW-Mesh-Ts"] ?? "").Trim();
+                string dswMeshSig = (Request.Headers["X-DSW-Mesh-Sig"] ?? "").Trim();
+                string dswMeshMethod = (Request.HttpMethod ?? "GET").ToUpperInvariant();
+                string dswMeshUri = Request.Url.PathAndQuery;
+                string dswMeshExpect = DswMeshHmac(dswMeshSecret,
+                    dswMeshMethod + "\n" + dswMeshUri + "\n" + dswMeshTs + "\n" + dswMeshFrom);
+                long dswMeshTsVal;
+                bool dswMeshFresh = long.TryParse(dswMeshTs, out dswMeshTsVal)
+                    && Math.Abs(DswNowSecs() - dswMeshTsVal) <= 300;
+                if (!dswMeshFresh || !DswConstEquals(dswMeshExpect, dswMeshSig)) {
+                    Response.StatusCode = 403;
+                    Response.ContentType = "text/plain";
+                    Response.Write("MESH_AUTH_FAIL");
+                    return;
+                }
+            }
+            string dswOwner = (Request.Headers["X-DSW-Mesh-Node"] ?? "").Trim();
+            if (dswOwner.Length > 0 && dswOwner != dswMeshNode) {
+                Dictionary<string, string> dswPeers = DswMeshPeers(dswMeshText);
+                string dswPeer = dswPeers.ContainsKey(dswOwner) ? dswPeers[dswOwner] : "";
+                if (dswPeer.Length == 0 || !dswPeer.Trim().StartsWith("http")) {
+                    Response.StatusCode = 502;
+                    Response.AddHeader("X-DSW-Mesh-Node", dswMeshNode);
+                    Response.ContentType = "text/plain";
+                    Response.Write("MESH_PEER_UNAVAILABLE");
+                    return;
+                }
+                DswMeshForward(dswPeer.Trim(), dswMeshNode, dswMeshSecret, dswOwner, Request, Response);
+                return;
+            }
+            Response.AddHeader("X-DSW-Mesh-Node", dswMeshNode);
+        }
+    }
     if (op == "ping") {
         Response.ContentType = "application/json";
         Response.Write("{\"ok\":true,\"runtime\":\"aspx\"}");
@@ -4708,6 +5087,18 @@ mod tests {
             assert!(payload.contains("empty message"));
             assert!(payload.contains("too large"));
             assert!(payload.contains("MAX_MESSAGE"));
+            assert!(payload.contains("X-DSW-Mesh-Node"));
+            assert!(payload.contains("MESH_AUTH_FAIL"));
+            assert!(payload.contains("MESH_PEER_UNAVAILABLE"));
+            if runtime == TunnelRuntime::Jsp {
+                assert!(payload.contains("dswMeshForward"));
+            } else if runtime == TunnelRuntime::AspNet {
+                assert!(payload.contains("DswMeshForward"));
+            } else if runtime == TunnelRuntime::Python {
+                assert!(payload.contains("mesh_forward"));
+            } else if runtime == TunnelRuntime::Node {
+                assert!(payload.contains("meshForward"));
+            }
         }
         assert!(build_payload(TunnelRuntime::Php, &hash).is_none());
         let jsp = build_payload(TunnelRuntime::Jsp, &hash).unwrap();

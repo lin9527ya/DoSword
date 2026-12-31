@@ -7,6 +7,30 @@
 
 ## [未发布]
 
+### 新增（P5 Mesh Relay 扩展至 JSP / ASPX 端点，2026-12-31）
+
+- **JSP / ASPX 端点 Mesh Relay**（`src-tauri/src/tunnel/endpoints.rs`）：
+  - 两个模板均读取 `DSW_MESH_NODE` / `DSW_MESH_CONFIG`（regex 解析 `{secret, peers}`），
+    响应头带 `X-DSW-Mesh-Node`；非 owner 以 `X-DSW-Mesh-From`/`Ts`/`Sig`
+    （`HMAC-SHA256(secret, method\npath?query\nts\nfrom)`）转发到 peer 内部 URL，
+    peer 校验签名与 ±300s 时间窗；失败/不可达返回 403 `MESH_AUTH_FAIL` / 502
+    `MESH_PEER_UNAVAILABLE`（带本节点 `X-DSW-Mesh-Node`）；
+  - JSP 使用 `HttpURLConnection`（HTTP/1.0 流式读取上游）与
+    `ServletOutputStream` 回写；ASPX 使用 `HttpWebRequest`（`HttpVersion.Version10`）
+    与 `Response.OutputStream` 回写；均过滤 hop-by-hop 响应头；
+  - JSP 辅助方法通过 Java 25 单文件模式编译检查；ASPX 因无容器/编译器仅完成静态
+    结构校验。
+- **测试**：
+  - 扩展 `endpoints::tests::payloads_embed_hash_and_not_placeholder`：断言 JSP/ASPX/
+    Python/Node 模板均含 `X-DSW-Mesh-Node`、`MESH_AUTH_FAIL`、
+    `MESH_PEER_UNAVAILABLE` 与各自转发入口（`dswMeshForward` / `DswMeshForward` /
+    `mesh_forward` / `meshForward`）；
+  - 后端 `dosword` 单测 357 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：JSP/ASPX 未在真实 Servlet/IIS 容器端到端执行；Mesh Relay 仍默认关闭、
+  依赖目标侧配置，无控制面策略网关开关；转发链路为 HTTP + HMAC 请求签名，未提供
+  mTLS/隧道加密。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 WSS 端到端与 Node 独立 HTTPS/WSS 服务，2026-12-31）
 
 - **Node 独立服务 HTTPS/WSS 模式**（`src-tauri/src/tunnel/endpoints.rs`）：
