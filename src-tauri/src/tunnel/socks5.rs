@@ -6148,4 +6148,94 @@ mod tests {
             deployed.client.destroy();
         }
     }
+
+    #[test]
+    fn socks5_bind_works_with_python_and_node_daemons() {
+        for runtime in [
+            crate::tunnel::webshell::TunnelRuntime::Python,
+            crate::tunnel::webshell::TunnelRuntime::Node,
+        ] {
+            let Some((_server, deployed)) = deploy_cgi_socks_test_carrier(runtime) else {
+                continue;
+            };
+            assert!(
+                deployed.persistent,
+                "{} daemon 应启用常驻模式",
+                runtime.label()
+            );
+            let socks = Socks5TunnelServer::start(
+                format!("tun_{}_bind", runtime.label().to_ascii_lowercase()),
+                deployed.client.clone(),
+                Socks5Options {
+                    bind: "127.0.0.1:0".into(),
+                    window_ms: 500,
+                    allowed_cidrs: vec!["127.0.0.0/8".into()],
+                    bind_host: "127.0.0.1".into(),
+                    bind_allowed_cidrs: vec!["127.0.0.0/8".into()],
+                    bind_port_min: Some(1),
+                    bind_port_max: Some(65535),
+                    bind_idle_timeout_secs: 5,
+                    ..Socks5Options::default()
+                },
+            )
+            .expect("启动 SOCKS5 BIND");
+            let mut ctrl = TcpStream::connect(("127.0.0.1", socks.port())).unwrap();
+            ctrl.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            ctrl.set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            crate::proxy_chain::socks5_greet(&mut ctrl, None).unwrap();
+            ctrl.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .unwrap();
+            let mut first = [0u8; 10];
+            ctrl.read_exact(&mut first).unwrap();
+            assert_eq!(first[1], 0x00, "{} BIND 首应答失败", runtime.label());
+            assert_eq!(first[3], 0x01);
+            let bound_port = u16::from_be_bytes([first[8], first[9]]);
+            assert_ne!(bound_port, 0);
+
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let peer_handle = std::thread::spawn(move || {
+                let mut peer =
+                    TcpStream::connect(("127.0.0.1", bound_port)).expect("对端连接 BIND 监听端口");
+                peer.set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                peer.set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                ready_tx.send(()).unwrap();
+                let mut req = [0u8; 11];
+                peer.read_exact(&mut req).unwrap();
+                assert_eq!(&req, b"from-client");
+                peer.write_all(b"from-peer").unwrap();
+                let mut req2 = [0u8; 12];
+                peer.read_exact(&mut req2).unwrap();
+                assert_eq!(&req2, b"after-window");
+                peer.write_all(b"after-peer").unwrap();
+                let mut end = [0u8; 1];
+                let _ = peer.read(&mut end);
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut second = [0u8; 10];
+            ctrl.read_exact(&mut second).unwrap();
+            assert_eq!(second[1], 0x00, "{} BIND 第二应答失败", runtime.label());
+            assert_eq!(second[3], 0x01);
+
+            ctrl.write_all(b"from-client").unwrap();
+            let mut echoed = [0u8; 9];
+            ctrl.read_exact(&mut echoed).unwrap();
+            assert_eq!(&echoed, b"from-peer");
+
+            // 跨过 pull 窗口：BIND 已接受的对端连接应由 daemon 持久保留。
+            thread::sleep(Duration::from_millis(700));
+            ctrl.write_all(b"after-window").unwrap();
+            let mut echoed2 = [0u8; 10];
+            ctrl.read_exact(&mut echoed2).unwrap();
+            assert_eq!(&echoed2, b"after-peer");
+
+            drop(ctrl);
+            peer_handle.join().unwrap();
+            socks.stop();
+            deployed.client.destroy();
+        }
+    }
 }

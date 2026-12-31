@@ -1438,6 +1438,18 @@ def send_json(obj):
 def enc(tid, typ, sid, seq, payload=b""):
     return b"\x01" + bytes((typ, 0, 0)) + tid + struct.pack(">III", sid, seq, len(payload)) + payload
 
+def bind_record(tag, payload):
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    return bytes((tag,)) + struct.pack(">I", len(payload)) + payload
+
+def format_sockaddr(addr):
+    host = str(addr[0])
+    port = int(addr[1])
+    if ":" in host:
+        return "[" + host + "]:" + str(port)
+    return host + ":" + str(port)
+
 def read_body():
     try:
         length = int(os.environ.get("CONTENT_LENGTH", "0") or "0")
@@ -1643,6 +1655,27 @@ def daemon_main(base):
         def emit(tid, typ, sid, seq, payload=b""):
             outbox.extend(enc(tid, typ, sid, seq, payload))
 
+        def close_stream_entry(st):
+            try:
+                st["sock"].close()
+            except (OSError, AttributeError):
+                pass
+            if st.get("bind"):
+                for item in st.get("pending", {}).values():
+                    try:
+                        item["sock"].close()
+                    except OSError:
+                        pass
+                st.get("pending", {}).clear()
+
+        def bind_present(st):
+            if not st.get("bind") or not st.get("listening") or st.get("presented") is not None or not st["pending"]:
+                return
+            cid = next(iter(st["pending"].keys()))
+            st["presented"] = cid
+            payload = (str(cid) + " " + st["pending"][cid]["peer"]).encode("utf-8")
+            st["emit"].extend(bind_record(2, payload))
+
         def close_puller():
             nonlocal puller, pull_need_ok, pull_ok_sent, pull_sent
             if puller is not None:
@@ -1791,6 +1824,67 @@ def daemon_main(base):
                         if not target or any(c.isspace() or ord(c) < 32 for c in target):
                             emit(tid, 6, sid, 0)
                             continue
+                        if target.startswith("bind:"):
+                            spec = target[5:]
+                            max_pending = 8
+                            candidate_timeout_ms = 30000
+                            if "|" in spec:
+                                fields = spec.split("|")
+                                spec = fields[0]
+                                if len(fields) > 1 and fields[1].isdigit():
+                                    max_pending = int(fields[1])
+                                if len(fields) > 2 and fields[2].isdigit():
+                                    candidate_timeout_ms = int(fields[2])
+                            max_pending = max(1, min(64, max_pending))
+                            candidate_timeout_ms = max(0, candidate_timeout_ms)
+                            try:
+                                if spec.startswith("["):
+                                    bend = spec.index("]")
+                                    bhost = spec[1:bend]
+                                    bport = int(spec[bend + 2:])
+                                else:
+                                    bhost, bport_text = spec.rsplit(":", 1)
+                                    bport = int(bport_text)
+                                if not bhost or bport < 0 or bport > 65535:
+                                    raise ValueError()
+                                infos = socket.getaddrinfo(
+                                    bhost, bport, 0, socket.SOCK_STREAM, 0, socket.AI_PASSIVE
+                                )
+                                if not infos:
+                                    raise OSError("no bind address")
+                                bfamily, _, _, _, bsockaddr = infos[0]
+                                srv = socket.socket(bfamily, socket.SOCK_STREAM)
+                                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                                srv.bind(bsockaddr)
+                                srv.listen(max(8, max_pending))
+                                srv.setblocking(False)
+                            except (OSError, ValueError):
+                                emit(tid, 6, sid, 0)
+                                continue
+                            bound = srv.getsockname()
+                            bound_host = str(bound[0])
+                            if bound_host in ("0.0.0.0", "::", ""):
+                                try:
+                                    guess = socket.gethostbyname(socket.gethostname())
+                                    bound_host = guess if guess and guess != "0.0.0.0" else "127.0.0.1"
+                                except OSError:
+                                    bound_host = "127.0.0.1"
+                            streams[sid] = {
+                                "sock": srv, "bind": True, "listening": True, "udp": False,
+                                "tid": tid, "seq": 0, "send_window": pw,
+                                "recv_window": INIT_WIN, "acked": 0, "out": bytearray(),
+                                "emit": bytearray(), "client_fin": False,
+                                "target_fin": False, "shut": False, "pending": {},
+                                "presented": None, "next_cid": 1,
+                                "max_pending": max_pending,
+                                "candidate_timeout_ms": candidate_timeout_ms,
+                                "bind_ctrl": bytearray(),
+                            }
+                            emit(tid, 2, sid, 0, struct.pack(">I", INIT_WIN))
+                            streams[sid]["emit"].extend(
+                                bind_record(1, format_sockaddr((bound_host, bound[1])))
+                            )
+                            continue
                         udp_stream = target.startswith("udp:")
                         conn_target = target[4:] if udp_stream else target
                         try:
@@ -1837,7 +1931,67 @@ def daemon_main(base):
                     if st is None:
                         continue
                     if typ == 3:
-                        if st["udp"]:
+                        if st.get("bind") and st.get("listening"):
+                            st["bind_ctrl"].extend(payload)
+                            reset_stream = False
+                            while len(st["bind_ctrl"]) >= 5:
+                                tag = st["bind_ctrl"][0]
+                                clen = struct.unpack(">I", bytes(st["bind_ctrl"][1:5]))[0]
+                                if clen > 1024:
+                                    reset_stream = True
+                                    break
+                                if len(st["bind_ctrl"]) < 5 + clen:
+                                    break
+                                ctrl = bytes(st["bind_ctrl"][5:5 + clen])
+                                del st["bind_ctrl"][:5 + clen]
+                                if tag == 1 and clen == 4:
+                                    cid = struct.unpack(">I", ctrl)[0]
+                                    entry = st["pending"].get(cid)
+                                    if entry is None:
+                                        reset_stream = True
+                                        break
+                                    for other_cid, item in list(st["pending"].items()):
+                                        if other_cid != cid:
+                                            try:
+                                                item["sock"].close()
+                                            except OSError:
+                                                pass
+                                    st["pending"].clear()
+                                    st["presented"] = None
+                                    try:
+                                        st["sock"].close()
+                                    except OSError:
+                                        pass
+                                    st["sock"] = entry["sock"]
+                                    st["listening"] = False
+                                    st["target_fin"] = False
+                                    if st["bind_ctrl"]:
+                                        st["out"].extend(st["bind_ctrl"])
+                                        st["bind_ctrl"].clear()
+                                    last_activity = now
+                                    break
+                                elif tag == 2 and clen == 4:
+                                    cid = struct.unpack(">I", ctrl)[0]
+                                    if st["presented"] == cid:
+                                        st["presented"] = None
+                                    item = st["pending"].pop(cid, None)
+                                    if item is not None:
+                                        try:
+                                            item["sock"].close()
+                                        except OSError:
+                                            pass
+                                    bind_present(st)
+                                    last_activity = now
+                                else:
+                                    reset_stream = True
+                                    break
+                            if reset_stream:
+                                emit(st["tid"], 6, sid, 0)
+                                close_stream_entry(st)
+                                del streams[sid]
+                        elif st.get("bind"):
+                            st["out"].extend(payload)
+                        elif st["udp"]:
                             st["inbuf"].extend(payload)
                             bad_udp = False
                             while len(st["inbuf"]) >= 4:
@@ -1871,15 +2025,34 @@ def daemon_main(base):
                     elif typ == 5:
                         st["client_fin"] = True
                     elif typ == 6:
-                        try:
-                            st["sock"].close()
-                        except OSError:
-                            pass
+                        close_stream_entry(st)
                         del streams[sid]
                 if off < total:
                     inbuf = data[off:]
                 else:
                     inbuf = b""
+            now_mono = time.monotonic()
+            for sid in list(streams.keys()):
+                st = streams.get(sid)
+                if st is None or not st.get("bind") or not st.get("listening"):
+                    continue
+                limit_ms = st.get("candidate_timeout_ms", 0)
+                if limit_ms <= 0:
+                    continue
+                pruned = False
+                for cid in list(st["pending"].keys()):
+                    if (now_mono - st["pending"][cid]["at"]) * 1000.0 >= limit_ms:
+                        item = st["pending"].pop(cid)
+                        try:
+                            item["sock"].close()
+                        except OSError:
+                            pass
+                        if st["presented"] == cid:
+                            st["presented"] = None
+                        pruned = True
+                if pruned:
+                    bind_present(st)
+                    last_activity = now
             read_list = []
             for sid in list(streams.keys()):
                 st = streams.get(sid)
@@ -1887,6 +2060,10 @@ def daemon_main(base):
                     continue
                 if st["udp"]:
                     if st["send_window"] > 0 and len(st["emit"]) < 262144:
+                        read_list.append(sid)
+                    continue
+                if st.get("bind") and st.get("listening"):
+                    if len(st["pending"]) < st["max_pending"]:
                         read_list.append(sid)
                     continue
                 if st["out"]:
@@ -1905,10 +2082,7 @@ def daemon_main(base):
                         pass
                     except OSError:
                         emit(st["tid"], 6, sid, 0)
-                        try:
-                            st["sock"].close()
-                        except OSError:
-                            pass
+                        close_stream_entry(st)
                         del streams[sid]
                         continue
                 if st["client_fin"] and not st["out"] and not st["shut"]:
@@ -1930,6 +2104,33 @@ def daemon_main(base):
                         continue
                     st = streams[sid]
                     if st["sock"] not in readable:
+                        continue
+                    if st.get("bind") and st.get("listening"):
+                        accepted_any = False
+                        bad_accept = False
+                        while len(st["pending"]) < st["max_pending"]:
+                            try:
+                                conn, addr = st["sock"].accept()
+                            except (BlockingIOError, InterruptedError):
+                                break
+                            except OSError:
+                                bad_accept = True
+                                break
+                            conn.setblocking(False)
+                            cid = st["next_cid"]
+                            st["next_cid"] += 1
+                            st["pending"][cid] = {
+                                "sock": conn, "peer": format_sockaddr(addr),
+                                "at": time.monotonic(),
+                            }
+                            accepted_any = True
+                        if bad_accept:
+                            emit(st["tid"], 6, sid, 0)
+                            close_stream_entry(st)
+                            del streams[sid]
+                        elif accepted_any:
+                            bind_present(st)
+                            last_activity = now
                         continue
                     if st["udp"]:
                         try:
@@ -1956,10 +2157,7 @@ def daemon_main(base):
                         continue
                     except OSError:
                         emit(st["tid"], 6, sid, 0)
-                        try:
-                            st["sock"].close()
-                        except OSError:
-                            pass
+                        close_stream_entry(st)
                         del streams[sid]
                         continue
                     if chunk == b"":
@@ -1968,14 +2166,17 @@ def daemon_main(base):
                         st["target_fin"] = True
                     elif chunk:
                         last_activity = now
-                        st["send_window"] -= len(chunk)
-                        emit(st["tid"], 3, sid, st["seq"], chunk)
-                        st["seq"] += 1
+                        if st.get("bind"):
+                            st["emit"].extend(chunk)
+                        else:
+                            st["send_window"] -= len(chunk)
+                            emit(st["tid"], 3, sid, st["seq"], chunk)
+                            st["seq"] += 1
             else:
                 time.sleep(0.01)
             for sid in list(streams.keys()):
                 st = streams.get(sid)
-                if st is None or not st["udp"]:
+                if st is None or not (st.get("udp") or st.get("bind")):
                     continue
                 while st["send_window"] > 0 and st["emit"]:
                     take = int(min(MAX_FRAME, st["send_window"], len(st["emit"])))
@@ -1985,10 +2186,7 @@ def daemon_main(base):
                     emit(st["tid"], 3, sid, st["seq"], chunk)
                     st["seq"] += 1
             for sid in [k for k, v in streams.items() if v["target_fin"] and v["client_fin"] and not v["out"]]:
-                try:
-                    streams[sid]["sock"].close()
-                except OSError:
-                    pass
+                close_stream_entry(streams[sid])
                 del streams[sid]
             if puller is not None:
                 try:
@@ -2027,10 +2225,7 @@ def daemon_main(base):
             except OSError:
                 pass
         for st in streams.values():
-            try:
-                st["sock"].close()
-            except OSError:
-                pass
+            close_stream_entry(st)
         if server is not None:
             try:
                 server.close()
@@ -2716,6 +2911,15 @@ async function doPull(params, out) {
   }
   await doPullStateless(params, out);
 }
+function bindRecord(tag, payload) {
+  const p = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), "utf8");
+  return Buffer.concat([Buffer.from([tag]), u32(p.length), p]);
+}
+function formatSockAddr(host, port) {
+  let h = String(host || "");
+  if (h.startsWith("::ffff:")) h = h.slice(7);
+  return h.indexOf(":") >= 0 ? "[" + h + "]:" + port : h + ":" + port;
+}
 function daemonMain(base) {
   const streams = new Map();
   let inbuf = Buffer.alloc(0);
@@ -2758,7 +2962,22 @@ function daemonMain(base) {
     } catch (e) { clearPuller(sock); }
   }
   function closeStreamSocket(st) {
-    try { if (st.udp) st.sock.close(); else st.sock.destroy(); } catch (e) {}
+    try {
+      if (st.udp) {
+        st.sock.close();
+      } else if (st.bind) {
+        if (st.server && st.server.listening) st.server.close();
+        if (st.sock) st.sock.destroy();
+        if (st.pending) {
+          for (const item of st.pending.values()) {
+            try { item.sock.destroy(); } catch (e) {}
+          }
+          st.pending.clear();
+        }
+      } else {
+        st.sock.destroy();
+      }
+    } catch (e) {}
   }
   function streamFail(st) {
     if (st.failed) return;
@@ -2767,6 +2986,27 @@ function daemonMain(base) {
     closeStreamSocket(st);
     if (streams.get(st.sid) === st) streams.delete(st.sid);
     emit(st.tid, 6, st.sid, 0);
+  }
+  function streamPumpBind(st) {
+    if (st.failed) return;
+    while (st.bindEmit.length > 0 && st.sendWindow > 0) {
+      const take = Math.min(MAX_FRAME, st.sendWindow, st.bindEmit.length);
+      const chunk = Buffer.from(st.bindEmit.subarray(0, take));
+      st.bindEmit = st.bindEmit.subarray(take);
+      st.sendWindow -= take;
+      emit(st.tid, 3, st.sid, st.seq++, chunk);
+    }
+    if (st.bindEmit.length === 0) st.bindEmit = Buffer.alloc(0);
+  }
+  function bindPresent(st) {
+    if (st.failed || !st.listening || st.presented !== null || st.pending.size === 0) return;
+    for (const [cid, item] of st.pending.entries()) {
+      st.presented = cid;
+      const payload = Buffer.from(String(cid) + " " + item.peer, "utf8");
+      st.bindEmit = Buffer.concat([st.bindEmit, bindRecord(2, payload)]);
+      streamPumpBind(st);
+      return;
+    }
   }
   function streamPumpUdp(st) {
     if (st.failed) return;
@@ -2831,6 +3071,105 @@ function daemonMain(base) {
       const target = f.payload.subarray(4).toString("utf8").trim();
       if (!target || /[\s\x00-\x1f]/.test(target)) {
         emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      if (target.startsWith("bind:")) {
+        let spec = target.slice(5);
+        let maxPending = 8;
+        let candidateTimeoutMs = 30000;
+        if (spec.indexOf("|") >= 0) {
+          const fields = spec.split("|");
+          spec = fields[0];
+          if (fields.length > 1 && /^\d+$/.test(fields[1] || "")) maxPending = parseInt(fields[1], 10);
+          if (fields.length > 2 && /^\d+$/.test(fields[2] || "")) candidateTimeoutMs = parseInt(fields[2], 10);
+        }
+        maxPending = Math.max(1, Math.min(64, maxPending));
+        candidateTimeoutMs = Math.max(0, candidateTimeoutMs);
+        let bindHost = "";
+        let bindPort = 0;
+        if (spec.startsWith("[")) {
+          const bend = spec.indexOf("]");
+          if (bend > 0) {
+            bindHost = spec.slice(1, bend);
+            bindPort = parseInt(spec.slice(bend + 2), 10);
+          }
+        } else {
+          const bidx = spec.lastIndexOf(":");
+          if (bidx > 0) {
+            bindHost = spec.slice(0, bidx);
+            bindPort = parseInt(spec.slice(bidx + 1), 10);
+          }
+        }
+        if (!bindHost || !Number.isInteger(bindPort) || bindPort < 0 || bindPort > 65535) {
+          emit(f.tid, 6, f.sid, 0);
+          return;
+        }
+        const st = {
+          sock: null, server: null, bind: true, listening: true, udp: false,
+          tid: f.tid, sid: f.sid, seq: 0, sendWindow: pw,
+          outQueue: Buffer.alloc(0), pending: new Map(), presented: null,
+          nextCid: 1, maxPending, candidateTimeoutMs,
+          bindEmit: Buffer.alloc(0), bindCtrl: Buffer.alloc(0),
+          clientFin: false, targetFin: false, shut: false, connected: false,
+          failed: false, paused: false, acked: 0,
+        };
+        let server = null;
+        try {
+          server = net.createServer((conn) => {
+            if (st.failed || !st.listening) { try { conn.destroy(); } catch (e) {} return; }
+            if (st.pending.size >= st.maxPending) {
+              // Node net.Server 无法暂停 accept：队列满时拒绝新连接（无内核 backlog 背压）
+              try { conn.destroy(); } catch (e) {}
+              return;
+            }
+            conn.setNoDelay(true);
+            conn.pause();
+            const cid = st.nextCid++;
+            const peer = formatSockAddr(conn.remoteAddress, conn.remotePort);
+            const entry = { sock: conn, peer, at: Date.now() };
+            st.pending.set(cid, entry);
+            const onGone = () => {
+              if (st.pending.get(cid) === entry) {
+                st.pending.delete(cid);
+                if (st.presented === cid) st.presented = null;
+                bindPresent(st);
+              }
+            };
+            conn.on("error", onGone);
+            conn.on("close", onGone);
+            lastActivity = Date.now();
+            bindPresent(st);
+          });
+        } catch (e) {
+          streamFail(st);
+          return;
+        }
+        st.server = server;
+        server.on("error", () => streamFail(st));
+        try {
+          server.listen(bindPort, bindHost, () => {
+            if (st.failed) return;
+            try {
+              const addr = server.address();
+              let boundHost = String(addr.address || bindHost);
+              if (boundHost === "0.0.0.0" || boundHost === "::" || boundHost === "") {
+                boundHost = "127.0.0.1";
+              }
+              lastActivity = Date.now();
+              st.connected = true;
+              emit(st.tid, 2, st.sid, 0, u32(INIT_WIN));
+              st.bindEmit = Buffer.concat([
+                st.bindEmit,
+                bindRecord(1, formatSockAddr(boundHost, addr.port)),
+              ]);
+              streamPumpBind(st);
+            } catch (e) { streamFail(st); }
+          });
+        } catch (e) {
+          streamFail(st);
+          return;
+        }
+        streams.set(f.sid, st);
         return;
       }
       const isUdp = target.startsWith("udp:");
@@ -2930,7 +3269,82 @@ function daemonMain(base) {
     const st = streams.get(f.sid);
     if (!st || st.failed) return;
     if (f.typ === 3) {
-      if (st.udp) {
+      if (st.bind && st.listening) {
+        st.bindCtrl = Buffer.concat([st.bindCtrl, f.payload]);
+        let bad = false;
+        while (st.bindCtrl.length >= 5) {
+          const tag = st.bindCtrl[0];
+          const clen = st.bindCtrl.readUInt32BE(1);
+          if (clen > 1024) { bad = true; break; }
+          if (st.bindCtrl.length < 5 + clen) break;
+          const ctrl = Buffer.from(st.bindCtrl.subarray(5, 5 + clen));
+          st.bindCtrl = st.bindCtrl.subarray(5 + clen);
+          if (st.bindCtrl.length === 0) st.bindCtrl = Buffer.alloc(0);
+          if (tag === 1 && clen === 4) {
+            const cid = ctrl.readUInt32BE(0);
+            const chosen = st.pending.get(cid);
+            if (!chosen) { bad = true; break; }
+            for (const [otherCid, item] of st.pending.entries()) {
+              if (otherCid !== cid) { try { item.sock.destroy(); } catch (e) {} }
+            }
+            st.pending.clear();
+            st.presented = null;
+            if (st.server && st.server.listening) { try { st.server.close(); } catch (e) {} }
+            st.sock = chosen.sock;
+            st.listening = false;
+            st.targetFin = false;
+            st.connected = true;
+            st.sock.resume();
+            st.sock.on("data", (chunk) => {
+              if (st.failed) return;
+              lastActivity = Date.now();
+              st.bindEmit = Buffer.concat([st.bindEmit, Buffer.from(chunk)]);
+              streamPumpBind(st);
+            });
+            st.sock.on("end", () => {
+              if (st.failed || st.targetFin) return;
+              lastActivity = Date.now();
+              st.targetFin = true;
+              emit(st.tid, 5, st.sid, st.seq++);
+            });
+            st.sock.on("close", () => {
+              if (st.failed) return;
+              lastActivity = Date.now();
+              if (!st.targetFin) {
+                st.targetFin = true;
+                emit(st.tid, 5, st.sid, st.seq++);
+              }
+              st.failed = true;
+              if (streams.get(st.sid) === st) streams.delete(st.sid);
+            });
+            st.sock.on("error", () => streamFail(st));
+            if (st.bindCtrl.length > 0) {
+              st.outQueue = Buffer.concat([st.outQueue, st.bindCtrl]);
+              st.bindCtrl = Buffer.alloc(0);
+              streamFlush(st);
+            }
+            lastActivity = Date.now();
+            break;
+          } else if (tag === 2 && clen === 4) {
+            const cid = ctrl.readUInt32BE(0);
+            if (st.presented === cid) st.presented = null;
+            const item = st.pending.get(cid);
+            if (item) {
+              st.pending.delete(cid);
+              try { item.sock.destroy(); } catch (e) {}
+            }
+            bindPresent(st);
+            lastActivity = Date.now();
+          } else {
+            bad = true;
+            break;
+          }
+        }
+        if (bad) streamFail(st);
+      } else if (st.bind) {
+        st.outQueue = Buffer.concat([st.outQueue, f.payload]);
+        streamFlush(st);
+      } else if (st.udp) {
         st.inbuf = Buffer.concat([st.inbuf, f.payload]);
         let bad = false;
         while (st.inbuf.length >= 4) {
@@ -2954,9 +3368,10 @@ function daemonMain(base) {
     } else if (f.typ === 4 && f.payload.length === 4) {
       st.sendWindow += f.payload.readUInt32BE(0);
       if (st.udp) streamPumpUdp(st);
+      else if (st.bind) streamPumpBind(st);
       else streamPump(st);
     } else if (f.typ === 5) {
-      if (!st.udp) {
+      if (!st.udp && !(st.bind && st.listening)) {
         st.clientFin = true;
         if (st.connected && st.outQueue.length === 0 && !st.shut) {
           st.shut = true;
@@ -3040,6 +3455,20 @@ function daemonMain(base) {
       const parsed = parseFrames(merged);
       inbuf = Buffer.from(parsed.rest);
       for (const f of parsed.frames) processFrame(f);
+    }
+    for (const st of streams.values()) {
+      if (!st.bind || !st.listening || st.candidateTimeoutMs <= 0) continue;
+      const nowMs = Date.now();
+      let pruned = false;
+      for (const [cid, item] of Array.from(st.pending.entries())) {
+        if (nowMs - item.at >= st.candidateTimeoutMs) {
+          st.pending.delete(cid);
+          try { item.sock.destroy(); } catch (e) {}
+          if (st.presented === cid) st.presented = null;
+          pruned = true;
+        }
+      }
+      if (pruned) bindPresent(st);
     }
     for (const [sid, st] of Array.from(streams.entries())) {
       if (st.failed && streams.get(sid) === st) streams.delete(sid);

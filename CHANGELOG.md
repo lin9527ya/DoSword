@@ -7,6 +7,31 @@
 
 ## [未发布]
 
+### 新增（P5 Python/Node 常驻 daemon BIND，2026-12-31）
+
+- **Python / Node daemon 支持 `bind:` 伪流**（`src-tauri/src/tunnel/endpoints.rs`）：
+  - Python daemon：解析 `bind:<host>:<port>|<maxPendingPeers>|<candidateTimeoutMs>`，
+    非阻塞监听 + pending 队列，队列满从 select 读集合移除监听 socket 形成内核 backlog
+    背压；候选超时清理与自动推进；`tag=1/2` 控制记录处理 ACCEPT/REJECT，接受后关闭
+    监听并关闭其余候选、切换为对端 socket 双向桥接；资源由
+    `close_stream_entry` 统一释放；
+  - Node daemon：`net.createServer` 监听 + pending Map、候选超时清理与自动推进、
+    `bindRecord`/`bindPresent` 生成控制记录；ACCEPT 后关闭 server、销毁其余候选、
+    恢复暂停的对端 socket 并桥接；队列满时关闭多余新连接（不做内核 backlog 背压）；
+    `streamPumpBind` 按 `sendWindow` 打包控制/桥接 DATA 帧；
+  - 两个 daemon 的 BIND 伪流随常驻 `streams` 跨 pull 窗口保留，客户端 SOCKS5 BIND
+    候选队列/期望对端/CIDR/端口范围/候选超时/idle 超时逻辑无需改动即可工作。
+- **测试**：
+  - 新增 `socks5::tests::socks5_bind_works_with_python_and_node_daemons`：Python /
+    Node 真实 CGI 端点启用 daemon 后，SOCKS5 BIND 首应答返回目标侧监听地址，对端
+    连入后第二应答成功并双向桥接 `from-client`/`from-peer`，静默 700ms 跨 pull 窗口后
+    同一 BIND 连接继续收发 `after-window`/`after-peer`；
+  - 后端 `dosword` 单测 354 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：BIND 仅在 Python/Node 常驻 daemon 模式可用（无 daemon 回退与 JSP/ASPX
+  仍返回 `rep=0x07`）；Node BIND 队列满时直接关闭多余新连接，不模拟 PHP/Python 的
+  内核 accept backlog 背压；候选超时由 daemon 清理，BIND 空闲超时仍由客户端控制。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 Python/Node 常驻 daemon UDP ASSOCIATE，2026-12-31）
 
 - **Python / Node daemon 支持 `udp:` 伪流**（`src-tauri/src/tunnel/endpoints.rs`）：
