@@ -160,13 +160,13 @@ impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-enum WsStream {
+pub(super) enum WsStream {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
 impl WsStream {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    pub(super) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Plain(stream) => stream.set_read_timeout(timeout),
             Self::Tls(stream) => stream.sock.set_read_timeout(timeout),
@@ -199,7 +199,7 @@ impl Write for WsStream {
     }
 }
 
-fn build_tls_config(config: &WsConfig) -> Result<ClientConfig, String> {
+pub(super) fn build_tls_config(config: &WsConfig) -> Result<ClientConfig, String> {
     let builder = ClientConfig::builder();
     if config.tls_verify {
         let mut roots = RootCertStore::empty();
@@ -226,7 +226,7 @@ fn build_tls_config(config: &WsConfig) -> Result<ClientConfig, String> {
     }
 }
 
-fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+pub(super) fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
     let addrs: Vec<SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|error| format!("WebSocket 解析地址失败（{host}:{port}）：{error}"))?

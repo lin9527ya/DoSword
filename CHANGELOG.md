@@ -7,6 +7,38 @@
 
 ## [未发布]
 
+### 新增（P5 HTTP/1.1 分块双向流 HalfDuplexChunked，2026-12-31）
+
+- **HTTP 分块双向流载体**（`src-tauri/src/tunnel/http_stream.rs`、`src-tauri/src/tunnel/ws.rs`、
+  `src-tauri/src/tunnel/carrier.rs`、`src-tauri/src/tunnel/webshell.rs`、`src-tauri/src/tunnel/endpoints.rs`、
+  `src-tauri/src/tunnel/mod.rs`、`src/api.ts`）：
+  - 新增 `HttpDuplexSession`：对 Node 独立 HTTP/HTTPS 服务发起 `POST ?op=duplex`
+    （`Transfer-Encoding: chunked`），上行持续分块写 DoSword 帧，下行解析 chunked
+    响应并逐帧投递；复用 `ws.rs` 的 TCP/TLS/自定义 CA 与 `LbAffinity` 亲和/失联检测；
+  - Node 独立服务新增 `HttpTunnelSession` 与 `?op=duplex` 路由：复用 WS 的流状态机，
+    逐帧 `res.write` chunked 响应，支持同 token 在 grace 期 reattach、`destroy` 清理
+    会话；`ping` 声明 `http_duplex`，支持 `DSW_DISABLE_WS=1` 关闭 WebSocket 探测与 Upgrade；
+  - `probe()` 在 WS 不可用时读取 `ping.http_duplex` 并实际建立一次 `?op=duplex` 握手，
+    结合 `probe_stream` 设置 `request_streaming`/`chunked_response_flush`；
+    `select_carrier` 仅在请求体可流式发送、分块响应可实时 flush 且未缓冲时选择
+    `HalfDuplexChunked`（仅响应可 flush 仍走 `DualChannel`）；
+  - `PhpCarrierClient` 新增 `enable_half_duplex_chunked`/`is_half_duplex_chunked`，
+    `push_frames`/`pull_stream`/`stop_pull`/`destroy`/`rebind` 接入；部署与重绑在
+    该模式下自动建立会话，失败清除能力回退 `DualChannel`；`CarrierHealth` 新增
+    `half_duplex_chunked`/`halfDuplexChunked`，`mode` 可为 `half_duplex_chunked`。
+- **测试**：
+  - 新增 `tunnel::webshell::tests::node_standalone_http_chunked_duplex_round_trip`：
+    Node 独立服务 `DSW_DISABLE_WS=1`，验证探测字段与 `HalfDuplexChunked` 决策、
+    会话建立、小载荷与 120 KiB 大载荷 Echo 往返及健康检查；
+  - 静态断言 Node 模板含 `HttpTunnelSession`/`handleHttpDuplex`/`http_duplex`/`DSW_DISABLE_WS`；
+  - `carrier::tests::carrier_fallback_order_is_respected` 增加仅响应可 flush 仍走
+    `DualChannel` 的断言；
+  - 后端 `dosword` 单测 364 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：仅 Node 独立 HTTP/HTTPS 服务提供 `?op=duplex`（CGI 与 PHP/JSP/ASPX/Python
+  端点不支持）；不支持上游代理与 Mesh Relay；HTTP 分块流暂不参与主动 Connection
+  Rollover；HTTP/2 双向流仍未实现。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 统一一次性操作自动重绑策略，2026-12-31）
 
 - **通道级默认自动重绑 + 单次覆盖**（`src-tauri/src/tunnel/webshell.rs`、`src-tauri/src/tunnel/mod.rs`、

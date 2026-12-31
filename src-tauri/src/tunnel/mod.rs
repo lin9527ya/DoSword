@@ -16,6 +16,7 @@ pub mod c2;
 pub mod carrier;
 mod endpoints;
 pub mod frame;
+mod http_stream;
 mod lb;
 pub mod mux;
 pub mod socks5;

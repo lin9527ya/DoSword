@@ -4400,6 +4400,7 @@ function parseWsClientFrames(state, chunk) {
 
 const WS_SESSIONS = new Map();
 const WS_DETACH_GRACE_MS = 60000;
+const WS_DISABLED = String(process.env.DSW_DISABLE_WS || "").trim() === "1";
 
 class WsTunnelSession {
   constructor(token) {
@@ -4634,7 +4635,241 @@ class WsTunnelSession {
   }
 }
 
+const HTTP_SESSIONS = new Map();
+class HttpTunnelSession {
+  constructor(token) {
+    this.token = token;
+    this.req = null;
+    this.res = null;
+    this.streams = new Map();
+    this.inbuf = Buffer.alloc(0);
+    this.error = null;
+    this.closed = false;
+    this.permanentlyClosed = false;
+    this.detachTimer = null;
+    const streams = this.streams;
+    const httpWrite = (payload) => {
+      const res = this.res;
+      if (!res || this.closed) return;
+      try { res.write(payload); } catch (e) {}
+    };
+    const emit = (tid, typ, sid, seq, payload) => {
+      if (!this.res || this.closed) return;
+      httpWrite(enc(tid, typ, sid, seq, payload));
+    };
+  const streamFail = (st) => {
+    if (st.failed) return;
+    st.failed = true;
+    try { st.sock.destroy(); } catch (e) {}
+    if (streams.get(st.sid) === st) streams.delete(st.sid);
+    emit(st.tid, 6, st.sid, 0);
+  };
+  const streamFlush = (st) => {
+    if (st.failed || !st.connected) return;
+    if (st.outQueue.length > 0) {
+      const chunk = st.outQueue;
+      st.outQueue = Buffer.alloc(0);
+      try {
+        st.sock.write(chunk, () => {
+          if (st.failed) return;
+          st.acked += chunk.length;
+          if (st.acked >= INIT_WIN / 2) {
+            const delta = st.acked;
+            st.acked = 0;
+            emit(st.tid, 4, st.sid, 0, u32(delta));
+          }
+        });
+      } catch (e) { streamFail(st); return; }
+    }
+    if (st.clientFin && !st.shut && st.outQueue.length === 0) {
+      st.shut = true;
+      try { st.sock.end(); } catch (e) {}
+    }
+  };
+  const streamPump = (st) => {
+    if (st.failed) return;
+    while (st.pending.length > 0 && st.sendWindow > 0) {
+      const headChunk = st.pending[0];
+      const take = Math.min(headChunk.length, MAX_FRAME, st.sendWindow);
+      const piece = headChunk.subarray(0, take);
+      st.sendWindow -= take;
+      emit(st.tid, 3, st.sid, st.seq++, piece);
+      if (take === headChunk.length) st.pending.shift();
+      else st.pending[0] = headChunk.subarray(take);
+    }
+    if (st.pending.length > 0 || st.sendWindow <= 0) {
+      if (!st.paused) { st.paused = true; try { st.sock.pause(); } catch (e) {} }
+    } else if (st.paused) {
+      st.paused = false;
+      try { st.sock.resume(); } catch (e) {}
+    }
+  };
+  const processFrame = (f) => {
+    if (f.typ === 7) { emit(f.tid, 7, 0, 0); return; }
+    if (f.typ === 1) {
+      if (streams.has(f.sid) || f.payload.length < 4) {
+        emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      const pw = f.payload.readUInt32BE(0);
+      const target = f.payload.subarray(4).toString("utf8").trim();
+      if (!target || /[\s\x00-\x1f]/.test(target)) {
+        emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      let host = "";
+      let port = 0;
+      if (target.startsWith("[")) {
+        const end = target.indexOf("]");
+        if (end > 0) {
+          host = target.slice(1, end);
+          port = parseInt(target.slice(end + 2), 10);
+        }
+      } else {
+        const idx = target.lastIndexOf(":");
+        if (idx > 0) {
+          host = target.slice(0, idx);
+          port = parseInt(target.slice(idx + 1), 10);
+        }
+      }
+      if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+        emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      const sock = net.connect({ host, port });
+      sock.setNoDelay(true);
+      const st = {
+        sock, tid: f.tid, sid: f.sid, seq: 0, sendWindow: pw,
+        outQueue: Buffer.alloc(0), pending: [], clientFin: false,
+        targetFin: false, shut: false, connected: false, failed: false,
+        paused: false, acked: 0,
+      };
+      sock.on("connect", () => {
+        if (st.failed) return;
+        st.connected = true;
+        emit(st.tid, 2, st.sid, 0, u32(INIT_WIN));
+        streamFlush(st);
+      });
+      sock.on("data", (chunk) => {
+        if (st.failed) return;
+        st.pending.push(Buffer.from(chunk));
+        streamPump(st);
+      });
+      sock.on("end", () => {
+        if (st.failed || st.targetFin) return;
+        st.targetFin = true;
+        emit(st.tid, 5, st.sid, st.seq++);
+      });
+      sock.on("close", () => {
+        if (st.failed) return;
+        if (!st.targetFin) {
+          st.targetFin = true;
+          emit(st.tid, 5, st.sid, st.seq++);
+        }
+        st.failed = true;
+        if (streams.get(st.sid) === st) streams.delete(st.sid);
+      });
+      sock.on("error", () => streamFail(st));
+      streams.set(f.sid, st);
+      return;
+    }
+    const st = streams.get(f.sid);
+    if (!st || st.failed) return;
+    if (f.typ === 3) {
+      st.outQueue = Buffer.concat([st.outQueue, f.payload]);
+      streamFlush(st);
+    } else if (f.typ === 4 && f.payload.length === 4) {
+      st.sendWindow += f.payload.readUInt32BE(0);
+      streamPump(st);
+    } else if (f.typ === 5) {
+      st.clientFin = true;
+      if (st.connected && st.outQueue.length === 0 && !st.shut) {
+        st.shut = true;
+        try { st.sock.end(); } catch (e) {}
+      }
+    } else if (f.typ === 6) {
+      st.failed = true;
+      try { st.sock.destroy(); } catch (e) {}
+      streams.delete(f.sid);
+    }
+  };
+    this.processRawData = (chunk) => {
+    if (this.error || this.closed) return;
+    const parsed = parseFrames(Buffer.concat([this.inbuf, chunk]));
+    this.inbuf = parsed.rest;
+    for (const frame of parsed.frames) processFrame(frame);
+  };
+  }
+  attach(req, res) {
+    if (this.detachTimer) { clearTimeout(this.detachTimer); this.detachTimer = null; }
+    const previous = this.res;
+    this.inbuf = Buffer.alloc(0);
+    this.error = null;
+    this.closed = false;
+    this.req = req;
+    this.res = res;
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no"
+    });
+    res.flushHeaders();
+    req.on("data", (chunk) => { if (this.req === req) this.processRawData(chunk); });
+    req.on("end", () => { if (this.req === req) this.detach(req); });
+    req.on("error", () => { if (this.req === req) this.detach(req); });
+    res.on("close", () => { if (this.res === res) this.detach(req); });
+    res.on("error", () => { if (this.res === res) this.detach(req); });
+    if (previous && previous !== res) {
+      setTimeout(() => { try { previous.end(); } catch (e) {} }, 2000);
+    }
+  }
+  detach(req) {
+    if (this.req !== req) return;
+    this.req = null;
+    this.res = null;
+    if (this.detachTimer) clearTimeout(this.detachTimer);
+    this.detachTimer = setTimeout(() => {
+      if (!this.req) this.cleanup();
+    }, WS_DETACH_GRACE_MS);
+    if (this.detachTimer.unref) this.detachTimer.unref();
+  }
+  cleanup() {
+    if (this.permanentlyClosed) return;
+    this.permanentlyClosed = true;
+    this.closed = true;
+    if (this.detachTimer) { clearTimeout(this.detachTimer); this.detachTimer = null; }
+    for (const st of this.streams.values()) {
+      st.failed = true;
+      try { st.sock.destroy(); } catch (e) {}
+    }
+    this.streams.clear();
+    const res = this.res;
+    this.req = null;
+    this.res = null;
+    if (res) { try { res.end(); } catch (e) {} }
+    if (HTTP_SESSIONS.get(this.token) === this) HTTP_SESSIONS.delete(this.token);
+  }
+}
+function handleHttpDuplex(req, res, token) {
+  if (!authOk(token)) {
+    res.writeHead(403, { "Content-Type": "text/plain", "Connection": "close" });
+    res.end("AUTH_FAIL");
+    return;
+  }
+  if ((req.method || "").toUpperCase() !== "POST") {
+    res.writeHead(405, { "Content-Type": "text/plain", "Connection": "close" });
+    res.end("POST required");
+    return;
+  }
+  let session = HTTP_SESSIONS.get(token);
+  if (!session || session.permanentlyClosed) {
+    session = new HttpTunnelSession(token);
+    HTTP_SESSIONS.set(token, session);
+  }
+  session.attach(req, res);
+}
 function handleWsUpgrade(req, socket, head) {
+  if (WS_DISABLED) { socket.destroy(); return; }
   const url = new URL(req.url || "/", "http://localhost");
   if (url.searchParams.get("op") !== "ws") { socket.destroy(); return; }
   const token = String(req.headers["x-dsw-tunnel-token"] || "");
@@ -4834,7 +5069,10 @@ async function handle(method, params, token, readBody, out, wsAvailable, request
   const op = params.get("op") || "ping";
   if (op === "ping") {
     const info = { ok: true, runtime: "node", version: process.version };
-    if (wsAvailable) info.websocket = true;
+    if (wsAvailable) {
+      info.http_duplex = true;
+      if (!WS_DISABLED) info.websocket = true;
+    }
     sendJson(out, info);
     return;
   }
@@ -4889,6 +5127,9 @@ async function handle(method, params, token, readBody, out, wsAvailable, request
   }
   if (op === "destroy") {
     for (const sess of Array.from(WS_SESSIONS.values())) {
+      try { sess.cleanup(); } catch (e) {}
+    }
+    for (const sess of Array.from(HTTP_SESSIONS.values())) {
       try { sess.cleanup(); } catch (e) {}
     }
     try { fs.writeFileSync(DAEMON_STOP, "1"); } catch (e) {}
@@ -4988,9 +5229,14 @@ async function runCgi() {
 function runServer() {
   const port = Number(process.env.PORT || process.argv[2] || 8000);
   const handler = (req, res) => {
-    const out = httpOut(res);
     const params = new URL(req.url || "/", "http://localhost").searchParams;
     const token = req.headers["x-dsw-tunnel-token"] || "";
+    if (params.get("op") === "duplex") {
+      try { handleHttpDuplex(req, res, String(token)); }
+      catch (e) { try { res.destroy(); } catch (_) {} }
+      return;
+    }
+    const out = httpOut(res);
     const readBody = () => new Promise((resolve) => {
       const chunks = [];
       let size = 0;
@@ -5110,6 +5356,10 @@ mod tests {
                 assert!(payload.contains("daemonEnsure"));
                 assert!(payload.contains("daemon start timeout"));
                 assert!(!payload.contains("persistent daemon unavailable"));
+                assert!(payload.contains("HttpTunnelSession"));
+                assert!(payload.contains("handleHttpDuplex"));
+                assert!(payload.contains("http_duplex"));
+                assert!(payload.contains("DSW_DISABLE_WS"));
             } else {
                 assert!(payload.contains("persistent daemon unavailable"));
             }

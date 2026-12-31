@@ -843,6 +843,8 @@ pub struct CarrierHealth {
     pub mode: &'static str,
     pub persistent: bool,
     pub full_duplex: bool,
+    /// 是否使用 HTTP/1.1 分块双向流（HalfDuplexChunked）载体。
+    pub half_duplex_chunked: bool,
     pub short_poll: bool,
     /// 仅 WebSocket 全双工模式有值：底层 WS 会话是否已关闭。
     pub ws_closed: Option<bool>,
@@ -885,6 +887,8 @@ pub struct PhpCarrierClient {
     ws_config: super::ws::WsConfig,
     /// 已建立的 WebSocket FullDuplex 会话（`Some` 时收发走全双工连接）。
     ws: Arc<Mutex<Option<Arc<super::ws::WsSession>>>>,
+    /// 已建立的 HTTP/1.1 分块双向流会话（HalfDuplexChunked，`Some` 时启用）。
+    http_duplex: Arc<Mutex<Option<Arc<super::http_stream::HttpDuplexSession>>>>,
     /// ShortPoll 降级标记：`pull_stream` 内部循环执行短窗口拉取。
     short_poll: Arc<AtomicBool>,
     /// ShortPoll/WebSocket 当前拉取循环的提前停止标记（`stop_pull` 唤醒）。
@@ -914,6 +918,7 @@ impl PhpCarrierClient {
             cursor: Arc::new(AtomicU64::new(0)),
             ws_config: super::ws::WsConfig::from_settings(settings),
             ws: Arc::new(Mutex::new(None)),
+            http_duplex: Arc::new(Mutex::new(None)),
             short_poll: Arc::new(AtomicBool::new(false)),
             pull_stop: Arc::new(AtomicBool::new(false)),
             affinity: Arc::new(super::lb::LbAffinity::new()),
@@ -1026,6 +1031,7 @@ impl PhpCarrierClient {
         {
             session.close();
         }
+        self.take_http_duplex_session();
         self.short_poll.store(false, Ordering::SeqCst);
         self.persistent.store(false, Ordering::SeqCst);
         self.cursor.store(0, Ordering::SeqCst);
@@ -1038,6 +1044,13 @@ impl PhpCarrierClient {
             probe.upgrade_supported = false;
             decision = super::carrier::select_carrier(&probe);
         }
+        if decision.mode == CarrierMode::HalfDuplexChunked
+            && self.enable_half_duplex_chunked().is_err()
+        {
+            probe.request_streaming = false;
+            probe.chunked_response_flush = false;
+            decision = super::carrier::select_carrier(&probe);
+        }
         if decision.mode == CarrierMode::ShortPoll {
             let _ = self.ensure_persistent();
             if !self.is_persistent() {
@@ -1046,7 +1059,10 @@ impl PhpCarrierClient {
                 );
             }
             self.set_short_poll(true);
-        } else if decision.mode != CarrierMode::FullDuplex {
+        } else if !matches!(
+            decision.mode,
+            CarrierMode::FullDuplex | CarrierMode::HalfDuplexChunked
+        ) {
             let _ = self.ensure_persistent();
         }
         self.metrics.rebind();
@@ -1091,10 +1107,51 @@ impl PhpCarrierClient {
             &self.ws_config,
             &self.affinity,
         )?;
+        self.take_http_duplex_session();
         *self
             .ws
             .lock()
             .map_err(|_| "WebSocket 状态锁异常".to_string())? = Some(session);
+        self.short_poll.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn http_duplex_session(&self) -> Option<Arc<super::http_stream::HttpDuplexSession>> {
+        self.http_duplex
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
+    }
+
+    fn take_http_duplex_session(&self) -> Option<Arc<super::http_stream::HttpDuplexSession>> {
+        self.http_duplex
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    /// 当前是否使用 HTTP/1.1 分块双向流（HalfDuplexChunked）载体。
+    pub fn is_half_duplex_chunked(&self) -> bool {
+        self.http_duplex_session().is_some()
+    }
+
+    /// 建立 HTTP/1.1 分块双向流会话并切换 `push_frames` / `pull_stream` 到该路径。
+    pub fn enable_half_duplex_chunked(&self) -> Result<(), String> {
+        let session = super::http_stream::HttpDuplexSession::connect(
+            &self.endpoint_url,
+            &self.token,
+            &self.ws_config,
+            &self.affinity,
+        )?;
+        if let Ok(mut guard) = self.ws.lock()
+            && let Some(old) = guard.take()
+        {
+            old.close();
+        }
+        *self
+            .http_duplex
+            .lock()
+            .map_err(|_| "HTTP 分块流状态锁异常".to_string())? = Some(session);
         self.short_poll.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -1130,6 +1187,7 @@ impl PhpCarrierClient {
         let ping_result = self.ping();
         let latency_ms = started.elapsed().as_millis() as u64;
         let full_duplex = self.is_full_duplex();
+        let half_duplex_chunked = self.is_half_duplex_chunked();
         let short_poll = self.is_short_poll();
         let ws_closed = self.ws_session().map(|session| session.is_closed());
         let metrics = self.metrics.snapshot();
@@ -1140,6 +1198,8 @@ impl PhpCarrierClient {
         }
         let mode = if full_duplex {
             "full_duplex"
+        } else if half_duplex_chunked {
+            "half_duplex_chunked"
         } else if short_poll {
             "short_poll"
         } else {
@@ -1152,6 +1212,7 @@ impl PhpCarrierClient {
             mode,
             persistent: self.is_persistent(),
             full_duplex,
+            half_duplex_chunked,
             short_poll,
             ws_closed,
             affinity: self.affinity.snapshot(),
@@ -1504,11 +1565,28 @@ impl PhpCarrierClient {
                 }
                 Err(_) => false,
             };
+        // 端点若声明支持 HTTP 分块双向流（Node 独立服务），且 WebSocket 不可用，
+        // 则实际发起一次 `?op=duplex` 握手验证请求体流式发送与 chunked 响应是否可用。
+        let http_duplex_supported = self.ws_config.allowed
+            && !upgrade_supported
+            && ping.get("http_duplex") == Some(&Value::Bool(true))
+            && match super::http_stream::HttpDuplexSession::connect(
+                &self.endpoint_url,
+                &self.token,
+                &self.ws_config,
+                &self.affinity,
+            ) {
+                Ok(session) => {
+                    session.close();
+                    true
+                }
+                Err(_) => false,
+            };
         self.ensure_not_instance_lost()?;
         Ok(CarrierProbe {
             upgrade_supported,
-            chunked_response_flush: false,
-            request_streaming: false,
+            chunked_response_flush: http_duplex_supported && stream_ok,
+            request_streaming: http_duplex_supported,
             buffering_detected: !stream_ok,
             max_idle_secs: Some(30),
             max_request_bytes: Some(MAX_PUSH_BYTES as u64),
@@ -1535,6 +1613,18 @@ impl PhpCarrierClient {
         let started = Instant::now();
         if let Some(session) = self.ws_session() {
             match session.send_binary(&body) {
+                Ok(()) => {
+                    self.metrics.ok(started.elapsed().as_millis() as u64);
+                    return Ok(body.len());
+                }
+                Err(error) => {
+                    self.metrics.fail();
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(session) = self.http_duplex_session() {
+            match session.send_frames(&body) {
                 Ok(()) => {
                     self.metrics.ok(started.elapsed().as_millis() as u64);
                     return Ok(body.len());
@@ -1594,6 +1684,25 @@ impl PhpCarrierClient {
         mut on_frame: impl FnMut(Frame) -> bool,
     ) -> Result<(), String> {
         self.ensure_not_instance_lost()?;
+        if let Some(session) = self.http_duplex_session() {
+            self.pull_stop.store(false, Ordering::SeqCst);
+            session.begin_pull();
+            let deadline =
+                Instant::now() + Duration::from_millis(max_ms.clamp(200, MAX_PULL_WINDOW_MS));
+            loop {
+                if self.pull_stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(());
+                }
+                let step_ms = (remaining.as_millis() as u64).clamp(1, 200);
+                if session.recv_frames(step_ms, &mut on_frame)? {
+                    return Ok(());
+                }
+            }
+        }
         if let Some(session) = self.ws_session() {
             self.pull_stop.store(false, Ordering::SeqCst);
             session.begin_pull();
@@ -1783,6 +1892,10 @@ impl PhpCarrierClient {
             session.request_stop_pull();
             return;
         }
+        if let Some(session) = self.http_duplex_session() {
+            session.request_stop_pull();
+            return;
+        }
         if let Ok(response) = self
             .affinity_get("stop", &[])
             .timeout(Duration::from_secs(2))
@@ -1795,6 +1908,9 @@ impl PhpCarrierClient {
     /// 清理服务端临时队列状态（关闭隧道时调用）。
     pub fn destroy(&self) {
         if let Some(session) = self.ws_session() {
+            session.close();
+        }
+        if let Some(session) = self.take_http_duplex_session() {
             session.close();
         }
         if let Ok(response) = self
@@ -2100,6 +2216,13 @@ pub fn deploy_runtime_carrier(
         probe.upgrade_supported = false;
         decision = super::carrier::select_carrier(&probe);
     }
+    if decision.mode == CarrierMode::HalfDuplexChunked
+        && client.enable_half_duplex_chunked().is_err()
+    {
+        probe.request_streaming = false;
+        probe.chunked_response_flush = false;
+        decision = super::carrier::select_carrier(&probe);
+    }
     let mut persistent = false;
     if decision.mode == CarrierMode::ShortPoll {
         // ShortPoll 依赖常驻端点跨短轮询请求保持目标流状态；目前 PHP / Python / Node daemon 提供。
@@ -2119,12 +2242,13 @@ pub fn deploy_runtime_carrier(
             ));
         }
         client.set_short_poll(true);
-    } else if decision.mode != CarrierMode::FullDuplex
-        && matches!(
-            runtime,
-            TunnelRuntime::Php | TunnelRuntime::Python | TunnelRuntime::Node
-        )
-    {
+    } else if !matches!(
+        decision.mode,
+        CarrierMode::FullDuplex | CarrierMode::HalfDuplexChunked
+    ) && matches!(
+        runtime,
+        TunnelRuntime::Php | TunnelRuntime::Python | TunnelRuntime::Node
+    ) {
         // PHP / Python / Node 端点支持常驻 CLI daemon；JSP/ASPX 保持非持久每 pull 窗口模式。
         let _ = client.ensure_persistent();
         persistent = client.is_persistent();
@@ -2565,6 +2689,97 @@ mod tests {
         assert_eq!(big_reply.len(), 6 + big.len());
         assert_eq!(&big_reply[..6], b"WSBIG:");
         assert_eq!(&big_reply[6..], &big[..]);
+
+        client.destroy();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_standalone_http_chunked_duplex_round_trip() {
+        if !tool_available("node") {
+            eprintln!("跳过：未检测到 node");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-httpduplex-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "http-duplex-test-token";
+        let token_hash = crate::policy::sha256_hex(token);
+        let payload = crate::tunnel::endpoints::build_payload(TunnelRuntime::Node, &token_hash)
+            .expect("构建 Node 端点载荷");
+        let script = dir.join("tunnel.js");
+        std::fs::write(&script, payload).unwrap();
+        let port = free_port();
+        let mut child = std::process::Command::new("node")
+            .arg(&script)
+            .arg(port.to_string())
+            .env("DSW_DISABLE_WS", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动 Node 独立隧道服务（禁用 WS）");
+        assert!(
+            crate::protocol::wait_http_ready(port, 10_000),
+            "Node 独立隧道服务未就绪"
+        );
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(
+            format!("http://127.0.0.1:{port}/shell.js"),
+            token,
+            &settings,
+        );
+        let probe = client.probe().expect("探测 HTTP 分块双向流载体");
+        assert!(
+            !probe.upgrade_supported,
+            "DSW_DISABLE_WS=1 时不应声明或接受 WebSocket Upgrade"
+        );
+        assert!(
+            probe.request_streaming,
+            "Node 独立服务应支持分块请求体流式发送"
+        );
+        assert!(
+            probe.chunked_response_flush,
+            "Node 独立服务的分块响应应可实时 flush"
+        );
+        assert!(!probe.buffering_detected);
+        let decision = crate::tunnel::carrier::select_carrier(&probe);
+        assert_eq!(
+            decision.mode,
+            CarrierMode::HalfDuplexChunked,
+            "WS 不可用但 HTTP 分块双向流可用时应选择 HalfDuplexChunked"
+        );
+        client
+            .enable_half_duplex_chunked()
+            .expect("建立 HTTP 分块双向流会话");
+        assert!(client.is_half_duplex_chunked());
+        let health = client.health_check();
+        assert!(
+            health.healthy && health.ok,
+            "HTTP 分块流健康检查应通过：{health:?}"
+        );
+        assert_eq!(health.mode, "half_duplex_chunked");
+        assert!(health.half_duplex_chunked);
+        assert_eq!(health.ws_closed, None);
+
+        let target = EchoTarget::start(b"HCHUNK:");
+        let reply = client
+            .transact(&target.addr(), b"hello chunked duplex", 5000)
+            .expect("经 HalfDuplexChunked 完成小载荷往返");
+        assert_eq!(reply, b"HCHUNK:hello chunked duplex");
+
+        let big_prefix = b"HCHUNKBIG:";
+        let big_target = EchoTarget::start(big_prefix);
+        let big = vec![b'h'; 120 * 1024];
+        let big_reply = client
+            .transact(&big_target.addr(), &big, 10_000)
+            .expect("经 HalfDuplexChunked 完成大载荷往返");
+        assert_eq!(big_reply.len(), big_prefix.len() + big.len());
+        assert_eq!(&big_reply[..big_prefix.len()], big_prefix);
+        assert_eq!(&big_reply[big_prefix.len()..], &big[..]);
 
         client.destroy();
         let _ = child.kill();

@@ -268,6 +268,7 @@ export type CarrierHealth = {
   mode: "dual_channel" | "short_poll" | "full_duplex" | string;
   persistent: boolean;
   fullDuplex: boolean;
+  halfDuplexChunked: boolean;
   shortPoll: boolean;
   wsClosed: boolean | null;
   affinity: {

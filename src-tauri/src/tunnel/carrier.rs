@@ -68,10 +68,10 @@ pub fn select_carrier(probe: &CarrierProbe) -> CarrierDecision {
             CarrierMode::FullDuplex,
             "WebSocket / HTTP2 双向流可用：使用全双工原生流",
         )
-    } else if probe.chunked_response_flush && !probe.buffering_detected {
+    } else if probe.request_streaming && probe.chunked_response_flush && !probe.buffering_detected {
         (
             CarrierMode::HalfDuplexChunked,
-            "分块响应可实时 flush：使用半双工流式响应",
+            "请求体可流式发送且分块响应可实时 flush：使用半双工分块流",
         )
     } else if probe.request_streaming || !probe.buffering_detected {
         (
@@ -114,10 +114,21 @@ mod tests {
         assert_eq!(select_carrier(&full).mode, CarrierMode::FullDuplex);
 
         let half = CarrierProbe {
+            request_streaming: true,
             chunked_response_flush: true,
             ..CarrierProbe::default()
         };
         assert_eq!(select_carrier(&half).mode, CarrierMode::HalfDuplexChunked);
+
+        let response_only = CarrierProbe {
+            chunked_response_flush: true,
+            ..CarrierProbe::default()
+        };
+        assert_eq!(
+            select_carrier(&response_only).mode,
+            CarrierMode::DualChannel,
+            "仅响应可流式 flush 而请求体不可流式时仍走双信道"
+        );
 
         let dual = CarrierProbe {
             request_streaming: true,
