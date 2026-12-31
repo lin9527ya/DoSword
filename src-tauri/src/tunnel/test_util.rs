@@ -33,6 +33,11 @@ pub(crate) struct PhpServer {
 
 impl PhpServer {
     pub(crate) fn start(dir: PathBuf) -> Self {
+        Self::start_with_tmpdir(dir, None)
+    }
+
+    /// 以独立 TMPDIR 启动 PHP 服务器（模拟不同 Pod 的本地临时状态）。
+    pub(crate) fn start_with_tmpdir(dir: PathBuf, tmpdir: Option<PathBuf>) -> Self {
         let port = free_port();
         let mut command = Command::new("php");
         command
@@ -44,6 +49,9 @@ impl PhpServer {
             .stderr(Stdio::null());
         if !cfg!(windows) {
             command.env("PHP_CLI_SERVER_WORKERS", "4");
+        }
+        if let Some(tmpdir) = tmpdir {
+            command.env("TMPDIR", tmpdir);
         }
         let child = command.spawn().expect("启动 PHP 内置服务器");
         let server = Self { child, port, dir };
@@ -410,12 +418,19 @@ pub(crate) struct DriftProxy {
 
 impl DriftProxy {
     pub(crate) fn start(upstream_port: u16) -> Self {
+        Self::start_with_failover(upstream_port, upstream_port)
+    }
+
+    /// 初始转发到 `upstream_a`（node-A/pod-1）；`/__switch` 后切换到 `upstream_b`
+    /// 并返回 node-B/pod-2 标记（模拟新 Pod 实例与 LB 漂移）。
+    pub(crate) fn start_with_failover(upstream_a: u16, upstream_b: u16) -> Self {
         let port = free_port();
         let script = r#"
 import http.server, http.client, sys, threading, json
 UP = int(sys.argv[2])
+ALT = int(sys.argv[3]) if len(sys.argv) > 3 else UP
 LOCK = threading.Lock()
-STATE = {"node": "A", "forwarded": 0}
+STATE = {"node": "A", "up": UP, "forwarded": 0}
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
     wbufsize = 0
@@ -426,6 +441,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path == '/__switch':
             with LOCK:
                 STATE['node'] = 'B'
+                STATE['up'] = ALT
             data = b'{"node":"node-B"}'
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -444,9 +460,10 @@ class H(http.server.BaseHTTPRequestHandler):
             headers['Content-Length'] = str(len(body))
         with LOCK:
             node = STATE['node']
+            up = STATE['up']
             STATE['forwarded'] += 1
         try:
-            conn = http.client.HTTPConnection('127.0.0.1', UP, timeout=20)
+            conn = http.client.HTTPConnection('127.0.0.1', up, timeout=20)
             conn.request(self.command, self.path,
                          body=body if body is not None else None, headers=headers)
             resp = conn.getresponse()
@@ -489,7 +506,8 @@ srv.serve_forever()
             .arg("-c")
             .arg(script)
             .arg(port.to_string())
-            .arg(upstream_port.to_string())
+            .arg(upstream_a.to_string())
+            .arg(upstream_b.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

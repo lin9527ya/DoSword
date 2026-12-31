@@ -4601,6 +4601,7 @@ pub async fn tunnel_socks_start(
     dns_negative_cache_ttl_secs: Option<u64>,
     dns_prefer: Option<String>,
     dns_round_robin: Option<bool>,
+    auto_rebind: Option<bool>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let audit_app = app.clone();
@@ -4643,6 +4644,7 @@ pub async fn tunnel_socks_start(
                 .unwrap_or(defaults.dns_negative_cache_ttl_secs),
             dns_prefer: dns_prefer.unwrap_or(defaults.dns_prefer),
             dns_round_robin: dns_round_robin.unwrap_or(defaults.dns_round_robin),
+            auto_rebind: auto_rebind.unwrap_or(defaults.auto_rebind),
         };
         let gate = policy::GateRequest::new(
             "tunnel.socks_start",
@@ -4653,6 +4655,7 @@ pub async fn tunnel_socks_start(
                 "window_ms": options.window_ms,
                 "allowed_cidrs": options.allowed_cidrs,
                 "denied_cidrs": options.denied_cidrs,
+                "auto_rebind": options.auto_rebind,
             }),
         );
         policy::run(state, gate, || {
@@ -4908,6 +4911,7 @@ pub async fn tunnel_c2_relay_start(
     idle_timeout_secs: Option<u64>,
     allowed_cidrs: Option<Vec<String>>,
     denied_cidrs: Option<Vec<String>>,
+    auto_rebind: Option<bool>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     blocking(app, move |state| {
@@ -4923,6 +4927,7 @@ pub async fn tunnel_c2_relay_start(
                 "idle_timeout_secs": idle_timeout_secs,
                 "allowed_cidrs": allowed_cidrs,
                 "denied_cidrs": denied_cidrs,
+                "auto_rebind": auto_rebind,
             }),
         )
         .target(&host);
@@ -4965,6 +4970,7 @@ pub async fn tunnel_c2_relay_start(
                 idle_timeout_secs: idle_timeout_secs.unwrap_or(300),
                 allowed_cidrs: allowed_cidrs.unwrap_or_default(),
                 denied_cidrs: denied_cidrs.unwrap_or_default(),
+                auto_rebind: auto_rebind.unwrap_or(false),
             };
             let relay = crate::tunnel::socks5::TransparentTcpRelay::start(
                 tunnel_id.clone(),

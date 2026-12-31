@@ -343,6 +343,7 @@ export type TunnelSocksStartOptions = {
   dnsNegativeCacheTtlSecs?: number | null;
   dnsPrefer?: string | null;
   dnsRoundRobin?: boolean | null;
+  autoRebind?: boolean | null;
 };
 
 export type KgQuery = {
@@ -739,6 +740,7 @@ export const api = {
       dnsNegativeCacheTtlSecs: options.dnsNegativeCacheTtlSecs ?? null,
       dnsPrefer: options.dnsPrefer ?? null,
       dnsRoundRobin: options.dnsRoundRobin ?? null,
+      autoRebind: options.autoRebind ?? null,
     }),
   tunnelSocksStop: (id: string) => invoke<void>("tunnel_socks_stop", { id }),
   tunnelSocksList: () => invoke<TunnelSocksInfo[]>("tunnel_socks_list"),
@@ -764,6 +766,7 @@ export const api = {
       idleTimeoutSecs?: number | null;
       allowedCidrs?: string[] | null;
       deniedCidrs?: string[] | null;
+      autoRebind?: boolean | null;
     },
   ) =>
     invoke<C2RelayInfo>("tunnel_c2_relay_start", {
@@ -774,6 +777,7 @@ export const api = {
       idleTimeoutSecs: options.idleTimeoutSecs ?? null,
       allowedCidrs: options.allowedCidrs ?? null,
       deniedCidrs: options.deniedCidrs ?? null,
+      autoRebind: options.autoRebind ?? null,
     }),
   tunnelC2RelayStop: (id: string) => invoke<void>("tunnel_c2_relay_stop", { id }),
   tunnelC2RelayList: () => invoke<C2RelayInfo[]>("tunnel_c2_relay_list"),

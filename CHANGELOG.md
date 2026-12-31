@@ -7,6 +7,30 @@
 
 ## [未发布]
 
+### 新增（P5 LB 失联自动重绑选项，2026-12-31）
+
+- **自动重绑触发**（`tunnel/socks5.rs` + `commands.rs` + `src/api.ts`）：
+  - `Socks5Options` 与 `TransparentRelayOptions` 新增 `auto_rebind`（默认 `false`，
+    保持原有 `INSTANCE_LOST` fail-fast）；Tauri `tunnel_socks_start` /
+    `tunnel_c2_relay_start` 新增 `auto_rebind: Option<bool>`，策略网关参数同步记录，
+    TS `TunnelSocksStartOptions.autoRebind` 与 `tunnelC2RelayStart` 选项已接线；
+  - 共享 `pull_loop` 检测到 `INSTANCE_LOST` 时先递增 generation、重置 `MuxEngine`、
+    关闭全部本地路由并置 pump closed；开启 `auto_rebind` 时调用 `client.rebind()`，
+    成功则恢复 pump 与引擎、清零失败计数并继续拉取（监听器保持运行，新 SOCKS5 /
+    透明中继连接可直连新实例）；重绑失败或期间收到停止信号则关闭 pump 并停止监听。
+- **测试夹具**：
+  - `DriftProxy::start_with_failover(a, b)` 支持 `/__switch` 同时切换上游端口与
+    node-B/pod-2 标记；`PhpServer::start_with_tmpdir` 支持独立 `TMPDIR` 模拟不同 Pod
+    的本地 daemon 状态；
+  - 新增 `socks5::tests::socks_auto_rebind_recovers_after_instance_lost`：双 PHP Pod
+    场景下旧 SOCKS 流关闭、自动重绑到 Pod B 新 daemon，新 SOCKS 流完成回显，健康检查
+    `rebinds>=1`/`instanceLost=None`/亲和 pod-2；默认关闭场景仍由既有测试覆盖；
+  - 后端 `dosword` 单测 350 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：自动重绑为可选一次性尝试，旧逻辑流始终关闭；要求新实例仍可访问同路径
+  端点（及可启动 daemon/WS），否则关闭监听；单次 `transact` / `forward_once` 消费方
+  不自动重绑；仍不实现跨 Pod Mesh Relay 与无标记静默漂移检测。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 载体重绑与新实例重建，2026-12-31）
 
 - **载体显式重绑**（`tunnel/webshell.rs` + `tunnel/lb.rs` + `commands.rs` + `policy/mod.rs` + `lib.rs` + `src/api.ts`）：

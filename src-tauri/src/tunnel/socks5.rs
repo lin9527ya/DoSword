@@ -95,6 +95,9 @@ pub struct Socks5Options {
     pub dns_prefer: String,
     /// 多 IP 时是否按解析列表轮询（默认 false，始终选策略排序后的首个 IP）。
     pub dns_round_robin: bool,
+    /// LB 实例失联（INSTANCE_LOST）时是否自动尝试载体重绑（默认 false：立即关闭入口）；
+    /// 开启后清理全部本地逻辑流并调用 `rebind()`，新实例可用时无需重启入口即可恢复。
+    pub auto_rebind: bool,
 }
 
 impl Default for Socks5Options {
@@ -128,6 +131,7 @@ impl Default for Socks5Options {
             dns_negative_cache_ttl_secs: 10,
             dns_prefer: "any".to_string(),
             dns_round_robin: false,
+            auto_rebind: false,
         }
     }
 }
@@ -1134,10 +1138,20 @@ impl Socks5TunnelServer {
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
+        let auto_rebind = options.auto_rebind;
         let pull_client = client.clone();
         let pull_inner = Arc::clone(&inner);
         let pull_stop = Arc::clone(&stop);
-        thread::spawn(move || pull_loop(pull_client, pull_inner, pull_stop, wire_id, window_ms));
+        thread::spawn(move || {
+            pull_loop(
+                pull_client,
+                pull_inner,
+                pull_stop,
+                wire_id,
+                window_ms,
+                auto_rebind,
+            )
+        });
 
         let bind_peer_policy = BindPeerPolicy::new(
             &options.bind_allowed_cidrs,
@@ -1262,6 +1276,8 @@ pub struct TransparentRelayOptions {
     pub allowed_cidrs: Vec<String>,
     /// 可选目标 CIDR 黑名单。
     pub denied_cidrs: Vec<String>,
+    /// LB 实例失联时是否自动尝试载体重绑（默认 false）。
+    pub auto_rebind: bool,
 }
 
 impl Default for TransparentRelayOptions {
@@ -1273,6 +1289,7 @@ impl Default for TransparentRelayOptions {
             idle_timeout_secs: 300,
             allowed_cidrs: Vec::new(),
             denied_cidrs: Vec::new(),
+            auto_rebind: false,
         }
     }
 }
@@ -1368,10 +1385,20 @@ impl TransparentTcpRelay {
             auth_limiter,
             audit: None,
         });
+        let auto_rebind = options.auto_rebind;
         let pull_client = client.clone();
         let pull_inner = Arc::clone(&inner);
         let pull_stop = Arc::clone(&stop);
-        thread::spawn(move || pull_loop(pull_client, pull_inner, pull_stop, wire_id, window_ms));
+        thread::spawn(move || {
+            pull_loop(
+                pull_client,
+                pull_inner,
+                pull_stop,
+                wire_id,
+                window_ms,
+                auto_rebind,
+            )
+        });
         let accept_stop = Arc::clone(&stop);
         let accept_ctx = Arc::clone(&ctx);
         let accept_target = target.clone();
@@ -1485,6 +1512,7 @@ fn pull_loop(
     stop: Arc<AtomicBool>,
     wire_id: [u8; 8],
     window_ms: u64,
+    auto_rebind: bool,
 ) {
     let mut failures = 0usize;
     while !stop.load(Ordering::Relaxed) {
@@ -1555,16 +1583,41 @@ fn pull_loop(
                 .err()
                 .is_some_and(|error| crate::tunnel::lb::is_instance_lost_error(error));
         if instance_lost {
-            // LB 实例切换 / 常驻状态丢失：立即失败并清理全部本地逻辑流，不重试。
+            // LB 实例切换 / 常驻状态丢失：先清理全部本地逻辑流（旧流无法跨实例恢复）。
             if let Ok(mut guard) = inner.lock() {
-                guard.closed = true;
+                guard.generation += 1;
+                guard.engine = MuxEngine::new(wire_id, Role::Client, MuxConfig::default());
                 let routes = std::mem::take(&mut guard.routes);
                 for (_, entry) in routes {
                     let _ = entry.tx.send(PumpEvent::Closed);
                 }
+                guard.closed = true;
             }
-            stop.store(true, Ordering::SeqCst);
-            break;
+            if !auto_rebind {
+                stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match client.rebind() {
+                Ok(_) => {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(mut guard) = inner.lock() {
+                        guard.closed = false;
+                        guard.engine = MuxEngine::new(wire_id, Role::Client, MuxConfig::default());
+                    }
+                    failures = 0;
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(_) => {
+                    stop.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
         }
         if client.is_persistent()
             && result.is_ok()
@@ -5834,5 +5887,164 @@ mod tests {
         deployed.client.destroy();
         drop(proxy);
         drop(php);
+    }
+
+    #[test]
+    fn socks_auto_rebind_recovers_after_instance_lost() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        if !std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+        {
+            eprintln!("跳过：需要 python3 运行漂移反代夹具");
+            return;
+        }
+        let root_a = std::env::temp_dir().join(format!(
+            "dsw-socks5-auto-a-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let root_b = std::env::temp_dir().join(format!(
+            "dsw-socks5-auto-b-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let web_a = root_a.join("web");
+        let web_b = root_b.join("web");
+        let tmp_b = root_b.join("tmp");
+        std::fs::create_dir_all(&web_a).unwrap();
+        std::fs::create_dir_all(&web_b).unwrap();
+        std::fs::create_dir_all(&tmp_b).unwrap();
+        let php_a = PhpServer::start(root_a.clone());
+        let php_b = PhpServer::start_with_tmpdir(root_b.clone(), Some(tmp_b));
+        let proxy = DriftProxy::start_with_failover(php_a.port, php_b.port);
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", proxy.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            web_a.to_str(),
+            None,
+            None,
+        )
+        .expect("部署 Pod A PHP 载体");
+        assert!(deployed.persistent);
+        let filename = std::path::Path::new(&deployed.remote_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        std::fs::copy(&deployed.remote_path, web_b.join(&filename))
+            .expect("复制载体端点文件到 Pod B");
+        let cleanup_a = PhpCarrierClient::new(
+            format!("http://127.0.0.1:{}/web/{filename}", php_a.port),
+            deployed.token.clone(),
+            &settings,
+        );
+
+        let echo = StreamEcho::start();
+        let socks = Socks5TunnelServer::start(
+            "tun_socks_autorebind".into(),
+            deployed.client.clone(),
+            Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 500,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                auto_rebind: true,
+                ..Socks5Options::default()
+            },
+        )
+        .expect("启动开启自动重绑的 SOCKS5");
+        let open_stream = |target_port: u16| -> Result<TcpStream, String> {
+            let mut stream = TcpStream::connect(("127.0.0.1", socks.port()))
+                .map_err(|error| format!("连接 SOCKS5 失败：{error}"))?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            crate::proxy_chain::socks5_greet(&mut stream, None)?;
+            crate::proxy_chain::socks5_connect(&mut stream, "127.0.0.1", target_port)?;
+            Ok(stream)
+        };
+        let mut first = open_stream(echo.port()).expect("rebind 前建立 SOCKS 流");
+        first.write_all(b"before-auto").unwrap();
+        let mut echoed = [0u8; 11];
+        first.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"before-auto");
+
+        // 切换到 Pod B（独立 TMPDIR，无旧 daemon）：下一 pull 触发 INSTANCE_LOST，
+        // pull_loop 关闭旧逻辑流并自动 rebind 到 Pod B 新 daemon。
+        proxy.switch_to_b();
+        let mut buf = [0u8; 8];
+        let closed = match first.read(&mut buf) {
+            Ok(0) => true,
+            Ok(count) => panic!("收到意外数据 {count} 字节"),
+            Err(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ),
+        };
+        assert!(closed, "自动重绑前旧逻辑流应快速关闭");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut recovered = false;
+        let mut last_error = String::new();
+        while std::time::Instant::now() < deadline {
+            match open_stream(echo.port()) {
+                Ok(mut stream) => {
+                    if stream.write_all(b"after-auto-rebind").is_ok() {
+                        let mut out = [0u8; 17];
+                        match stream.read_exact(&mut out) {
+                            Ok(()) => {
+                                assert_eq!(&out, b"after-auto-rebind");
+                                recovered = true;
+                                break;
+                            }
+                            Err(error) => last_error = format!("读取回显失败：{error}"),
+                        }
+                    }
+                }
+                Err(error) => last_error = error,
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        assert!(recovered, "自动重绑后新 SOCKS 流应恢复转发：{last_error}");
+
+        let health = deployed.client.health_check();
+        assert!(health.healthy && health.ok, "{health:?}");
+        assert!(health.instance_lost.is_none(), "{health:?}");
+        assert!(
+            health.metrics.rebinds >= 1,
+            "自动重绑应计入 rebinds：{health:?}"
+        );
+        assert_eq!(
+            health
+                .affinity
+                .route_headers
+                .get("x-lb-route")
+                .map(String::as_str),
+            Some("pod-2")
+        );
+        assert_eq!(
+            health.affinity.cookies.get("SERVERID").map(String::as_str),
+            Some("node-B")
+        );
+
+        socks.stop();
+        deployed.client.destroy();
+        cleanup_a.destroy();
+        drop(proxy);
+        drop(php_b);
+        drop(php_a);
     }
 }
