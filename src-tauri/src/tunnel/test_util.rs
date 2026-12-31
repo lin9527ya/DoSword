@@ -852,6 +852,155 @@ impl Drop for ConnectProxy {
     }
 }
 
+/// 最小上游 SOCKS5 代理夹具（CONNECT 命令，可选用户名密码认证）。
+pub(crate) struct Socks5Proxy {
+    child: Child,
+    pub(crate) port: u16,
+}
+
+impl Socks5Proxy {
+    pub(crate) fn start(require_auth: Option<(&str, &str)>) -> Self {
+        let port = free_port();
+        let expected = require_auth
+            .map(|(user, pass)| format!("{user}:{pass}"))
+            .unwrap_or_default();
+        let script = r#"
+import socket, threading, sys, select, struct
+port = int(sys.argv[1])
+expected = sys.argv[2] if len(sys.argv) > 2 else ""
+def recv_exact(c, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = c.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+def relay(c, up):
+    while True:
+        r, _, _ = select.select([c, up], [], [], 120)
+        if not r:
+            return
+        for x in r:
+            y = up if x is c else c
+            try:
+                d = x.recv(65536)
+            except OSError:
+                d = b""
+            if not d:
+                return
+            try:
+                y.sendall(d)
+            except OSError:
+                return
+def handle(c):
+    up = None
+    try:
+        head = recv_exact(c, 2)
+        if head is None or head[0] != 5:
+            return
+        methods = recv_exact(c, head[1])
+        if methods is None:
+            return
+        want_auth = bool(expected)
+        if want_auth and 2 in methods:
+            c.sendall(b"\x05\x02")
+            ver = recv_exact(c, 1)
+            if ver is None or ver[0] != 1:
+                return
+            ulen = recv_exact(c, 1)
+            if ulen is None:
+                return
+            user = recv_exact(c, ulen[0])
+            plen = recv_exact(c, 1)
+            if user is None or plen is None:
+                return
+            passwd = recv_exact(c, plen[0])
+            if passwd is None:
+                return
+            if (user + b":" + passwd).decode("latin1") != expected:
+                c.sendall(b"\x01\x01")
+                return
+            c.sendall(b"\x01\x00")
+        elif not want_auth and 0 in methods:
+            c.sendall(b"\x05\x00")
+        else:
+            c.sendall(b"\x05\xff")
+            return
+        req = recv_exact(c, 4)
+        if req is None or req[0] != 5:
+            return
+        if req[1] != 1:
+            c.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+            return
+        atyp = req[3]
+        if atyp == 1:
+            addr = recv_exact(c, 4)
+            host = socket.inet_ntoa(addr) if addr else ""
+        elif atyp == 3:
+            alen = recv_exact(c, 1)
+            if alen is None:
+                return
+            addr = recv_exact(c, alen[0])
+            host = addr.decode("utf-8", "replace") if addr else ""
+        elif atyp == 4:
+            addr = recv_exact(c, 16)
+            host = socket.inet_ntop(socket.AF_INET6, addr) if addr else ""
+        else:
+            c.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+            return
+        pbytes = recv_exact(c, 2)
+        if pbytes is None:
+            return
+        port_num = struct.unpack(">H", pbytes)[0]
+        try:
+            up = socket.create_connection((host, port_num), timeout=10)
+        except Exception:
+            c.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+            return
+        c.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+        relay(c, up)
+    except Exception:
+        pass
+    finally:
+        for sock in (c, up):
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(64)
+while True:
+    conn, _ = s.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"#;
+        let child = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(port.to_string())
+            .arg(&expected)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动 SOCKS5 代理测试夹具");
+        let proxy = Self { child, port };
+        if !crate::protocol::wait_tcp_ready(port, 10_000) {
+            panic!("SOCKS5 代理测试夹具未在预期时间内就绪");
+        }
+        proxy
+    }
+}
+
+impl Drop for Socks5Proxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// 一次性 TCP 目标：读完全部输入后回 `prefix + input` 并关闭连接。
 pub(crate) struct EchoTarget {
     pub(crate) port: u16,

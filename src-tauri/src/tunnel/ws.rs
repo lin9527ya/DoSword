@@ -37,28 +37,36 @@ pub(super) struct HttpProxyConfig {
     pub(super) authorization: Option<String>,
 }
 
+/// 上游 SOCKS5 代理配置。
+#[derive(Debug, Clone)]
+pub(super) struct Socks5ProxyConfig {
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) username: Option<String>,
+    pub(super) password: Option<String>,
+}
+
+/// 原始 TCP/TLS 连接支持的上游代理类型。
+#[derive(Debug, Clone)]
+pub(super) enum ProxyConfig {
+    Http(HttpProxyConfig),
+    Socks5(Socks5ProxyConfig),
+}
+
 /// WebSocket 连接配置（从 `AppSettings` 提取，避免克隆整个设置）。
 #[derive(Debug, Clone)]
 pub struct WsConfig {
     pub tls_verify: bool,
     pub tls_ca_file: Option<String>,
     pub timeout: Duration,
-    /// 上游 HTTP 代理（仅 `http://` 代理走 CONNECT；其它代理方案回退 HTTP 载体）。
-    pub(super) proxy: Option<HttpProxyConfig>,
+    /// 上游代理（`http://` 走 CONNECT；`socks5://` / `socks5h://` 走 SOCKS5；
+    /// 其它方案回退 HTTP 载体）。
+    pub(super) proxy: Option<ProxyConfig>,
     /// 是否允许 WebSocket / HTTP 分块双向流；配置了不支持的代理方案时为 false。
     pub allowed: bool,
 }
 
-fn parse_http_proxy(raw: &str) -> Option<HttpProxyConfig> {
-    let text = if raw.contains("://") {
-        raw.to_string()
-    } else {
-        format!("http://{raw}")
-    };
-    let url = url::Url::parse(&text).ok()?;
-    if url.scheme() != "http" {
-        return None;
-    }
+fn parse_http_proxy(url: &url::Url) -> Option<HttpProxyConfig> {
     let host = url.host_str()?.to_string();
     let port = url.port().unwrap_or(80);
     let username = url.username();
@@ -79,6 +87,42 @@ fn parse_http_proxy(raw: &str) -> Option<HttpProxyConfig> {
     })
 }
 
+fn parse_socks5_proxy(url: &url::Url) -> Option<Socks5ProxyConfig> {
+    let host = url.host_str()?.to_string();
+    let port = url.port().unwrap_or(1080);
+    let has_username = !url.username().is_empty();
+    let username = if has_username {
+        Some(url.username().to_string())
+    } else {
+        None
+    };
+    let password = if has_username {
+        Some(url.password().unwrap_or("").to_string())
+    } else {
+        None
+    };
+    Some(Socks5ProxyConfig {
+        host,
+        port,
+        username,
+        password,
+    })
+}
+
+fn parse_proxy(raw: &str) -> Option<ProxyConfig> {
+    let text = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let url = url::Url::parse(&text).ok()?;
+    match url.scheme() {
+        "http" => Some(ProxyConfig::Http(parse_http_proxy(&url)?)),
+        "socks5" | "socks5h" => Some(ProxyConfig::Socks5(parse_socks5_proxy(&url)?)),
+        _ => None,
+    }
+}
+
 impl WsConfig {
     pub fn from_settings(settings: &AppSettings) -> Self {
         let proxy_raw = settings
@@ -89,10 +133,10 @@ impl WsConfig {
         let mut allowed = true;
         let proxy = match proxy_raw {
             None => None,
-            Some(raw) => match parse_http_proxy(raw) {
+            Some(raw) => match parse_proxy(raw) {
                 Some(proxy) => Some(proxy),
                 None => {
-                    // 非 http:// 代理（如 socks5://）暂不支持原始连接，回退 HTTP 载体。
+                    // 不支持的代理方案（如 https:// 代理本身）回退 HTTP 载体。
                     allowed = false;
                     None
                 }
@@ -366,14 +410,139 @@ fn connect_http_proxy(
     Ok(stream)
 }
 
-/// 建立到目标的 TCP 连接（直连或经上游 HTTP 代理 CONNECT 隧道）。
+fn connect_socks5_proxy(
+    proxy: &Socks5ProxyConfig,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let mut stream = connect_tcp(&proxy.host, proxy.port, timeout).map_err(|error| {
+        format!(
+            "连接上游 SOCKS5 代理 {}:{} 失败：{error}",
+            proxy.host, proxy.port
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let methods: Vec<u8> = if proxy.username.is_some() {
+        vec![0x00, 0x02]
+    } else {
+        vec![0x00]
+    };
+    let mut greeting = vec![0x05, methods.len() as u8];
+    greeting.extend_from_slice(&methods);
+    stream
+        .write_all(&greeting)
+        .map_err(|error| format!("SOCKS5 代理握手发送失败：{error}"))?;
+    stream
+        .flush()
+        .map_err(|error| format!("SOCKS5 代理握手发送失败：{error}"))?;
+    let mut choice = [0u8; 2];
+    stream
+        .read_exact(&mut choice)
+        .map_err(|error| format!("SOCKS5 代理握手读取失败：{error}"))?;
+    if choice[0] != 0x05 {
+        return Err(format!("SOCKS5 代理响应版本非法：0x{:02x}", choice[0]));
+    }
+    match choice[1] {
+        0x00 => {}
+        0x02 => {
+            let (Some(username), Some(password)) =
+                (proxy.username.as_ref(), proxy.password.as_ref())
+            else {
+                return Err("SOCKS5 代理要求用户名密码认证，但未配置凭据".to_string());
+            };
+            let user = username.as_bytes();
+            let pass = password.as_bytes();
+            if user.len() > 255 || pass.len() > 255 {
+                return Err("SOCKS5 代理用户名或密码过长".to_string());
+            }
+            let mut auth = vec![0x01, user.len() as u8];
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            stream
+                .write_all(&auth)
+                .map_err(|error| format!("SOCKS5 认证发送失败：{error}"))?;
+            stream
+                .flush()
+                .map_err(|error| format!("SOCKS5 认证发送失败：{error}"))?;
+            let mut status = [0u8; 2];
+            stream
+                .read_exact(&mut status)
+                .map_err(|error| format!("SOCKS5 认证响应读取失败：{error}"))?;
+            if status[0] != 0x01 || status[1] != 0x00 {
+                return Err("SOCKS5 代理用户名密码认证失败".to_string());
+            }
+        }
+        0xff => return Err("SOCKS5 代理拒绝所有认证方式".to_string()),
+        other => return Err(format!("SOCKS5 代理选择不支持的认证方式：0x{other:02x}")),
+    }
+    let mut request = vec![0x05, 0x01, 0x00];
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            request.push(0x01);
+            request.extend_from_slice(&ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            request.push(0x04);
+            request.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            let bytes = host.as_bytes();
+            if bytes.is_empty() || bytes.len() > 255 {
+                return Err("SOCKS5 目标域名长度非法".to_string());
+            }
+            request.push(0x03);
+            request.push(bytes.len() as u8);
+            request.extend_from_slice(bytes);
+        }
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream
+        .write_all(&request)
+        .map_err(|error| format!("SOCKS5 CONNECT 请求发送失败：{error}"))?;
+    stream
+        .flush()
+        .map_err(|error| format!("SOCKS5 CONNECT 请求发送失败：{error}"))?;
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .map_err(|error| format!("SOCKS5 CONNECT 响应读取失败：{error}"))?;
+    if head[0] != 0x05 {
+        return Err(format!("SOCKS5 CONNECT 响应版本非法：0x{:02x}", head[0]));
+    }
+    if head[1] != 0x00 {
+        return Err(format!("SOCKS5 CONNECT 被拒绝（rep=0x{:02x}）", head[1]));
+    }
+    let addr_len = match head[3] {
+        0x01 => 4usize,
+        0x04 => 16usize,
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .map_err(|error| format!("SOCKS5 地址长度读取失败：{error}"))?;
+            len[0] as usize
+        }
+        other => return Err(format!("SOCKS5 响应地址类型非法：0x{other:02x}")),
+    };
+    let mut discard = vec![0u8; addr_len + 2];
+    stream
+        .read_exact(&mut discard)
+        .map_err(|error| format!("SOCKS5 响应地址读取失败：{error}"))?;
+    Ok(stream)
+}
+
+/// 建立到目标的 TCP 连接（直连或经上游 HTTP CONNECT / SOCKS5 代理隧道）。
 pub(super) fn connect_target(
     host: &str,
     port: u16,
     config: &WsConfig,
 ) -> Result<TcpStream, String> {
     match config.proxy.as_ref() {
-        Some(proxy) => connect_http_proxy(proxy, host, port, config.timeout),
+        Some(ProxyConfig::Http(proxy)) => connect_http_proxy(proxy, host, port, config.timeout),
+        Some(ProxyConfig::Socks5(proxy)) => connect_socks5_proxy(proxy, host, port, config.timeout),
         None => connect_tcp(host, port, config.timeout),
     }
 }
@@ -992,13 +1161,18 @@ mod tests {
         let config = WsConfig::from_settings(&settings);
         assert!(config.allowed);
         let proxy = config.proxy.expect("应解析 http 代理");
-        assert_eq!(proxy.host, "127.0.0.1");
-        assert_eq!(proxy.port, 7890);
-        let expected = base64::engine::general_purpose::STANDARD.encode(b"user:pass");
-        assert_eq!(
-            proxy.authorization.as_deref(),
-            Some(format!("Basic {expected}").as_str())
-        );
+        match proxy {
+            ProxyConfig::Http(proxy) => {
+                assert_eq!(proxy.host, "127.0.0.1");
+                assert_eq!(proxy.port, 7890);
+                let expected = base64::engine::general_purpose::STANDARD.encode(b"user:pass");
+                assert_eq!(
+                    proxy.authorization.as_deref(),
+                    Some(format!("Basic {expected}").as_str())
+                );
+            }
+            ProxyConfig::Socks5(_) => panic!("应为 HTTP 代理"),
+        }
 
         let no_scheme = AppSettings {
             proxy: Some("127.0.0.1:8080".into()),
@@ -1006,14 +1180,33 @@ mod tests {
         };
         let config = WsConfig::from_settings(&no_scheme);
         assert!(config.allowed);
-        assert_eq!(config.proxy.expect("默认 http 代理").port, 8080);
+        assert!(
+            matches!(&config.proxy, Some(ProxyConfig::Http(proxy)) if proxy.port == 8080),
+            "无 scheme 代理应默认为 http 代理"
+        );
 
         let socks = AppSettings {
-            proxy: Some("socks5://127.0.0.1:1080".into()),
+            proxy: Some("socks5://user:pass@127.0.0.1:1080".into()),
             ..AppSettings::default()
         };
         let config = WsConfig::from_settings(&socks);
-        assert!(!config.allowed, "SOCKS5 代理应回退 HTTP 载体");
+        assert!(config.allowed, "SOCKS5 代理应支持原始连接");
+        match config.proxy.expect("应解析 SOCKS5 代理") {
+            ProxyConfig::Socks5(proxy) => {
+                assert_eq!(proxy.host, "127.0.0.1");
+                assert_eq!(proxy.port, 1080);
+                assert_eq!(proxy.username.as_deref(), Some("user"));
+                assert_eq!(proxy.password.as_deref(), Some("pass"));
+            }
+            ProxyConfig::Http(_) => panic!("应为 SOCKS5 代理"),
+        }
+
+        let unsupported = AppSettings {
+            proxy: Some("https://127.0.0.1:8443".into()),
+            ..AppSettings::default()
+        };
+        let config = WsConfig::from_settings(&unsupported);
+        assert!(!config.allowed, "https:// 代理本身应回退 HTTP 载体");
         assert!(config.proxy.is_none());
     }
 

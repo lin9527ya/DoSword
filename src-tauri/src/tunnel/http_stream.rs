@@ -108,7 +108,7 @@ fn connect_http_stream(
 ) -> Result<WsStream, String> {
     if !config.allowed {
         return Err(
-            "配置了不受支持的上游代理（仅 http:// 代理 CONNECT 支持 HTTP 分块流）".to_string(),
+            "配置了不受支持的上游代理（仅 http:// 与 socks5:// 代理支持 HTTP 分块流）".to_string(),
         );
     }
     let mut url = url::Url::parse(endpoint_url)

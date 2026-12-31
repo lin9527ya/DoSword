@@ -7,6 +7,30 @@
 
 ## [未发布]
 
+### 新增（P5 WebSocket / HTTP 分块流支持上游 SOCKS5 代理，2026-12-31）
+
+- **SOCKS5 原始连接握手**（`src-tauri/src/tunnel/ws.rs`、`src-tauri/src/tunnel/http_stream.rs`）：
+  - `WsConfig` 代理配置升级为 `ProxyConfig::{Http, Socks5}`：支持
+    `socks5://` / `socks5h://`（默认端口 1080，可选 URL 用户名密码）；
+  - 新增 `connect_socks5_proxy`：RFC 1928 方法协商（无认证 `0x00` / 用户名密码
+    `0x02` + RFC 1929 子协商）、CONNECT 命令（IPv4/IPv6/域名地址类型，域名目标
+    由代理解析）、回复地址解析与错误映射，作用于 WS Upgrade 与 HTTP 分块双向流；
+  - `https://` 等仍不支持的代理方案保持回退 HTTP 载体。
+- **测试**：
+  - 新增 `Socks5Proxy` 夹具（`test_util.rs`）：支持无认证/用户名密码认证、
+    CONNECT 与双向中继；
+  - 新增 `node_standalone_websocket_full_duplex_through_socks5_proxy`（带凭据，验证
+    错误凭据失败与正确凭据 WS FullDuplex 往返）与
+    `node_standalone_http_chunked_duplex_through_socks5_proxy`（`socks5h://` 无认证，
+    验证 HalfDuplexChunked 往返）；
+  - 更新 `ws_config_parses_http_proxy_and_disables_for_other_schemes` 覆盖 SOCKS5
+    配置解析与 `https://` 代理回退；
+  - 后端 `dosword` 单测 369 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：代理协议仅支持 `http://` CONNECT 与 `socks5://`/`socks5h://`；
+  `https://` 代理本身及 socks4 等仍回退 HTTP 载体；HTTP 分块流暂不参与主动
+  Rollover 与 Mesh Relay。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 WebSocket / HTTP 分块流经上游 HTTP 代理 CONNECT，2026-12-31）
 
 - **原始连接代理支持**（`src-tauri/src/tunnel/ws.rs`、`src-tauri/src/tunnel/http_stream.rs`、
