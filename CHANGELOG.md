@@ -7,6 +7,27 @@
 
 ## [未发布]
 
+### 新增（P5 WSS 端到端与 Node 独立 HTTPS/WSS 服务，2026-12-31）
+
+- **Node 独立服务 HTTPS/WSS 模式**（`src-tauri/src/tunnel/endpoints.rs`）：
+  - `runServer` 支持环境变量 `DSW_TLS_CERT` / `DSW_TLS_KEY` 指定证书与私钥，
+    两者均配置时使用 `https.createServer({cert, key}, handler)`，否则保持
+    `http.createServer`；WebSocket `upgrade` 事件与既有 `handleWsUpgrade` 共用
+    （TLS socket 上完成 RFC 6455 握手与多流转发）；
+  - 客户端既有 `wss://`/`https://` 支持（rustls，`tls_verify` 遵循设置）通过真实
+    TLS 服务完成端到端验证，无需额外客户端改动。
+- **测试**：
+  - 新增 `webshell::tests::node_standalone_wss_full_duplex_round_trip`：
+    openssl 生成自签名证书，Node 独立服务以 TLS 模式启动；`AppSettings {
+    tls_verify: false }` 下探测 HTTPS 端点成功并协商 FullDuplex，建立 WSS 会话后
+    完成小载荷与 160 KiB 大载荷 `transact` 往返，健康检查
+    `mode=full_duplex/ws_closed=false`；
+  - 后端 `dosword` 单测 357 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：WSS 端到端测试使用自签名证书与 `tls_verify=false`，未在真实公网 CA
+  证书链上验证默认 `tls_verify=true` 校验路径；PHP/JSP/ASPX/Python 端点仍不提供 WS
+  服务端；Node HTTPS/WSS 仅适用于独立运行模式（CGI 模式沿用外部 Web 服务器 TLS）。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 Mesh Relay 扩展至 Python / Node 端点，2026-12-31）
 
 - **Python / Node 端点 Mesh Relay**（`src-tauri/src/tunnel/endpoints.rs`）：

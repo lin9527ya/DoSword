@@ -3259,6 +3259,111 @@ while True:
     }
 
     #[test]
+    fn node_standalone_wss_full_duplex_round_trip() {
+        let openssl_ok = std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !tool_available("node") || !openssl_ok {
+            eprintln!("跳过：需要 node 与 openssl");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dsw-tunnel-wss-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "wss-full-duplex-test-token";
+        let token_hash = crate::policy::sha256_hex(token);
+        let payload = crate::tunnel::endpoints::build_payload(TunnelRuntime::Node, &token_hash)
+            .expect("构建 Node 端点载荷");
+        let script = dir.join("tunnel.js");
+        std::fs::write(&script, payload).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let generated = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+                "-days",
+                "2",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1,DNS:localhost",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .expect("生成自签名测试证书");
+        assert!(generated.status.success(), "openssl 自签名证书生成失败");
+        let port = free_port();
+        let mut child = std::process::Command::new("node")
+            .arg(&script)
+            .arg(port.to_string())
+            .env("DSW_TLS_CERT", cert.to_str().unwrap())
+            .env("DSW_TLS_KEY", key.to_str().unwrap())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动 Node 独立 TLS 隧道服务");
+        assert!(
+            crate::protocol::wait_tcp_ready(port, 10_000),
+            "Node TLS 服务未就绪"
+        );
+        let settings = AppSettings {
+            tls_verify: false,
+            ..AppSettings::default()
+        };
+        let client = PhpCarrierClient::new(
+            format!("https://127.0.0.1:{port}/shell.js"),
+            token,
+            &settings,
+        );
+        let probe = client.probe().expect("探测 HTTPS/WSS 载体");
+        assert!(
+            probe.upgrade_supported,
+            "WSS Upgrade 应成功（HTTPS 独立服务）"
+        );
+        let decision = crate::tunnel::carrier::select_carrier(&probe);
+        assert_eq!(decision.mode, CarrierMode::FullDuplex);
+        client.enable_full_duplex().expect("建立 WSS 全双工会话");
+        assert!(client.is_full_duplex());
+        let health = client.health_check();
+        assert!(
+            health.healthy && health.ok,
+            "WSS 健康检查应通过：{health:?}"
+        );
+        assert_eq!(health.mode, "full_duplex");
+        assert_eq!(health.ws_closed, Some(false));
+
+        let target = EchoTarget::start(b"WSS:");
+        let reply = client
+            .transact(&target.addr(), b"hello wss full duplex", 5000)
+            .expect("经 WSS 完成小载荷往返");
+        assert_eq!(reply, b"WSS:hello wss full duplex");
+        let big_target = EchoTarget::start(b"WSSBIG:");
+        let big = vec![b'z'; 160 * 1024];
+        let big_reply = client
+            .transact(&big_target.addr(), &big, 10_000)
+            .expect("经 WSS 完成大载荷往返");
+        assert_eq!(big_reply.len(), 7 + big.len());
+        assert_eq!(&big_reply[..7], b"WSSBIG:");
+        assert_eq!(&big_reply[7..], &big[..]);
+
+        client.destroy();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn php_buffered_proxy_falls_back_to_short_poll_with_persistent_daemon() {
         if !php_available() || cfg!(windows) {
             eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");

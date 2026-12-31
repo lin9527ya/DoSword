@@ -2717,6 +2717,7 @@ else:
 const NODE_TUNNEL_TEMPLATE: &str = r###"#!/usr/bin/env node
 'use strict';
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -4575,7 +4576,7 @@ async function runCgi() {
 
 function runServer() {
   const port = Number(process.env.PORT || process.argv[2] || 8000);
-  const server = http.createServer((req, res) => {
+  const handler = (req, res) => {
     const out = httpOut(res);
     const params = new URL(req.url || "/", "http://localhost").searchParams;
     const token = req.headers["x-dsw-tunnel-token"] || "";
@@ -4593,7 +4594,24 @@ function runServer() {
     });
     void handle(req.method || "GET", params, String(token), readBody, out, true, req.url || "/", req.headers)
       .catch(() => { try { out.end(); } catch (e) {} });
-  });
+  };
+  const tlsCert = String(process.env.DSW_TLS_CERT || "").trim();
+  const tlsKey = String(process.env.DSW_TLS_KEY || "").trim();
+  let server;
+  if (tlsCert && tlsKey) {
+    let cert;
+    let key;
+    try {
+      cert = fs.readFileSync(tlsCert);
+      key = fs.readFileSync(tlsKey);
+    } catch (e) {
+      process.stderr.write("DSW TLS cert/key read failed\n");
+      process.exit(1);
+    }
+    server = https.createServer({ cert, key }, handler);
+  } else {
+    server = http.createServer(handler);
+  }
   server.on("upgrade", (req, socket, head) => {
     try { handleWsUpgrade(req, socket, head); }
     catch (e) { try { socket.destroy(); } catch (_) {} }
