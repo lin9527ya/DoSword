@@ -7,6 +7,33 @@
 
 ## [未发布]
 
+### 新增（P5 Python 独立服务 WebSocket FullDuplex，2026-12-31）
+
+- **Python 独立 HTTP/WS 服务**（`src-tauri/src/tunnel/endpoints.rs`）：
+  - Python 端点新增 `python3 endpoint.py serve [port]` 模式（`DswStandaloneHandler` +
+    `ThreadingHTTPServer`）：直连处理 `ping`（声明 `websocket:true`）、`probe_stream`，
+    `?op=ws` 完成 RFC6455 握手后由 `ws_attach` / `ws_client_loop` 接入当前连接；
+  - `ws_puller_loop` 以单 puller 连接常驻 daemon（`PULL <token> <cursor>`，
+    `OK
+` 后读取 outbox），按 24 字节帧头拆帧并通过 `ws_send_frame` 广播为二进制
+    WS 消息；客户端二进制帧经 `q_write` 写入队列由 daemon 处理；无活动连接时帧进入
+    pending 并在新连接 attach 时补发；旧连接延迟 1.5s 关闭支持 rollover reattach；
+  - 其余 HTTP op（`push`/`pull`/`resolve`/`c2_*`/`start`/`stop`/`destroy` 等）
+    通过子进程 CGI 代理复用 `main()` 实现；支持 `DSW_TLS_CERT`/`DSW_TLS_KEY` 切换
+    HTTPS/WSS。
+- **测试**：
+  - 新增 `tunnel::webshell::tests::python_standalone_websocket_full_duplex_round_trip`：
+    `python3 tunnel.py serve` 独立服务，验证 WebSocket 探测/Upgrade/FullDuplex、
+    小载荷与 64 KiB 大载荷 Echo 往返、健康检查 `mode=full_duplex`，以及经 CGI 代理的
+    C2 邮箱投递/拉取；
+  - `payloads_embed_hash_and_not_placeholder` 增加 Python 模板 `DswStandaloneHandler`、
+    `ws_puller_loop`、`serve_main` 静态断言；
+  - 后端 `dosword` 单测 373 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：Python 独立服务提供 WebSocket FullDuplex，但不提供 HTTP 分块双向流；
+  PHP/JSP/ASPX 仍不提供 WebSocket 服务端；HTTP/2 双向流仍未实现；Python 独立服务
+  暂不支持 Mesh Relay 的 WS Upgrade 转发（普通 HTTP op 经 CGI 代理仍可走 Mesh）。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 JSP 端点 JVM 静态持久状态，2026-12-31）
 
 - **JSP 跨 pull 窗口持久化**（`src-tauri/src/tunnel/endpoints.rs`、`src-tauri/src/tunnel/webshell.rs`）：

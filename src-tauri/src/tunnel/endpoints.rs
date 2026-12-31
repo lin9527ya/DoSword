@@ -1709,7 +1709,7 @@ void DswProcess() {
 </script><% DswProcess(); %>"###;
 
 const PYTHON_TUNNEL_TEMPLATE: &str = r###"#!/usr/bin/env python3
-import sys, os, json, time, socket, select, struct, hashlib, hmac, tempfile, ipaddress, fcntl, base64, subprocess, ssl
+import sys, os, json, time, socket, select, struct, hashlib, hmac, tempfile, ipaddress, fcntl, base64, subprocess, ssl, http.server, threading
 from urllib.parse import parse_qs, urlparse
 
 HASH = "__TOKEN_HASH__"
@@ -3078,6 +3078,415 @@ def do_pull_stateless(params):
         except OSError:
             pass
 
+WS_LOCK = threading.Lock()
+WS_SEND_LOCK = threading.Lock()
+WS_STATE = {
+    "active": None,
+    "generation": 0,
+    "pending": [],
+    "cursor": 0,
+    "leftover": b"",
+    "pid": None,
+    "puller": None,
+    "stop": None,
+}
+
+def ws_send_raw(conn, opcode, payload=b""):
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    header = bytearray()
+    header.append(0x80 | opcode)
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n <= 65535:
+        header.append(126)
+        header.extend(struct.pack(">H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack(">Q", n))
+    conn.sendall(bytes(header) + payload)
+
+def ws_send_frame(conn, opcode, payload=b""):
+    with WS_SEND_LOCK:
+        ws_send_raw(conn, opcode, payload)
+
+def ws_read_frame(rfile):
+    header = rfile.read(2)
+    if header is None or len(header) < 2:
+        return None
+    b0, b1 = header[0], header[1]
+    fin = (b0 & 0x80) != 0
+    opcode = b0 & 0x0F
+    masked = (b1 & 0x80) != 0
+    length = b1 & 0x7F
+    if length == 126:
+        ext = rfile.read(2)
+        if len(ext) < 2:
+            return None
+        length = struct.unpack(">H", ext)[0]
+    elif length == 127:
+        ext = rfile.read(8)
+        if len(ext) < 8:
+            return None
+        length = struct.unpack(">Q", ext)[0]
+    if length > 8 * 1024 * 1024:
+        raise ValueError("ws frame too large")
+    mask = rfile.read(4) if masked else b"\x00\x00\x00\x00"
+    if len(mask) < 4:
+        return None
+    payload = rfile.read(length) if length > 0 else b""
+    if len(payload) < length:
+        return None
+    if masked:
+        payload = bytes(payload[i] ^ mask[i & 3] for i in range(length))
+    return (fin, opcode, payload)
+
+def ws_puller_loop(dinfo, stop_evt):
+    dsock = None
+    try:
+        with WS_LOCK:
+            cursor = WS_STATE["cursor"]
+        dsock = socket.create_connection(("127.0.0.1", int(dinfo["port"])), timeout=2.0)
+        dsock.settimeout(2.0)
+        dsock.sendall(("PULL " + str(dinfo["token"]) + " " + str(cursor) + "\n").encode("utf-8"))
+        ok_line = b""
+        while len(ok_line) < 128 and not ok_line.endswith(b"\n"):
+            chunk = dsock.recv(1)
+            if not chunk:
+                return
+            ok_line += chunk
+        if ok_line.strip() != b"OK":
+            return
+        dsock.settimeout(0.2)
+        idle_since = None
+        while not stop_evt.is_set():
+            try:
+                data = dsock.recv(65536)
+            except socket.timeout:
+                with WS_LOCK:
+                    active = WS_STATE["active"]
+                if active is None:
+                    if idle_since is None:
+                        idle_since = time.monotonic()
+                    elif time.monotonic() - idle_since >= 1.5:
+                        return
+                else:
+                    idle_since = None
+                continue
+            except OSError:
+                return
+            if not data:
+                return
+            idle_since = None
+            with WS_LOCK:
+                WS_STATE["cursor"] += len(data)
+                WS_STATE["leftover"] += data
+                buf = WS_STATE["leftover"]
+                off = 0
+                frames = []
+                while len(buf) - off >= 24:
+                    if buf[off] != 1:
+                        off = len(buf)
+                        break
+                    plen = struct.unpack(">I", buf[off + 20:off + 24])[0]
+                    if plen > 65536:
+                        off = len(buf)
+                        break
+                    total = 24 + plen
+                    if len(buf) - off < total:
+                        break
+                    frames.append(buf[off:off + total])
+                    off += total
+                WS_STATE["leftover"] = buf[off:]
+                if not frames:
+                    continue
+                active = WS_STATE["active"]
+                if active is None:
+                    WS_STATE["pending"].extend(frames)
+                    continue
+                for frame in frames:
+                    try:
+                        with WS_SEND_LOCK:
+                            ws_send_raw(active, 0x2, frame)
+                    except OSError:
+                        WS_STATE["pending"].append(frame)
+                        WS_STATE["active"] = None
+                        break
+    except Exception:
+        pass
+    finally:
+        try:
+            if dsock is not None:
+                dsock.close()
+        except OSError:
+            pass
+        with WS_LOCK:
+            if WS_STATE.get("puller") is threading.current_thread():
+                WS_STATE["puller"] = None
+
+def ws_attach(conn, dinfo):
+    old = None
+    start_puller = False
+    pending = []
+    with WS_LOCK:
+        if WS_STATE["pid"] != dinfo.get("pid"):
+            WS_STATE["pid"] = dinfo.get("pid")
+            WS_STATE["cursor"] = 0
+            WS_STATE["leftover"] = b""
+            WS_STATE["pending"] = []
+        old = WS_STATE["active"]
+        WS_STATE["active"] = conn
+        WS_STATE["generation"] += 1
+        puller = WS_STATE.get("puller")
+        if puller is None or not puller.is_alive():
+            stop_evt = threading.Event()
+            WS_STATE["stop"] = stop_evt
+            thread = threading.Thread(target=ws_puller_loop, args=(dinfo, stop_evt), daemon=True)
+            WS_STATE["puller"] = thread
+            start_puller = True
+        pending = list(WS_STATE["pending"])
+        WS_STATE["pending"] = []
+        for frame in pending:
+            try:
+                with WS_SEND_LOCK:
+                    ws_send_raw(conn, 0x2, frame)
+            except OSError:
+                WS_STATE["pending"].append(frame)
+                break
+    if old is not None and old is not conn:
+        def close_old():
+            time.sleep(1.5)
+            try:
+                old.close()
+            except OSError:
+                pass
+        threading.Thread(target=close_old, daemon=True).start()
+    if start_puller:
+        WS_STATE["puller"].start()
+
+def ws_detach(conn):
+    with WS_LOCK:
+        if WS_STATE["active"] is conn:
+            WS_STATE["active"] = None
+
+def ws_client_loop(rfile, conn):
+    frag = b""
+    while True:
+        try:
+            frame = ws_read_frame(rfile)
+        except Exception:
+            break
+        if frame is None:
+            break
+        fin, opcode, payload = frame
+        if opcode == 0x8:
+            try:
+                ws_send_frame(conn, 0x8, b"")
+            except OSError:
+                pass
+            break
+        if opcode == 0x9:
+            try:
+                ws_send_frame(conn, 0xA, payload)
+            except OSError:
+                break
+            continue
+        if opcode == 0xA:
+            continue
+        if opcode == 0x2:
+            if fin:
+                q_write(payload)
+            else:
+                frag = payload
+        elif opcode == 0x0:
+            frag += payload
+            if fin:
+                q_write(frag)
+                frag = b""
+        else:
+            break
+
+class DswStandaloneHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def token_ok(self):
+        token = self.headers.get("X-DSW-Tunnel-Token", "")
+        return bool(token) and hmac.compare_digest(hashlib.sha256(token.encode("utf-8")).hexdigest(), HASH)
+    def send_plain(self, status, body, ctype="text/plain"):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+            self.wfile.flush()
+        except OSError:
+            pass
+        self.close_connection = True
+    def handle_ws(self):
+        if not self.token_ok():
+            self.send_plain(403, b"AUTH_FAIL")
+            return
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not key:
+            self.send_plain(400, b"missing key")
+            return
+        info = daemon_ensure()
+        if not info.get("ok"):
+            self.send_plain(503, b"DAEMON_UNAVAILABLE")
+            return
+        dinfo = daemon_info()
+        if dinfo is None:
+            self.send_plain(503, b"DAEMON_UNAVAILABLE")
+            return
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("utf-8")).digest()).decode("ascii")
+        self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n").encode("latin-1"))
+        self.wfile.flush()
+        self.close_connection = True
+        conn = self.connection
+        try:
+            ws_attach(conn, dinfo)
+            ws_client_loop(self.rfile, conn)
+        except Exception:
+            pass
+        finally:
+            ws_detach(conn)
+    def proxy_cgi(self, parsed):
+        length = 0
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        body = self.rfile.read(length) if length > 0 else b""
+        env = dict(os.environ)
+        env.update({
+            "REQUEST_METHOD": self.command,
+            "QUERY_STRING": parsed.query,
+            "SCRIPT_NAME": parsed.path,
+            "PATH_INFO": parsed.path,
+            "SERVER_NAME": self.server.server_address[0],
+            "SERVER_PORT": str(self.server.server_address[1]),
+            "SERVER_PROTOCOL": self.request_version,
+            "REMOTE_ADDR": self.client_address[0],
+            "CONTENT_LENGTH": str(len(body)),
+            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+        })
+        for key, value in self.headers.items():
+            name = "HTTP_" + key.upper().replace("-", "_")
+            if name not in ("HTTP_CONTENT_LENGTH", "HTTP_CONTENT_TYPE"):
+                env[name] = value
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, env=env,
+            )
+            if body:
+                proc.stdin.write(body)
+            proc.stdin.close()
+            status = 200
+            out_headers = []
+            while True:
+                line = proc.stdout.readline()
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                text = line.decode("latin-1").strip("\r\n")
+                if ":" not in text:
+                    continue
+                key, value = text.split(":", 1)
+                if key.lower() == "status":
+                    try:
+                        status = int(value.strip().split()[0])
+                    except Exception:
+                        pass
+                else:
+                    out_headers.append((key.strip(), value.strip()))
+            self.send_response(status)
+            for key, value in out_headers:
+                if key.lower() not in ("content-length", "transfer-encoding", "connection"):
+                    self.send_header(key, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            while True:
+                chunk = proc.stdout.read(8192)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except Exception:
+            try:
+                self.send_plain(502, b"CGI proxy error")
+            except Exception:
+                pass
+        finally:
+            if proc is not None:
+                try:
+                    proc.wait(timeout=25)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+        op = params.get("op", [""])[0]
+        if op == "ws" and self.headers.get("Upgrade", "").lower() == "websocket":
+            self.handle_ws()
+            return
+        if op == "ping":
+            if not self.token_ok():
+                self.send_plain(403, b"AUTH_FAIL")
+                return
+            body = json.dumps({"ok": True, "runtime": "python", "version": sys.version.split()[0], "websocket": True}).encode("utf-8")
+            self.send_plain(200, body, "application/json")
+            return
+        if op == "probe_stream":
+            if not self.token_ok():
+                self.send_plain(403, b"AUTH_FAIL")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(b"DSW_PROBE:0\n")
+                self.wfile.flush()
+                time.sleep(0.15)
+                self.wfile.write(b"DSW_PROBE:1\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+            self.close_connection = True
+            return
+        self.proxy_cgi(parsed)
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        self.proxy_cgi(parsed)
+
+def serve_main(port):
+    class DswServer(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+    server = DswServer(("0.0.0.0", int(port)), DswStandaloneHandler)
+    tls_cert = os.environ.get("DSW_TLS_CERT", "").strip()
+    tls_key = os.environ.get("DSW_TLS_KEY", "").strip()
+    if tls_cert and tls_key:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(tls_cert, tls_key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
 def main():
     token = os.environ.get("HTTP_X_DSW_TUNNEL_TOKEN", "")
     if not token or not hmac.compare_digest(hashlib.sha256(token.encode("utf-8")).hexdigest(), HASH):
@@ -3171,6 +3580,11 @@ def main():
 if len(sys.argv) >= 3 and sys.argv[1] == "daemon":
     try:
         daemon_main(sys.argv[2])
+    except Exception:
+        pass
+elif len(sys.argv) >= 2 and sys.argv[1] in ("serve", "server"):
+    try:
+        serve_main(int(sys.argv[2]) if len(sys.argv) >= 3 else int(os.environ.get("PORT", "8000")))
     except Exception:
         pass
 else:
@@ -5439,6 +5853,9 @@ mod tests {
                 assert!(payload.contains("daemon_ensure"));
                 assert!(payload.contains("daemon start timeout"));
                 assert!(!payload.contains("persistent daemon unavailable"));
+                assert!(payload.contains("DswStandaloneHandler"));
+                assert!(payload.contains("ws_puller_loop"));
+                assert!(payload.contains("serve_main"));
             } else if runtime == TunnelRuntime::Node {
                 assert!(payload.contains("daemonEnsure"));
                 assert!(payload.contains("daemon start timeout"));

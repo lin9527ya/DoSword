@@ -2628,6 +2628,92 @@ mod tests {
     }
 
     #[test]
+    fn python_standalone_websocket_full_duplex_round_trip() {
+        if !tool_available("python3") {
+            eprintln!("跳过：未检测到 python3");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-py-ws-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "python-ws-test-token";
+        let token_hash = crate::policy::sha256_hex(token);
+        let payload = crate::tunnel::endpoints::build_payload(TunnelRuntime::Python, &token_hash)
+            .expect("构建 Python 端点载荷");
+        let script = dir.join("tunnel.py");
+        std::fs::write(&script, payload).unwrap();
+        let port = free_port();
+        let mut child = std::process::Command::new("python3")
+            .arg(&script)
+            .arg("serve")
+            .arg(port.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动 Python 独立隧道服务");
+        assert!(
+            crate::protocol::wait_http_ready(port, 10_000),
+            "Python 独立隧道服务未就绪"
+        );
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(
+            format!("http://127.0.0.1:{port}/shell.py"),
+            token,
+            &settings,
+        );
+        let probe = client.probe().expect("探测 Python WebSocket 载体");
+        assert!(
+            probe.upgrade_supported,
+            "Python 独立服务应声明并接受 WebSocket Upgrade"
+        );
+        let decision = crate::tunnel::carrier::select_carrier(&probe);
+        assert_eq!(decision.mode, CarrierMode::FullDuplex);
+        client
+            .enable_full_duplex()
+            .expect("建立 Python WebSocket 全双工会话");
+        assert!(client.is_full_duplex());
+        let health = client.health_check();
+        assert!(
+            health.healthy && health.ok,
+            "Python WS 健康检查应通过：{health:?}"
+        );
+        assert_eq!(health.mode, "full_duplex");
+
+        let target = EchoTarget::start(b"PYWS:");
+        let reply = client
+            .transact(&target.addr(), b"hello python ws", 5000)
+            .expect("经 Python WebSocket 完成小载荷往返");
+        assert_eq!(reply, b"PYWS:hello python ws");
+
+        let big_prefix = b"PYWSBIG:";
+        let big_target = EchoTarget::start(big_prefix);
+        let big = vec![b'p'; 64 * 1024];
+        let big_reply = client
+            .transact(&big_target.addr(), &big, 10_000)
+            .expect("经 Python WebSocket 完成大载荷往返");
+        assert_eq!(big_reply.len(), big_prefix.len() + big.len());
+        assert_eq!(&big_reply[..big_prefix.len()], big_prefix);
+        assert_eq!(&big_reply[big_prefix.len()..], &big[..]);
+
+        let id = client
+            .c2_mailbox_put(b"py-standalone-cgi")
+            .expect("Python 独立服务 CGI 代理应支持邮箱投递");
+        assert_eq!(id, 1);
+        let batch = client
+            .c2_mailbox_get(0, 10)
+            .expect("Python 独立服务 CGI 代理应支持邮箱拉取");
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].data, b"py-standalone-cgi");
+
+        client.destroy();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn node_standalone_websocket_full_duplex_round_trip() {
         if !tool_available("node") {
             eprintln!("跳过：未检测到 node");
