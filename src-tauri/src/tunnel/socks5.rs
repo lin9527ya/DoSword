@@ -3395,6 +3395,57 @@ mod tests {
         Some((server, deployed))
     }
 
+    fn deploy_cgi_socks_test_carrier(
+        runtime: crate::tunnel::webshell::TunnelRuntime,
+    ) -> Option<(CgiServer, crate::tunnel::webshell::DeployedCarrier)> {
+        if cfg!(windows) {
+            return None;
+        }
+        let need_node = runtime == crate::tunnel::webshell::TunnelRuntime::Node;
+        let bins: &[&str] = if need_node {
+            &["python3", "node"]
+        } else {
+            &["python3"]
+        };
+        for bin in bins {
+            let available = std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            if !available {
+                eprintln!("跳过：未检测到 {bin}");
+                return None;
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "dsw-socks5-{}-{}",
+            runtime.label().to_ascii_lowercase(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cgi_bin = root.join("cgi-bin");
+        std::fs::create_dir_all(&cgi_bin).unwrap();
+        let server = CgiServer::start(root);
+        let shell_endpoint = format!(
+            "http://127.0.0.1:{}/cgi-bin/shell.{}",
+            server.port,
+            runtime.extension()
+        );
+        let settings = AppSettings::default();
+        let deployed = crate::tunnel::webshell::deploy_tunnel_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            Some(cgi_bin.to_str().unwrap()),
+            None,
+            None,
+        )
+        .expect("部署 CGI 运行时隧道端点");
+        assert_eq!(deployed.runtime, runtime);
+        Some((server, deployed))
+    }
+
     /// 直接驱动 MuxEngine + 常驻 PHP 载体，用于验证 BIND 目标侧队列行为（不经过本地 SOCKS 自动决策）。
     struct RawBindSession {
         engine: MuxEngine,
@@ -6046,5 +6097,55 @@ mod tests {
         drop(proxy);
         drop(php_b);
         drop(php_a);
+    }
+
+    #[test]
+    fn socks5_udp_associate_works_with_python_and_node_daemons() {
+        for runtime in [
+            crate::tunnel::webshell::TunnelRuntime::Python,
+            crate::tunnel::webshell::TunnelRuntime::Node,
+        ] {
+            let Some((_server, deployed)) = deploy_cgi_socks_test_carrier(runtime) else {
+                continue;
+            };
+            assert!(
+                deployed.persistent,
+                "{} daemon 应启用常驻模式",
+                runtime.label()
+            );
+            let udp_echo = UdpEcho::start();
+            let socks = Socks5TunnelServer::start(
+                format!("tun_{}_udp", runtime.label().to_ascii_lowercase()),
+                deployed.client.clone(),
+                Socks5Options {
+                    bind: "127.0.0.1:0".into(),
+                    window_ms: 500,
+                    allowed_cidrs: vec!["127.0.0.0/8".into()],
+                    ..Socks5Options::default()
+                },
+            )
+            .expect("启动 SOCKS5");
+            let (_control, relay) = open_udp_association(socks.port());
+            let client_udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+            client_udp
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let first = format!("{}-udp-one", runtime.label());
+            udp_exchange(&client_udp, relay, udp_echo.port(), first.as_bytes());
+
+            // 跨过 pull 窗口：daemon 必须保留 UDP 伪流与窗口状态。
+            thread::sleep(Duration::from_millis(700));
+            let second = format!("{}-udp-two", runtime.label());
+            udp_exchange(&client_udp, relay, udp_echo.port(), second.as_bytes());
+
+            let health = deployed.client.health_check();
+            assert!(
+                health.healthy && health.ok && health.persistent,
+                "{}: {health:?}",
+                runtime.label()
+            );
+            socks.stop();
+            deployed.client.destroy();
+        }
     }
 }

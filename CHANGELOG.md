@@ -7,6 +7,29 @@
 
 ## [未发布]
 
+### 新增（P5 Python/Node 常驻 daemon UDP ASSOCIATE，2026-12-31）
+
+- **Python / Node daemon 支持 `udp:` 伪流**（`src-tauri/src/tunnel/endpoints.rs`）：
+  - Python daemon：OPEN 目标以 `udp:` 开头时通过 `socket.getaddrinfo(..., SOCK_DGRAM)`
+    创建并 connect 非阻塞 UDP socket；DATA 载荷按 4 字节大端长度前缀切分数据报并
+    `send()` 到目标；目标可读时 `recv(65536)` 并加 4 字节长度前缀放入 `emit` 缓冲，
+    按 `send_window` 打包为 DATA 帧（单报上限 65507、emit 上限 262144）；
+  - Node daemon：`dgram.createSocket("udp4"/"udp6")` + `connect()`，`message` 事件
+    加长度前缀写入 `emit`，`streamPumpUdp` 按 `sendWindow` 打包 DATA 帧；DATA 载荷按
+    长度前缀切分后 `sock.send()`；`closeStreamSocket` 统一处理 TCP destroy / UDP close；
+  - 两个 daemon 的 UDP 伪流随常驻 `streams` 跨 pull 窗口保留，SOCKS5 现有
+    `udpIdleTimeoutSecs` / `udpTargetIdleTimeoutSecs` / `udpMaxTargets` 与策略复检
+    逻辑无需改动即可工作；BIND 仍仅 PHP daemon 支持。
+- **测试**：
+  - 新增 `socks5::tests::socks5_udp_associate_works_with_python_and_node_daemons`：
+    Python / Node 真实 CGI 端点启用 daemon 后，SOCKS5 UDP ASSOCIATE（window 500ms）
+    完成 `udp_exchange`，静默 700ms 跨窗口后同一关联第二枚数据报仍正确回显；
+  - 后端 `dosword` 单测 353 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：UDP ASSOCIATE 仅在 Python/Node 常驻 daemon 模式可用（无 daemon 回退与
+  JSP/ASPX 仍不支持 `udp:`）；BIND 仍仅 PHP daemon 支持，非 PHP 端点 BIND 回
+  `rep=0x07`；UDP 数据报大小上限 65507，超限/发送失败按 RESET 处理。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 Node 端点常驻 daemon，2026-12-31）
 
 - **Node 常驻 daemon**（`src-tauri/src/tunnel/endpoints.rs` + `webshell.rs`）：

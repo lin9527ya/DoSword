@@ -1791,34 +1791,81 @@ def daemon_main(base):
                         if not target or any(c.isspace() or ord(c) < 32 for c in target):
                             emit(tid, 6, sid, 0)
                             continue
+                        udp_stream = target.startswith("udp:")
+                        conn_target = target[4:] if udp_stream else target
                         try:
-                            if target.startswith("["):
-                                end = target.index("]")
-                                host = target[1:end]
-                                port = int(target[end + 2:])
+                            if conn_target.startswith("["):
+                                end = conn_target.index("]")
+                                host = conn_target[1:end]
+                                port = int(conn_target[end + 2:])
                             else:
-                                host, port_text = target.rsplit(":", 1)
+                                host, port_text = conn_target.rsplit(":", 1)
                                 port = int(port_text)
                             if not host or port <= 0 or port > 65535:
                                 raise ValueError()
-                            sock = socket.create_connection((host, port), timeout=5.0)
-                            sock.setblocking(False)
+                            if udp_stream:
+                                infos = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)
+                                if not infos:
+                                    raise OSError("no udp address")
+                                family, _, _, _, sockaddr = infos[0]
+                                sock = socket.socket(family, socket.SOCK_DGRAM)
+                                sock.connect(sockaddr)
+                                sock.setblocking(False)
+                            else:
+                                sock = socket.create_connection((host, port), timeout=5.0)
+                                sock.setblocking(False)
                         except (OSError, ValueError):
                             emit(tid, 6, sid, 0)
                             continue
-                        streams[sid] = {
-                            "sock": sock, "tid": tid, "seq": 0, "send_window": pw,
-                            "recv_window": INIT_WIN, "acked": 0, "out": bytearray(),
-                            "client_fin": False, "target_fin": False, "shut": False,
-                        }
+                        if udp_stream:
+                            streams[sid] = {
+                                "sock": sock, "tid": tid, "seq": 0, "send_window": pw,
+                                "recv_window": INIT_WIN, "acked": 0, "out": bytearray(),
+                                "client_fin": False, "target_fin": False, "shut": False,
+                                "udp": True, "inbuf": bytearray(), "emit": bytearray(),
+                            }
+                        else:
+                            streams[sid] = {
+                                "sock": sock, "tid": tid, "seq": 0, "send_window": pw,
+                                "recv_window": INIT_WIN, "acked": 0, "out": bytearray(),
+                                "client_fin": False, "target_fin": False, "shut": False,
+                                "udp": False,
+                            }
                         emit(tid, 2, sid, 0, struct.pack(">I", INIT_WIN))
                         continue
                     st = streams.get(sid)
                     if st is None:
                         continue
                     if typ == 3:
-                        st["recv_window"] -= plen
-                        st["out"].extend(payload)
+                        if st["udp"]:
+                            st["inbuf"].extend(payload)
+                            bad_udp = False
+                            while len(st["inbuf"]) >= 4:
+                                ulen = struct.unpack(">I", bytes(st["inbuf"][:4]))[0]
+                                if ulen > 65507:
+                                    bad_udp = True
+                                    break
+                                if len(st["inbuf"]) < 4 + ulen:
+                                    break
+                                dgram = bytes(st["inbuf"][4:4 + ulen])
+                                del st["inbuf"][:4 + ulen]
+                                try:
+                                    st["sock"].send(dgram)
+                                except (BlockingIOError, InterruptedError):
+                                    pass
+                                except OSError:
+                                    bad_udp = True
+                                    break
+                            if bad_udp:
+                                emit(st["tid"], 6, sid, 0)
+                                try:
+                                    st["sock"].close()
+                                except OSError:
+                                    pass
+                                del streams[sid]
+                        else:
+                            st["recv_window"] -= plen
+                            st["out"].extend(payload)
                     elif typ == 4 and plen == 4:
                         st["send_window"] += struct.unpack(">I", payload)[0]
                     elif typ == 5:
@@ -1837,6 +1884,10 @@ def daemon_main(base):
             for sid in list(streams.keys()):
                 st = streams.get(sid)
                 if st is None:
+                    continue
+                if st["udp"]:
+                    if st["send_window"] > 0 and len(st["emit"]) < 262144:
+                        read_list.append(sid)
                     continue
                 if st["out"]:
                     try:
@@ -1880,6 +1931,24 @@ def daemon_main(base):
                     st = streams[sid]
                     if st["sock"] not in readable:
                         continue
+                    if st["udp"]:
+                        try:
+                            dgram = st["sock"].recv(65536)
+                        except (BlockingIOError, InterruptedError):
+                            continue
+                        except OSError:
+                            emit(st["tid"], 6, sid, 0)
+                            try:
+                                st["sock"].close()
+                            except OSError:
+                                pass
+                            del streams[sid]
+                            continue
+                        if dgram:
+                            last_activity = now
+                            st["emit"].extend(struct.pack(">I", len(dgram)))
+                            st["emit"].extend(dgram)
+                        continue
                     try:
                         want = int(min(MAX_FRAME, st["send_window"]))
                         chunk = st["sock"].recv(want)
@@ -1904,6 +1973,17 @@ def daemon_main(base):
                         st["seq"] += 1
             else:
                 time.sleep(0.01)
+            for sid in list(streams.keys()):
+                st = streams.get(sid)
+                if st is None or not st["udp"]:
+                    continue
+                while st["send_window"] > 0 and st["emit"]:
+                    take = int(min(MAX_FRAME, st["send_window"], len(st["emit"])))
+                    chunk = bytes(st["emit"][:take])
+                    del st["emit"][:take]
+                    st["send_window"] -= take
+                    emit(st["tid"], 3, sid, st["seq"], chunk)
+                    st["seq"] += 1
             for sid in [k for k, v in streams.items() if v["target_fin"] and v["client_fin"] and not v["out"]]:
                 try:
                     streams[sid]["sock"].close()
@@ -2246,6 +2326,7 @@ const net = require('net');
 const dns = require('dns');
 const crypto = require('crypto');
 const cp = require('child_process');
+const dgram = require('dgram');
 
 const HASH = "__TOKEN_HASH__";
 const MAX_FRAME = 16384;
@@ -2676,13 +2757,27 @@ function daemonMain(base) {
       }
     } catch (e) { clearPuller(sock); }
   }
+  function closeStreamSocket(st) {
+    try { if (st.udp) st.sock.close(); else st.sock.destroy(); } catch (e) {}
+  }
   function streamFail(st) {
     if (st.failed) return;
     st.failed = true;
     lastActivity = Date.now();
-    try { st.sock.destroy(); } catch (e) {}
+    closeStreamSocket(st);
     if (streams.get(st.sid) === st) streams.delete(st.sid);
     emit(st.tid, 6, st.sid, 0);
+  }
+  function streamPumpUdp(st) {
+    if (st.failed) return;
+    while (st.emit.length > 0 && st.sendWindow > 0) {
+      const take = Math.min(MAX_FRAME, st.sendWindow, st.emit.length);
+      const chunk = Buffer.from(st.emit.subarray(0, take));
+      st.emit = st.emit.subarray(take);
+      st.sendWindow -= take;
+      emit(st.tid, 3, st.sid, st.seq++, chunk);
+    }
+    if (st.emit.length === 0) st.emit = Buffer.alloc(0);
   }
   function streamFlush(st) {
     if (st.failed || !st.connected) return;
@@ -2738,29 +2833,63 @@ function daemonMain(base) {
         emit(f.tid, 6, f.sid, 0);
         return;
       }
+      const isUdp = target.startsWith("udp:");
+      const connTarget = isUdp ? target.slice(4) : target;
       let host = "";
       let port = 0;
-      if (target.startsWith("[")) {
-        const end = target.indexOf("]");
+      if (connTarget.startsWith("[")) {
+        const end = connTarget.indexOf("]");
         if (end > 0) {
-          host = target.slice(1, end);
-          port = parseInt(target.slice(end + 2), 10);
+          host = connTarget.slice(1, end);
+          port = parseInt(connTarget.slice(end + 2), 10);
         }
       } else {
-        const idx = target.lastIndexOf(":");
+        const idx = connTarget.lastIndexOf(":");
         if (idx > 0) {
-          host = target.slice(0, idx);
-          port = parseInt(target.slice(idx + 1), 10);
+          host = connTarget.slice(0, idx);
+          port = parseInt(connTarget.slice(idx + 1), 10);
         }
       }
       if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
         emit(f.tid, 6, f.sid, 0);
         return;
       }
+      if (isUdp) {
+        const family = host.indexOf(":") >= 0 ? "udp6" : "udp4";
+        const sock = dgram.createSocket(family);
+        const st = {
+          sock, udp: true, tid: f.tid, sid: f.sid, seq: 0, sendWindow: pw,
+          outQueue: Buffer.alloc(0), pending: [], clientFin: false,
+          targetFin: false, shut: false, connected: false, failed: false,
+          paused: false, acked: 0, inbuf: Buffer.alloc(0), emit: Buffer.alloc(0),
+        };
+        sock.on("message", (msg) => {
+          if (st.failed) return;
+          lastActivity = Date.now();
+          if (st.emit.length < 262144) {
+            st.emit = Buffer.concat([st.emit, u32(msg.length), msg]);
+            streamPumpUdp(st);
+          }
+        });
+        sock.on("error", () => streamFail(st));
+        try {
+          sock.connect(port, host, () => {
+            if (st.failed) return;
+            lastActivity = Date.now();
+            st.connected = true;
+            emit(st.tid, 2, st.sid, 0, u32(INIT_WIN));
+          });
+        } catch (e) {
+          streamFail(st);
+          return;
+        }
+        streams.set(f.sid, st);
+        return;
+      }
       const sock = net.connect({ host, port });
       sock.setNoDelay(true);
       const st = {
-        sock, tid: f.tid, sid: f.sid, seq: 0, sendWindow: pw,
+        sock, udp: false, tid: f.tid, sid: f.sid, seq: 0, sendWindow: pw,
         outQueue: Buffer.alloc(0), pending: [], clientFin: false,
         targetFin: false, shut: false, connected: false, failed: false,
         paused: false, acked: 0,
@@ -2801,20 +2930,42 @@ function daemonMain(base) {
     const st = streams.get(f.sid);
     if (!st || st.failed) return;
     if (f.typ === 3) {
-      st.outQueue = Buffer.concat([st.outQueue, f.payload]);
-      streamFlush(st);
+      if (st.udp) {
+        st.inbuf = Buffer.concat([st.inbuf, f.payload]);
+        let bad = false;
+        while (st.inbuf.length >= 4) {
+          const ulen = st.inbuf.readUInt32BE(0);
+          if (ulen > 65507) { bad = true; break; }
+          if (st.inbuf.length < 4 + ulen) break;
+          const dgramBuf = Buffer.from(st.inbuf.subarray(4, 4 + ulen));
+          st.inbuf = st.inbuf.subarray(4 + ulen);
+          if (st.inbuf.length === 0) st.inbuf = Buffer.alloc(0);
+          try {
+            st.sock.send(dgramBuf, (err) => {
+              if (err && !st.failed) streamFail(st);
+            });
+          } catch (e) { bad = true; break; }
+        }
+        if (bad) streamFail(st);
+      } else {
+        st.outQueue = Buffer.concat([st.outQueue, f.payload]);
+        streamFlush(st);
+      }
     } else if (f.typ === 4 && f.payload.length === 4) {
       st.sendWindow += f.payload.readUInt32BE(0);
-      streamPump(st);
+      if (st.udp) streamPumpUdp(st);
+      else streamPump(st);
     } else if (f.typ === 5) {
-      st.clientFin = true;
-      if (st.connected && st.outQueue.length === 0 && !st.shut) {
-        st.shut = true;
-        try { st.sock.end(); } catch (e) {}
+      if (!st.udp) {
+        st.clientFin = true;
+        if (st.connected && st.outQueue.length === 0 && !st.shut) {
+          st.shut = true;
+          try { st.sock.end(); } catch (e) {}
+        }
       }
     } else if (f.typ === 6) {
       st.failed = true;
-      try { st.sock.destroy(); } catch (e) {}
+      closeStreamSocket(st);
       streams.delete(f.sid);
     }
   }
@@ -2825,7 +2976,7 @@ function daemonMain(base) {
     clearPuller(null, true);
     for (const sock of Array.from(controlSocks)) { try { sock.destroy(); } catch (e) {} }
     controlSocks.clear();
-    for (const st of streams.values()) { st.failed = true; try { st.sock.destroy(); } catch (e) {} }
+    for (const st of streams.values()) { st.failed = true; closeStreamSocket(st); }
     streams.clear();
     if (server) { try { server.close(); } catch (e) {} }
     for (const p of [DAEMON, DAEMON_STOP]) { try { fs.unlinkSync(p); } catch (e) {} }
