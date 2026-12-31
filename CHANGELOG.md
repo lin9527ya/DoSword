@@ -7,6 +7,33 @@
 
 ## [未发布]
 
+### 新增（P5 载体重绑与新实例重建，2026-12-31）
+
+- **载体显式重绑**（`tunnel/webshell.rs` + `tunnel/lb.rs` + `commands.rs` + `policy/mod.rs` + `lib.rs` + `src/api.ts`）：
+  - `LbAffinity::reset()` 清空全部粘性 Cookie / 路由头 / 身份 pin / 失联诊断；
+  - `PhpCarrierClient::rebind()` 关闭旧 WebSocket 会话、重置 `short_poll` /
+    `persistent` / `cursor` / `pull_stop` 并清空 LB 状态后，重新 `probe` 与
+    `select_carrier` 协商：FullDuplex 建立新 WS 会话（失败降级 HTTP）、ShortPoll
+    要求常驻 daemon、其余模式尝试 `ensure_persistent`（PHP 新实例 daemon 不存在时
+    以 fresh 启动）；返回 `CarrierRebindReport { probe, decision, persistent,
+    fullDuplex, shortPoll, affinity, metrics }`；
+  - `CarrierMetrics` 新增 `rebinds` 计数并在健康快照返回；
+  - 新增 Tauri 命令 `tunnel_carrier_rebind(tunnelId)`（策略网关
+    `tunnel.carrier_rebind` L2，经 `policy::run` 记账/审计）与前端
+    `tunnelCarrierRebind` / `CarrierRebindReport` 类型。
+- **测试**：
+  - 新增 `webshell::tests::rebind_after_instance_lost_recovers_on_new_lb_node`
+    （DriftProxy 切节点 → INSTANCE_LOST → destroy 模拟状态丢失 → rebind 固定
+    pod-2/node-B、重新拉起 daemon 并完成 transact）；
+  - 新增 `webshell::tests::rebind_resets_websocket_session_from_lost_state`
+    （Node WS 端点 FullDuplex 失联后 rebind 重建 WS 会话并 transact 成功）；
+  - 扩展 `lb::tests` 验证 `LbAffinity::reset()` 清空标记后可固定新节点身份；
+  - 后端 `dosword` 单测 349 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：`rebind` 会重置载体现有状态，应在逻辑流已清理后使用；重绑要求新实例
+  仍可访问同路径端点（`tunnel_open` 部署的载体文件在新实例存在），否则需重新部署
+  载体/新建隧道；当前为显式命令，不自动触发重绑。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 C2 邮箱扩展至 JSP / ASPX / Python / Node，2026-12-30）
 
 - **多运行时 C2 邮箱 ops**（`src-tauri/src/tunnel/endpoints.rs`）：

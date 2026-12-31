@@ -279,6 +279,7 @@ export type CarrierHealth = {
     consecutiveFailures: number;
     pullWindows: number;
     rollovers: number;
+    rebinds: number;
     lastLatencyMs: number;
   };
   rolloverIntervalMs: number;
@@ -289,6 +290,28 @@ export type CarrierHealth = {
   } | null;
   error: string | null;
   checkedAt: number;
+};
+
+export type CarrierRebindReport = {
+  probe: {
+    upgradeSupported: boolean;
+    chunkedResponseFlush: boolean;
+    requestStreaming: boolean;
+    bufferingDetected: boolean;
+    maxIdleSecs: number | null;
+    maxRequestBytes: number | null;
+  };
+  decision: {
+    mode: "full_duplex" | "half_duplex_chunked" | "dual_channel" | "short_poll" | string;
+    reason: string;
+    heartbeatSecs: number;
+    maxFrameBytes: number;
+  };
+  persistent: boolean;
+  fullDuplex: boolean;
+  shortPoll: boolean;
+  affinity: CarrierHealth["affinity"];
+  metrics: CarrierHealth["metrics"];
 };
 
 export type TunnelSocksStartOptions = {
@@ -730,6 +753,8 @@ export const api = {
     }),
   tunnelCarrierHealth: (tunnelId: string) =>
     invoke<CarrierHealth>("tunnel_carrier_health", { tunnelId }),
+  tunnelCarrierRebind: (tunnelId: string) =>
+    invoke<CarrierRebindReport>("tunnel_carrier_rebind", { tunnelId }),
   tunnelC2RelayStart: (
     tunnelId: string,
     options: {

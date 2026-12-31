@@ -146,6 +146,11 @@ pub const KNOWN_OPS: &[OpSpec] = &[
         side_effect: SideEffect::NetworkEgress,
     },
     OpSpec {
+        name: "tunnel.carrier_rebind",
+        tier: RiskTier::L2,
+        side_effect: SideEffect::NetworkEgress,
+    },
+    OpSpec {
         name: "tunnel.socks_start",
         tier: RiskTier::L2,
         side_effect: SideEffect::NetworkEgress,

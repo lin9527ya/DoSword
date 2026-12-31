@@ -4530,6 +4530,31 @@ pub async fn tunnel_carrier_health(
     .await
 }
 
+/// 载体重绑新实例：清空旧 LB 亲和 / 身份 pin / 失联诊断、关闭旧 WS 会话并重置游标，
+/// 对当前端点重新探测与模式协商（会重置载体现有状态）。
+#[tauri::command]
+pub async fn tunnel_carrier_rebind(
+    tunnel_id: String,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    blocking(app, move |state| {
+        let gate = policy::GateRequest::new(
+            "tunnel.carrier_rebind",
+            policy::Caller::Human,
+            serde_json::json!({
+                "tunnel_id": tunnel_id,
+            }),
+        );
+        policy::run(state, gate, || {
+            let client = crate::tunnel::carrier_client(state, &tunnel_id)?
+                .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
+            let report = client.rebind()?;
+            serde_json::to_value(report).map_err(|error| format!("序列化载体重绑结果失败：{error}"))
+        })
+    })
+    .await
+}
+
 /// 关闭指定隧道并写 `tunnel.close` 账本。
 #[tauri::command]
 pub async fn tunnel_close(

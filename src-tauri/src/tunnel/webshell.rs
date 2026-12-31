@@ -649,6 +649,7 @@ pub struct CarrierMetricsSnapshot {
     pub consecutive_failures: u64,
     pub pull_windows: u64,
     pub rollovers: u64,
+    pub rebinds: u64,
     pub last_latency_ms: u64,
 }
 
@@ -659,6 +660,7 @@ struct CarrierMetrics {
     consecutive_failures: AtomicU64,
     pull_windows: AtomicU64,
     rollovers: AtomicU64,
+    rebinds: AtomicU64,
     last_latency_ms: AtomicU64,
 }
 
@@ -688,6 +690,10 @@ impl CarrierMetrics {
         self.rollovers.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn rebind(&self) {
+        self.rebinds.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> CarrierMetricsSnapshot {
         CarrierMetricsSnapshot {
             requests: self.requests.load(Ordering::Relaxed),
@@ -695,6 +701,7 @@ impl CarrierMetrics {
             consecutive_failures: self.consecutive_failures.load(Ordering::SeqCst),
             pull_windows: self.pull_windows.load(Ordering::Relaxed),
             rollovers: self.rollovers.load(Ordering::Relaxed),
+            rebinds: self.rebinds.load(Ordering::Relaxed),
             last_latency_ms: self.last_latency_ms.load(Ordering::Relaxed),
         }
     }
@@ -723,6 +730,19 @@ pub struct CarrierHealth {
     pub instance_lost: Option<super::lb::LbInstanceLost>,
     pub error: Option<String>,
     pub checked_at: u64,
+}
+
+/// 载体重绑（新实例重建）结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarrierRebindReport {
+    pub probe: CarrierProbe,
+    pub decision: CarrierDecision,
+    pub persistent: bool,
+    pub full_duplex: bool,
+    pub short_poll: bool,
+    pub affinity: super::lb::LbAffinitySnapshot,
+    pub metrics: CarrierMetricsSnapshot,
 }
 
 /// 目标端点上的 HTTP 载体客户端（只依赖 endpoint/token，可跨线程克隆）。
@@ -818,6 +838,53 @@ impl PhpCarrierClient {
     /// 清除实例失联诊断（仅测试或人工重置后重新探测时使用）。
     pub fn clear_instance_lost(&self) -> Option<super::lb::LbInstanceLost> {
         self.affinity.clear_instance_lost()
+    }
+
+    /// 重绑新实例：清空旧 LB 亲和/身份 pin/失联诊断、关闭旧 WebSocket 会话、
+    /// 重置游标与传输模式后，对当前端点 URL 重新探测并完成模式协商。
+    ///
+    /// 用于 LB 节点漂移或实例重建后（旧逻辑流已由上层清理）：若新实例仍提供
+    /// 同路径端点（`tunnel_open` 部署的载体文件在新实例可访问），可直接恢复；
+    /// 否则返回探测错误，需重新部署载体/新建隧道。该操作会重置载体现有状态。
+    pub fn rebind(&self) -> Result<CarrierRebindReport, String> {
+        if let Ok(mut guard) = self.ws.lock()
+            && let Some(session) = guard.take()
+        {
+            session.close();
+        }
+        self.short_poll.store(false, Ordering::SeqCst);
+        self.persistent.store(false, Ordering::SeqCst);
+        self.cursor.store(0, Ordering::SeqCst);
+        self.pull_stop.store(false, Ordering::SeqCst);
+        self.affinity.reset();
+
+        let mut probe = self.probe()?;
+        let mut decision = super::carrier::select_carrier(&probe);
+        if decision.mode == CarrierMode::FullDuplex && self.enable_full_duplex().is_err() {
+            probe.upgrade_supported = false;
+            decision = super::carrier::select_carrier(&probe);
+        }
+        if decision.mode == CarrierMode::ShortPoll {
+            let _ = self.ensure_persistent();
+            if !self.is_persistent() {
+                return Err(
+                    "新实例链路被缓冲且无法启用常驻模式，无法完成 ShortPoll 重绑".to_string(),
+                );
+            }
+            self.set_short_poll(true);
+        } else if decision.mode != CarrierMode::FullDuplex {
+            let _ = self.ensure_persistent();
+        }
+        self.metrics.rebind();
+        Ok(CarrierRebindReport {
+            probe,
+            decision,
+            persistent: self.is_persistent(),
+            full_duplex: self.is_full_duplex(),
+            short_poll: self.is_short_poll(),
+            affinity: self.affinity.snapshot(),
+            metrics: self.metrics.snapshot(),
+        })
     }
 
     /// 当前 LB 亲和快照（粘性 Cookie / 路由头）。
@@ -2476,6 +2543,163 @@ while True:
         assert_eq!(lost.current, "DAEMON_UNAVAILABLE");
         let _ = std::fs::remove_file(&fake_daemon);
         drop(server);
+    }
+
+    #[test]
+    fn rebind_after_instance_lost_recovers_on_new_lb_node() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-rebind-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let php = PhpServer::start(dir.clone());
+        let proxy = DriftProxy::start(php.port);
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", proxy.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("经漂移反代部署 PHP 载体");
+        assert!(deployed.persistent);
+        let target = EchoTarget::start(b"RB:");
+        let reply = deployed
+            .client
+            .transact(&target.addr(), b"before-drift", 5000)
+            .expect("漂移前往返成功");
+        assert_eq!(reply, b"RB:before-drift");
+
+        proxy.switch_to_b();
+        let error = deployed
+            .client
+            .ping()
+            .expect_err("节点切换后应返回 INSTANCE_LOST");
+        assert!(error.starts_with("INSTANCE_LOST:"), "{error}");
+        // 模拟旧实例 daemon/状态消失（新实例需重新拉起常驻端点）。
+        deployed.client.destroy();
+        assert!(deployed.client.instance_lost().is_some());
+
+        let report = deployed.client.rebind().expect("重绑新实例");
+        assert_eq!(report.decision.mode, CarrierMode::DualChannel);
+        assert!(report.persistent, "新实例应重新拉起常驻端点");
+        assert!(!report.full_duplex && !report.short_poll);
+        assert_eq!(
+            report
+                .affinity
+                .route_headers
+                .get("x-lb-route")
+                .map(String::as_str),
+            Some("pod-2"),
+            "新实例应重新固定 pod-2"
+        );
+        assert_eq!(
+            report.affinity.cookies.get("SERVERID").map(String::as_str),
+            Some("node-B")
+        );
+        assert_eq!(report.metrics.rebinds, 1);
+        assert!(deployed.client.instance_lost().is_none());
+
+        let health = deployed.client.health_check();
+        assert!(health.healthy && health.ok, "{health:?}");
+        assert!(health.persistent);
+        assert!(health.instance_lost.is_none());
+        assert_eq!(health.metrics.rebinds, 1);
+        assert_eq!(
+            health
+                .affinity
+                .route_headers
+                .get("x-lb-route")
+                .map(String::as_str),
+            Some("pod-2")
+        );
+
+        let target2 = EchoTarget::start(b"RB2:");
+        let reply = deployed
+            .client
+            .transact(&target2.addr(), b"after-rebind", 5000)
+            .expect("重绑后经新实例往返成功");
+        assert_eq!(reply, b"RB2:after-rebind");
+        deployed.client.destroy();
+        drop(proxy);
+        drop(php);
+    }
+
+    #[test]
+    fn rebind_resets_websocket_session_from_lost_state() {
+        if !tool_available("node") {
+            eprintln!("跳过：未检测到 node");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("dsw-tunnel-wsr-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "ws-rebind-test-token";
+        let token_hash = crate::policy::sha256_hex(token);
+        let payload = crate::tunnel::endpoints::build_payload(TunnelRuntime::Node, &token_hash)
+            .expect("构建 Node 端点载荷");
+        let script = dir.join("tunnel.js");
+        std::fs::write(&script, payload).unwrap();
+        let port = free_port();
+        let mut child = std::process::Command::new("node")
+            .arg(&script)
+            .arg(port.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动 Node 独立隧道服务");
+        assert!(
+            crate::protocol::wait_http_ready(port, 10_000),
+            "Node 独立隧道服务未就绪"
+        );
+        let settings = AppSettings::default();
+        let client = PhpCarrierClient::new(
+            format!("http://127.0.0.1:{port}/shell.js"),
+            token,
+            &settings,
+        );
+        let probe = client.probe().expect("探测 Node WebSocket 载体");
+        assert!(probe.upgrade_supported);
+        client
+            .enable_full_duplex()
+            .expect("建立 WebSocket 全双工会话");
+        assert!(client.is_full_duplex());
+        client
+            .affinity
+            .report_instance_lost("cookie:serverid", "node-a", "node-b");
+        let error = client.ping().expect_err("失联状态应快速失败");
+        assert!(error.starts_with("INSTANCE_LOST:"), "{error}");
+
+        let report = client.rebind().expect("WebSocket 载体重绑");
+        assert_eq!(report.decision.mode, CarrierMode::FullDuplex);
+        assert!(report.full_duplex && !report.persistent && !report.short_poll);
+        assert_eq!(report.metrics.rebinds, 1);
+        assert!(client.instance_lost().is_none());
+        let health = client.health_check();
+        assert!(health.healthy && health.ok, "{health:?}");
+        assert_eq!(health.mode, "full_duplex");
+        assert_eq!(health.ws_closed, Some(false));
+        assert!(health.instance_lost.is_none());
+        assert_eq!(health.metrics.rebinds, 1);
+
+        let target = EchoTarget::start(b"WSRB:");
+        let reply = client
+            .transact(&target.addr(), b"after ws rebind", 5000)
+            .expect("重绑后经新 WS 会话往返成功");
+        assert_eq!(reply, b"WSRB:after ws rebind");
+        client.destroy();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

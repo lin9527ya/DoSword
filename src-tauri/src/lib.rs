@@ -481,6 +481,7 @@ pub fn run() {
             commands::tunnel_list,
             commands::tunnel_close,
             commands::tunnel_carrier_health,
+            commands::tunnel_carrier_rebind,
             commands::tunnel_forward_once,
             commands::tunnel_socks_start,
             commands::tunnel_socks_stop,

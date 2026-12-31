@@ -262,6 +262,13 @@ impl LbAffinity {
             .and_then(|mut inner| inner.instance_lost.take())
     }
 
+    /// 重置全部 LB 亲和状态、身份 pin 与失联诊断（显式重绑新实例前调用）。
+    pub fn reset(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            *inner = Inner::default();
+        }
+    }
+
     /// 生成需要回带的请求头列表（Cookie + 路由头）。
     pub fn header_pairs(&self) -> Vec<(String, String)> {
         let Ok(inner) = self.inner.lock() else {
@@ -370,6 +377,24 @@ mod tests {
         assert!(is_instance_lost_error(&lost.as_error()));
         assert!(affinity.clear_instance_lost().is_some());
         assert!(affinity.instance_lost().is_none());
+
+        // reset 清空全部亲和标记、pin 与诊断，随后可固定新节点身份。
+        affinity.reset();
+        let fresh = affinity.snapshot();
+        assert!(fresh.cookies.is_empty() && fresh.route_headers.is_empty() && fresh.captures == 0);
+        assert!(
+            affinity
+                .capture_pairs_checked(&[("X-LB-Route", "pod-9")])
+                .is_none()
+        );
+        assert_eq!(
+            affinity
+                .snapshot()
+                .route_headers
+                .get("x-lb-route")
+                .map(String::as_str),
+            Some("pod-9")
+        );
     }
 
     #[test]
