@@ -2697,6 +2697,153 @@ mod tests {
     }
 
     #[test]
+    fn node_standalone_websocket_full_duplex_through_connect_proxy() {
+        if !tool_available("node") || !tool_available("python3") {
+            eprintln!("跳过：需要 node 与 python3");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-ws-proxy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "ws-proxy-test-token";
+        let token_hash = crate::policy::sha256_hex(token);
+        let payload = crate::tunnel::endpoints::build_payload(TunnelRuntime::Node, &token_hash)
+            .expect("构建 Node 端点载荷");
+        let script = dir.join("tunnel.js");
+        std::fs::write(&script, payload).unwrap();
+        let port = free_port();
+        let mut child = std::process::Command::new("node")
+            .arg(&script)
+            .arg(port.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动 Node 独立隧道服务");
+        assert!(
+            crate::protocol::wait_http_ready(port, 10_000),
+            "Node 独立隧道服务未就绪"
+        );
+        let proxy = ConnectProxy::start(Some(("dsw", "secret")));
+        let endpoint = format!("http://127.0.0.1:{port}/shell.js");
+
+        let wrong_settings = AppSettings {
+            proxy: Some(format!("http://dsw:wrong@127.0.0.1:{}", proxy.port)),
+            ..AppSettings::default()
+        };
+        let wrong_client = PhpCarrierClient::new(endpoint.clone(), token, &wrong_settings);
+        assert!(wrong_client.probe().is_err(), "代理鉴权失败时探测必须失败");
+
+        let settings = AppSettings {
+            proxy: Some(format!("http://dsw:secret@127.0.0.1:{}", proxy.port)),
+            ..AppSettings::default()
+        };
+        let client = PhpCarrierClient::new(endpoint, token, &settings);
+        let probe = client.probe().expect("经 CONNECT 代理探测 WebSocket 载体");
+        assert!(
+            probe.upgrade_supported,
+            "经 CONNECT 代理应能完成 WebSocket Upgrade"
+        );
+        let decision = crate::tunnel::carrier::select_carrier(&probe);
+        assert_eq!(decision.mode, CarrierMode::FullDuplex);
+        client
+            .enable_full_duplex()
+            .expect("经 CONNECT 代理建立 WebSocket 全双工会话");
+        assert!(client.is_full_duplex());
+        let health = client.health_check();
+        assert!(
+            health.healthy && health.ok,
+            "代理 WS 健康检查应通过：{health:?}"
+        );
+        assert_eq!(health.mode, "full_duplex");
+
+        let target = EchoTarget::start(b"WSPROXY:");
+        let reply = client
+            .transact(&target.addr(), b"websocket via connect proxy", 5000)
+            .expect("经 CONNECT 代理完成 WebSocket Echo 往返");
+        assert_eq!(reply, b"WSPROXY:websocket via connect proxy");
+
+        client.destroy();
+        drop(proxy);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_standalone_http_chunked_duplex_through_connect_proxy() {
+        if !tool_available("node") || !tool_available("python3") {
+            eprintln!("跳过：需要 node 与 python3");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-httpduplex-proxy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = "http-duplex-proxy-token";
+        let token_hash = crate::policy::sha256_hex(token);
+        let payload = crate::tunnel::endpoints::build_payload(TunnelRuntime::Node, &token_hash)
+            .expect("构建 Node 端点载荷");
+        let script = dir.join("tunnel.js");
+        std::fs::write(&script, payload).unwrap();
+        let port = free_port();
+        let mut child = std::process::Command::new("node")
+            .arg(&script)
+            .arg(port.to_string())
+            .env("DSW_DISABLE_WS", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("启动 Node 独立隧道服务（禁用 WS）");
+        assert!(
+            crate::protocol::wait_http_ready(port, 10_000),
+            "Node 独立隧道服务未就绪"
+        );
+        let proxy = ConnectProxy::start(None);
+        let settings = AppSettings {
+            proxy: Some(format!("http://127.0.0.1:{}", proxy.port)),
+            ..AppSettings::default()
+        };
+        let client = PhpCarrierClient::new(
+            format!("http://127.0.0.1:{port}/shell.js"),
+            token,
+            &settings,
+        );
+        let probe = client
+            .probe()
+            .expect("经 CONNECT 代理探测 HTTP 分块双向流载体");
+        assert!(!probe.upgrade_supported);
+        assert!(probe.request_streaming);
+        assert!(probe.chunked_response_flush);
+        let decision = crate::tunnel::carrier::select_carrier(&probe);
+        assert_eq!(decision.mode, CarrierMode::HalfDuplexChunked);
+        client
+            .enable_half_duplex_chunked()
+            .expect("经 CONNECT 代理建立 HTTP 分块双向流会话");
+        assert!(client.is_half_duplex_chunked());
+        let health = client.health_check();
+        assert!(
+            health.healthy && health.ok,
+            "代理 HTTP 分块流健康检查应通过：{health:?}"
+        );
+        assert_eq!(health.mode, "half_duplex_chunked");
+
+        let target = EchoTarget::start(b"HDPROXY:");
+        let reply = client
+            .transact(&target.addr(), b"http duplex via connect proxy", 5000)
+            .expect("经 CONNECT 代理完成 HTTP 分块流 Echo 往返");
+        assert_eq!(reply, b"HDPROXY:http duplex via connect proxy");
+
+        client.destroy();
+        drop(proxy);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn node_standalone_http_chunked_duplex_round_trip() {
         if !tool_available("node") {
             eprintln!("跳过：未检测到 node");

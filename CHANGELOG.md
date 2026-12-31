@@ -7,6 +7,32 @@
 
 ## [未发布]
 
+### 新增（P5 WebSocket / HTTP 分块流经上游 HTTP 代理 CONNECT，2026-12-31）
+
+- **原始连接代理支持**（`src-tauri/src/tunnel/ws.rs`、`src-tauri/src/tunnel/http_stream.rs`、
+  `src-tauri/src/tunnel/test_util.rs`）：
+  - `WsConfig` 解析 `AppSettings.proxy` 中的 `http://`（含无 scheme 简写）代理为
+    `HttpProxyConfig`（host/port/可选 Basic `Proxy-Authorization`），`socks5://`
+    等其它方案保持 `allowed=false` 回退 HTTP 载体；
+  - 新增 `connect_target` / `connect_http_proxy`：对目标 TCP 连接发送
+    `CONNECT host:port HTTP/1.1` 并校验 200 响应（握手超时/拒绝返回明确错误），
+    WS Upgrade 与 HTTP 分块双向流（`?op=duplex`）复用同一 CONNECT 隧道；
+  - WebSocket / HTTP 分块双向流仍复用既有 TLS/自定义 CA 与 `LbAffinity` 捕获逻辑。
+- **测试**：
+  - 新增 `ConnectProxy` 夹具（`test_util.rs`）：支持普通 HTTP 正向代理（reqwest
+    ping/probe_stream）与 CONNECT 隧道，可选 Basic 鉴权；
+  - 新增 `node_standalone_websocket_full_duplex_through_connect_proxy`：验证错误代理
+    密码探测失败、正确代理下 WS Upgrade 探测 → FullDuplex → 会话建立 → Echo 往返
+    与健康检查；
+  - 新增 `node_standalone_http_chunked_duplex_through_connect_proxy`：验证 WS 禁用时
+    经 CONNECT 代理探测 HTTP 分块双向流 → HalfDuplexChunked → Echo 往返与健康检查；
+  - 新增 `ws::tests::ws_config_parses_http_proxy_and_disables_for_other_schemes`；
+  - 后端 `dosword` 单测 367 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：仅支持 `http://` 代理（含 Basic 鉴权）与 TCP CONNECT；`socks5://`、
+  `https://` 代理本身等其它方案继续回退 HTTP 载体；HTTP 分块流暂不参与主动
+  Rollover 与 Mesh Relay。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 HTTP/1.1 分块双向流 HalfDuplexChunked，2026-12-31）
 
 - **HTTP 分块双向流载体**（`src-tauri/src/tunnel/http_stream.rs`、`src-tauri/src/tunnel/ws.rs`、

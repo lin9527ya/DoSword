@@ -29,23 +29,75 @@ const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const IO_READ_TIMEOUT_MS: u64 = 20;
 
+/// 上游 HTTP 代理（`CONNECT` 隧道）配置。
+#[derive(Debug, Clone)]
+pub(super) struct HttpProxyConfig {
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) authorization: Option<String>,
+}
+
 /// WebSocket 连接配置（从 `AppSettings` 提取，避免克隆整个设置）。
 #[derive(Debug, Clone)]
 pub struct WsConfig {
     pub tls_verify: bool,
     pub tls_ca_file: Option<String>,
     pub timeout: Duration,
-    /// 配置了代理时暂不走 WebSocket 直连（回退 HTTP 载体，代理由 reqwest 处理）。
+    /// 上游 HTTP 代理（仅 `http://` 代理走 CONNECT；其它代理方案回退 HTTP 载体）。
+    pub(super) proxy: Option<HttpProxyConfig>,
+    /// 是否允许 WebSocket / HTTP 分块双向流；配置了不支持的代理方案时为 false。
     pub allowed: bool,
+}
+
+fn parse_http_proxy(raw: &str) -> Option<HttpProxyConfig> {
+    let text = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let url = url::Url::parse(&text).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?.to_string();
+    let port = url.port().unwrap_or(80);
+    let username = url.username();
+    let password = url.password().unwrap_or("");
+    let authorization = if !username.is_empty() || url.password().is_some() {
+        let credentials = format!("{username}:{password}");
+        Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
+        ))
+    } else {
+        None
+    };
+    Some(HttpProxyConfig {
+        host,
+        port,
+        authorization,
+    })
 }
 
 impl WsConfig {
     pub fn from_settings(settings: &AppSettings) -> Self {
-        let proxy_configured = settings
+        let proxy_raw = settings
             .proxy
             .as_deref()
             .map(str::trim)
-            .is_some_and(|value| !value.is_empty());
+            .filter(|value| !value.is_empty());
+        let mut allowed = true;
+        let proxy = match proxy_raw {
+            None => None,
+            Some(raw) => match parse_http_proxy(raw) {
+                Some(proxy) => Some(proxy),
+                None => {
+                    // 非 http:// 代理（如 socks5://）暂不支持原始连接，回退 HTTP 载体。
+                    allowed = false;
+                    None
+                }
+            },
+        };
         Self {
             tls_verify: settings.tls_verify,
             tls_ca_file: settings
@@ -55,7 +107,8 @@ impl WsConfig {
                 .filter(|value| !value.is_empty())
                 .map(str::to_string),
             timeout: Duration::from_secs(settings.default_timeout_secs.clamp(1, 30)),
-            allowed: !proxy_configured,
+            proxy,
+            allowed,
         }
     }
 }
@@ -245,6 +298,84 @@ pub(super) fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<Tc
         }
     }
     Err(format!("WebSocket 连接 {host}:{port} 失败：{last_error}"))
+}
+
+fn connect_http_proxy(
+    proxy: &HttpProxyConfig,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    let mut stream = connect_tcp(&proxy.host, proxy.port, timeout).map_err(|error| {
+        format!(
+            "连接上游 HTTP 代理 {}:{} 失败：{error}",
+            proxy.host, proxy.port
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut request = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
+    );
+    if let Some(auth) = &proxy.authorization {
+        request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("上游代理 CONNECT 请求发送失败：{error}"))?;
+    stream
+        .flush()
+        .map_err(|error| format!("上游代理 CONNECT 请求发送失败：{error}"))?;
+    let mut response = Vec::new();
+    let mut byte = [0u8; 1];
+    while response.len() < MAX_HANDSHAKE_BYTES {
+        match stream.read(&mut byte) {
+            Ok(0) => return Err("上游代理 CONNECT 握手期间连接被关闭".to_string()),
+            Ok(_) => {
+                response.push(byte[0]);
+                if response.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err("上游代理 CONNECT 握手超时".to_string());
+            }
+            Err(error) => return Err(format!("上游代理 CONNECT 握手读取失败：{error}")),
+        }
+    }
+    if !response.ends_with(b"\r\n\r\n") {
+        return Err("上游代理 CONNECT 响应头过长或不完整".to_string());
+    }
+    let text = String::from_utf8_lossy(&response);
+    let status = text.lines().next().unwrap_or("");
+    if !status.contains(" 200") {
+        return Err(format!("上游代理 CONNECT 被拒绝：{status}"));
+    }
+    Ok(stream)
+}
+
+/// 建立到目标的 TCP 连接（直连或经上游 HTTP 代理 CONNECT 隧道）。
+pub(super) fn connect_target(
+    host: &str,
+    port: u16,
+    config: &WsConfig,
+) -> Result<TcpStream, String> {
+    match config.proxy.as_ref() {
+        Some(proxy) => connect_http_proxy(proxy, host, port, config.timeout),
+        None => connect_tcp(host, port, config.timeout),
+    }
 }
 
 fn write_ws_client_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> io::Result<()> {
@@ -520,7 +651,9 @@ fn connect_ws_stream(
     affinity: &super::lb::LbAffinity,
 ) -> Result<WsStream, String> {
     if !config.allowed {
-        return Err("配置了上游代理，WebSocket 直连不可用".to_string());
+        return Err(
+            "配置了不受支持的上游代理（仅 http:// 代理 CONNECT 支持 WebSocket）".to_string(),
+        );
     }
     let mut url = url::Url::parse(endpoint_url)
         .map_err(|error| format!("WebSocket 端点 URL 非法：{error}"))?;
@@ -549,7 +682,7 @@ fn connect_ws_stream(
         format!("{path}?{query}")
     };
     let connect_host = host.trim_start_matches('[').trim_end_matches(']');
-    let tcp = connect_tcp(connect_host, port, config.timeout)?;
+    let tcp = connect_target(connect_host, port, config)?;
     let _ = tcp.set_read_timeout(Some(config.timeout));
     let _ = tcp.set_write_timeout(Some(config.timeout));
     let mut stream = if secure {
@@ -851,6 +984,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ws_config_parses_http_proxy_and_disables_for_other_schemes() {
+        let settings = AppSettings {
+            proxy: Some("http://user:pass@127.0.0.1:7890".into()),
+            ..AppSettings::default()
+        };
+        let config = WsConfig::from_settings(&settings);
+        assert!(config.allowed);
+        let proxy = config.proxy.expect("应解析 http 代理");
+        assert_eq!(proxy.host, "127.0.0.1");
+        assert_eq!(proxy.port, 7890);
+        let expected = base64::engine::general_purpose::STANDARD.encode(b"user:pass");
+        assert_eq!(
+            proxy.authorization.as_deref(),
+            Some(format!("Basic {expected}").as_str())
+        );
+
+        let no_scheme = AppSettings {
+            proxy: Some("127.0.0.1:8080".into()),
+            ..AppSettings::default()
+        };
+        let config = WsConfig::from_settings(&no_scheme);
+        assert!(config.allowed);
+        assert_eq!(config.proxy.expect("默认 http 代理").port, 8080);
+
+        let socks = AppSettings {
+            proxy: Some("socks5://127.0.0.1:1080".into()),
+            ..AppSettings::default()
+        };
+        let config = WsConfig::from_settings(&socks);
+        assert!(!config.allowed, "SOCKS5 代理应回退 HTTP 载体");
+        assert!(config.proxy.is_none());
+    }
+
+    #[test]
     fn rfc6455_accept_vector_and_sha1() {
         assert_eq!(
             ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
@@ -921,6 +1088,7 @@ mod tests {
             tls_verify: true,
             tls_ca_file: None,
             timeout: Duration::from_secs(2),
+            proxy: None,
             allowed: true,
         };
         let error = match WsSession::connect(

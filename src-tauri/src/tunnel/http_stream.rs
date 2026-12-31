@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::frame::{Frame, read_frame};
-use super::ws::{WsConfig, WsStream, build_tls_config, connect_tcp};
+use super::ws::{WsConfig, WsStream, build_tls_config, connect_target};
 
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -107,7 +107,9 @@ fn connect_http_stream(
     affinity: &super::lb::LbAffinity,
 ) -> Result<WsStream, String> {
     if !config.allowed {
-        return Err("配置了上游代理，HTTP 分块流直连不可用".to_string());
+        return Err(
+            "配置了不受支持的上游代理（仅 http:// 代理 CONNECT 支持 HTTP 分块流）".to_string(),
+        );
     }
     let mut url = url::Url::parse(endpoint_url)
         .map_err(|error| format!("HTTP 分块流端点 URL 非法：{error}"))?;
@@ -136,7 +138,7 @@ fn connect_http_stream(
         format!("{path}?{query}")
     };
     let connect_host = host.trim_start_matches('[').trim_end_matches(']');
-    let tcp = connect_tcp(connect_host, port, config.timeout)?;
+    let tcp = connect_target(connect_host, port, config)?;
     let _ = tcp.set_read_timeout(Some(config.timeout));
     let _ = tcp.set_write_timeout(Some(config.timeout));
     let mut stream = if secure {

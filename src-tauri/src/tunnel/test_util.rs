@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use base64::Engine as _;
 use dosword_sdk::domain::AppSettings;
 use dosword_sdk::{Protocol, ProtocolError, SessionState};
 
@@ -696,6 +697,155 @@ srv.serve_forever()
 }
 
 impl Drop for RoundRobinProxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 最小上游 HTTP 代理夹具：支持普通 HTTP 正向代理（reqwest 探测）与 `CONNECT`
+/// 隧道（WebSocket / HTTP 分块双向流），可选 Basic 鉴权。
+pub(crate) struct ConnectProxy {
+    child: Child,
+    pub(crate) port: u16,
+}
+
+impl ConnectProxy {
+    pub(crate) fn start(require_auth: Option<(&str, &str)>) -> Self {
+        let port = free_port();
+        let expected = require_auth
+            .map(|(user, pass)| {
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+            })
+            .unwrap_or_default();
+        let script = r#"
+import socket, threading, sys, select, urllib.parse
+port = int(sys.argv[1])
+expected = sys.argv[2] if len(sys.argv) > 2 else ""
+def read_head(c):
+    data = b""
+    while b"\r\n\r\n" not in data and len(data) < 65536:
+        chunk = c.recv(4096)
+        if not chunk:
+            return None, b""
+        data += chunk
+    head, _, rest = data.partition(b"\r\n\r\n")
+    return head, rest
+def auth_ok(lines):
+    if not expected:
+        return True
+    for line in lines[1:]:
+        if line.lower().startswith("proxy-authorization:"):
+            val = line.split(":", 1)[1].strip()
+            if val.lower() == "basic " + expected.lower():
+                return True
+    return False
+def reject(c, code, reason, extra=""):
+    body = ("HTTP/1.1 %d %s\r\n%sContent-Length: 0\r\n\r\n" % (code, reason, extra)).encode("latin1")
+    try:
+        c.sendall(body)
+    except OSError:
+        pass
+def relay(c, up):
+    while True:
+        r, _, _ = select.select([c, up], [], [], 120)
+        if not r:
+            return
+        for x in r:
+            y = up if x is c else c
+            try:
+                d = x.recv(65536)
+            except OSError:
+                d = b""
+            if not d:
+                return
+            try:
+                y.sendall(d)
+            except OSError:
+                return
+def handle(c):
+    up = None
+    try:
+        head, rest = read_head(c)
+        if head is None:
+            return
+        lines = head.decode("latin1").split("\r\n")
+        parts = lines[0].split()
+        if len(parts) < 2:
+            return
+        method = parts[0].upper()
+        if not auth_ok(lines):
+            reject(c, 407, "Proxy Authentication Required", 'Proxy-Authenticate: Basic realm="dsw"\r\n')
+            return
+        if method == "CONNECT":
+            host, port_text = parts[1].rsplit(":", 1)
+            host = host.strip("[]")
+            up = socket.create_connection((host, int(port_text)), timeout=10)
+            c.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            if rest:
+                up.sendall(rest)
+            relay(c, up)
+            return
+        u = urllib.parse.urlsplit(parts[1])
+        if u.scheme != "http" or not u.hostname:
+            reject(c, 400, "Bad Request")
+            return
+        host = u.hostname
+        port_num = u.port or 80
+        target = (u.path or "/") + (("?" + u.query) if u.query else "")
+        up = socket.create_connection((host, port_num), timeout=10)
+        out = ["%s %s HTTP/1.1" % (method, target)]
+        skip = ("proxy-authorization", "proxy-connection", "connection", "keep-alive")
+        has_host = False
+        for line in lines[1:]:
+            if not line:
+                continue
+            name = line.split(":", 1)[0].strip().lower()
+            if name in skip:
+                continue
+            if name == "host":
+                has_host = True
+            out.append(line)
+        if not has_host:
+            out.append("Host: %s:%d" % (host, port_num))
+        out.append("Connection: close")
+        up.sendall(("\r\n".join(out) + "\r\n\r\n").encode("latin1") + rest)
+        relay(c, up)
+    except Exception:
+        pass
+    finally:
+        for sock in (c, up):
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(64)
+while True:
+    conn, _ = s.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"#;
+        let child = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(port.to_string())
+            .arg(&expected)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动 CONNECT 代理测试夹具");
+        let proxy = Self { child, port };
+        if !crate::protocol::wait_tcp_ready(port, 10_000) {
+            panic!("CONNECT 代理测试夹具未在预期时间内就绪");
+        }
+        proxy
+    }
+}
+
+impl Drop for ConnectProxy {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
