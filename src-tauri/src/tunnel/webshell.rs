@@ -850,6 +850,8 @@ pub struct CarrierHealth {
     pub metrics: CarrierMetricsSnapshot,
     /// 当前主动 Rollover 间隔（毫秒；0 表示关闭）。
     pub rollover_interval_ms: u64,
+    /// 是否启用客户端默认的一次性操作自动重绑策略。
+    pub auto_rebind: bool,
     /// LB 节点失联 / 常驻状态丢失诊断（`None` 表示正常）。
     pub instance_lost: Option<super::lb::LbInstanceLost>,
     pub error: Option<String>,
@@ -893,6 +895,9 @@ pub struct PhpCarrierClient {
     metrics: Arc<CarrierMetrics>,
     /// 主动 Connection Rollover 间隔（毫秒；0 关闭）。
     rollover_interval_ms: Arc<AtomicU64>,
+    /// 通道级默认自动重绑策略：对一次性操作（事务、C2 邮箱、域名解析）生效；
+    /// 单项调用可用 `*_with_policy(..., Some(bool))` 强制覆盖。
+    auto_rebind: Arc<AtomicBool>,
 }
 
 impl PhpCarrierClient {
@@ -914,6 +919,7 @@ impl PhpCarrierClient {
             affinity: Arc::new(super::lb::LbAffinity::new()),
             metrics: Arc::new(CarrierMetrics::default()),
             rollover_interval_ms: Arc::new(AtomicU64::new(DEFAULT_ROLLOVER_INTERVAL_MS)),
+            auto_rebind: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -961,6 +967,41 @@ impl PhpCarrierClient {
 
     pub fn mesh_relay_enabled(&self) -> bool {
         self.affinity.mesh_relay_enabled()
+    }
+
+    /// 设置通道级默认自动重绑策略（由 `tunnel_open(autoRebind=true)` 写入）。
+    /// 对事务、C2 邮箱、域名解析等一次性操作生效；显式 `*_with_policy(Some(false))`
+    /// 可在单次调用上覆盖关闭。
+    pub fn set_auto_rebind_enabled(&self, enabled: bool) {
+        self.auto_rebind.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn auto_rebind_enabled(&self) -> bool {
+        self.auto_rebind.load(Ordering::SeqCst)
+    }
+
+    /// 一次性操作统一自动重绑执行器：`auto_rebind` 为 `None` 时遵循客户端默认策略，
+    /// `Some(true)` 强制开启，`Some(false)` 强制关闭。仅当错误判定为 `INSTANCE_LOST`
+    /// 或客户端已记录失联诊断时才重绑一次并重试操作。
+    fn run_with_auto_rebind<T>(
+        &self,
+        auto_rebind: Option<bool>,
+        op: impl Fn(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match op(self) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let enabled = auto_rebind.unwrap_or_else(|| self.auto_rebind_enabled());
+                if enabled
+                    && (super::lb::is_instance_lost_error(&error) || self.instance_lost().is_some())
+                {
+                    self.rebind()?;
+                    op(self)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     /// 当前 LB 实例失联诊断（供上层/命令层查询）。
@@ -1116,6 +1157,7 @@ impl PhpCarrierClient {
             affinity: self.affinity.snapshot(),
             metrics,
             rollover_interval_ms: self.rollover_interval_ms(),
+            auto_rebind: self.auto_rebind_enabled(),
             instance_lost: self.affinity.instance_lost(),
             error: ping_result.err(),
             checked_at: chrono::Utc::now().timestamp().max(0) as u64,
@@ -1247,116 +1289,151 @@ impl PhpCarrierClient {
     /// 在目标侧（PHP 端点所在主机）解析域名，返回去重后的 IP 列表。
     /// 供本地 SOCKS5 入口做「解析后 IP 策略复检 + 固定 IP 连接」。
     pub fn resolve_host(&self, host: &str) -> Result<Vec<std::net::IpAddr>, String> {
-        self.ensure_not_instance_lost()?;
-        let response = self
-            .affinity_get("resolve", &[("host", host.to_string())])
-            .timeout(Duration::from_secs(10))
-            .send()
-            .map_err(|error| format!("目标侧域名解析请求失败：{error}"))?;
-        self.capture_response_affinity(&response)?;
-        let value = Self::read_json(response, "resolve")?;
-        let mut ips = Vec::new();
-        if let Some(items) = value.get("ips").and_then(Value::as_array) {
-            for item in items {
-                if let Some(text) = item.as_str()
-                    && let Ok(ip) = text.parse::<std::net::IpAddr>()
-                    && !ips.contains(&ip)
-                {
-                    ips.push(ip);
+        self.run_with_auto_rebind(None, |client| {
+            client.ensure_not_instance_lost()?;
+            let response = client
+                .affinity_get("resolve", &[("host", host.to_string())])
+                .timeout(Duration::from_secs(10))
+                .send()
+                .map_err(|error| format!("目标侧域名解析请求失败：{error}"))?;
+            client.capture_response_affinity(&response)?;
+            let value = Self::read_json(response, "resolve")?;
+            let mut ips = Vec::new();
+            if let Some(items) = value.get("ips").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(text) = item.as_str()
+                        && let Ok(ip) = text.parse::<std::net::IpAddr>()
+                        && !ips.contains(&ip)
+                    {
+                        ips.push(ip);
+                    }
                 }
             }
-        }
-        Ok(ips)
+            Ok(ips)
+        })
     }
 
     /// C2 邮箱：向目标侧有界环形队列投递一条不透明消息，返回单调递增消息 id。
+    /// 遵循客户端默认自动重绑策略；单次覆盖请用 `c2_mailbox_put_with_policy`。
     pub fn c2_mailbox_put(&self, payload: &[u8]) -> Result<u64, String> {
-        self.ensure_not_instance_lost()?;
-        if payload.is_empty() {
-            return Err("C2 邮箱消息不能为空".to_string());
-        }
-        if payload.len() > super::c2::MAX_C2_MESSAGE_BYTES {
-            return Err(format!(
-                "C2 邮箱单条消息过大（{} > {} 字节）",
-                payload.len(),
-                super::c2::MAX_C2_MESSAGE_BYTES
-            ));
-        }
-        let builder = self
-            .client
-            .post(self.op_url("c2_put", &[]))
-            .header(TUNNEL_TOKEN_HEADER, &self.token)
-            .header("Content-Type", "application/octet-stream")
-            .timeout(Duration::from_secs(10))
-            .body(payload.to_vec());
-        let response = self
-            .apply_affinity(builder)
-            .send()
-            .map_err(|error| format!("C2 邮箱投递失败：{error}"))?;
-        self.capture_response_affinity(&response)?;
-        let value = Self::read_json(response, "c2_put")?;
-        value
-            .get("id")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| "载体 c2_put 响应缺少 id".to_string())
+        self.c2_mailbox_put_with_policy(payload, None)
+    }
+
+    /// C2 邮箱投递（可覆盖自动重绑策略：`Some(true)` 强制重试一次，`Some(false)` 强制关闭）。
+    pub fn c2_mailbox_put_with_policy(
+        &self,
+        payload: &[u8],
+        auto_rebind: Option<bool>,
+    ) -> Result<u64, String> {
+        self.run_with_auto_rebind(auto_rebind, |client| {
+            client.ensure_not_instance_lost()?;
+            if payload.is_empty() {
+                return Err("C2 邮箱消息不能为空".to_string());
+            }
+            if payload.len() > super::c2::MAX_C2_MESSAGE_BYTES {
+                return Err(format!(
+                    "C2 邮箱单条消息过大（{} > {} 字节）",
+                    payload.len(),
+                    super::c2::MAX_C2_MESSAGE_BYTES
+                ));
+            }
+            let builder = client
+                .client
+                .post(client.op_url("c2_put", &[]))
+                .header(TUNNEL_TOKEN_HEADER, &client.token)
+                .header("Content-Type", "application/octet-stream")
+                .timeout(Duration::from_secs(10))
+                .body(payload.to_vec());
+            let response = client
+                .apply_affinity(builder)
+                .send()
+                .map_err(|error| format!("C2 邮箱投递失败：{error}"))?;
+            client.capture_response_affinity(&response)?;
+            let value = Self::read_json(response, "c2_put")?;
+            value
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "载体 c2_put 响应缺少 id".to_string())
+        })
     }
 
     /// C2 邮箱：拉取 `id > after_id` 的最多 `limit` 条消息（不自动确认；调用方推进游标）。
+    /// 遵循客户端默认自动重绑策略；单次覆盖请用 `c2_mailbox_get_with_policy`。
     pub fn c2_mailbox_get(
         &self,
         after_id: u64,
         limit: u32,
     ) -> Result<super::c2::C2MailboxBatch, String> {
-        self.ensure_not_instance_lost()?;
-        let limit = limit.clamp(1, super::c2::MAX_C2_MAILBOX_MESSAGES as u32);
-        let response = self
-            .affinity_get(
-                "c2_get",
-                &[
-                    ("after", after_id.to_string()),
-                    ("limit", limit.to_string()),
-                ],
-            )
-            .timeout(Duration::from_secs(10))
-            .send()
-            .map_err(|error| format!("C2 邮箱拉取失败：{error}"))?;
-        self.capture_response_affinity(&response)?;
-        let value = Self::read_json(response, "c2_get")?;
-        let mut messages = Vec::new();
-        let mut next_id = after_id;
-        if let Some(items) = value.get("messages").and_then(Value::as_array) {
-            for item in items {
-                let Some(id) = item.get("id").and_then(Value::as_u64) else {
-                    continue;
-                };
-                let Some(encoded) = item.get("data").and_then(Value::as_str) else {
-                    continue;
-                };
-                let data = base64::engine::general_purpose::STANDARD
-                    .decode(encoded)
-                    .map_err(|error| format!("C2 邮箱消息 Base64 解码失败：{error}"))?;
-                if data.len() > super::c2::MAX_C2_MESSAGE_BYTES {
-                    return Err("C2 邮箱返回了超限消息".to_string());
+        self.c2_mailbox_get_with_policy(after_id, limit, None)
+    }
+
+    /// C2 邮箱拉取（可覆盖自动重绑策略）。
+    pub fn c2_mailbox_get_with_policy(
+        &self,
+        after_id: u64,
+        limit: u32,
+        auto_rebind: Option<bool>,
+    ) -> Result<super::c2::C2MailboxBatch, String> {
+        self.run_with_auto_rebind(auto_rebind, |client| {
+            client.ensure_not_instance_lost()?;
+            let limit = limit.clamp(1, super::c2::MAX_C2_MAILBOX_MESSAGES as u32);
+            let response = client
+                .affinity_get(
+                    "c2_get",
+                    &[
+                        ("after", after_id.to_string()),
+                        ("limit", limit.to_string()),
+                    ],
+                )
+                .timeout(Duration::from_secs(10))
+                .send()
+                .map_err(|error| format!("C2 邮箱拉取失败：{error}"))?;
+            client.capture_response_affinity(&response)?;
+            let value = Self::read_json(response, "c2_get")?;
+            let mut messages = Vec::new();
+            let mut next_id = after_id;
+            if let Some(items) = value.get("messages").and_then(Value::as_array) {
+                for item in items {
+                    let Some(id) = item.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let Some(encoded) = item.get("data").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let data = base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .map_err(|error| format!("C2 邮箱消息 Base64 解码失败：{error}"))?;
+                    if data.len() > super::c2::MAX_C2_MESSAGE_BYTES {
+                        return Err("C2 邮箱返回了超限消息".to_string());
+                    }
+                    next_id = next_id.max(id);
+                    messages.push(super::c2::C2MailboxMessage { id, data });
                 }
-                next_id = next_id.max(id);
-                messages.push(super::c2::C2MailboxMessage { id, data });
             }
-        }
-        messages.sort_by_key(|message| message.id);
-        Ok(super::c2::C2MailboxBatch { messages, next_id })
+            messages.sort_by_key(|message| message.id);
+            Ok(super::c2::C2MailboxBatch { messages, next_id })
+        })
     }
 
     /// C2 邮箱：清空消息（保留单调递增 id 计数）。
+    /// 遵循客户端默认自动重绑策略；单次覆盖请用 `c2_mailbox_clear_with_policy`。
     pub fn c2_mailbox_clear(&self) -> Result<(), String> {
-        self.ensure_not_instance_lost()?;
-        let response = self
-            .affinity_get("c2_clear", &[])
-            .timeout(Duration::from_secs(10))
-            .send()
-            .map_err(|error| format!("C2 邮箱清空失败：{error}"))?;
-        self.capture_response_affinity(&response)?;
-        let _ = Self::read_json(response, "c2_clear")?;
-        Ok(())
+        self.c2_mailbox_clear_with_policy(None)
+    }
+
+    /// C2 邮箱清空（可覆盖自动重绑策略）。
+    pub fn c2_mailbox_clear_with_policy(&self, auto_rebind: Option<bool>) -> Result<(), String> {
+        self.run_with_auto_rebind(auto_rebind, |client| {
+            client.ensure_not_instance_lost()?;
+            let response = client
+                .affinity_get("c2_clear", &[])
+                .timeout(Duration::from_secs(10))
+                .send()
+                .map_err(|error| format!("C2 邮箱清空失败：{error}"))?;
+            client.capture_response_affinity(&response)?;
+            let _ = Self::read_json(response, "c2_clear")?;
+            Ok(())
+        })
     }
 
     /// 探测下行能否边写边 flush：端点间隔 150ms 输出两行标记，按客户端观察到的
@@ -1729,35 +1806,42 @@ impl PhpCarrierClient {
         }
     }
 
-    /// 单次请求-响应事务的自动重绑版本：若事务因 `INSTANCE_LOST` 失败（或客户端已记录
-    /// 实例失联诊断），调用一次 `rebind()` 后重试事务。该操作可能对非幂等目标重复投递
-    /// 输入，仅应在调用方显式 opt-in 时使用。
+    /// 单次请求-响应事务的自动重绑版本：强制开启一次自动重绑（即使通道默认策略关闭）。
+    /// 该操作可能对非幂等目标重复投递输入，仅应在调用方显式 opt-in 时使用。
     pub fn transact_with_auto_rebind(
         &self,
         target: &str,
         input: &[u8],
         max_ms: u64,
     ) -> Result<Vec<u8>, String> {
-        match self.transact(target, input, max_ms) {
-            Ok(reply) => Ok(reply),
-            Err(error) => {
-                if super::lb::is_instance_lost_error(&error) || self.instance_lost().is_some() {
-                    self.rebind()?;
-                    self.transact(target, input, max_ms)
-                } else {
-                    Err(error)
-                }
-            }
-        }
+        self.transact_with_auto_rebind_mode(target, input, max_ms, Some(true))
     }
 
-    /// 在已建立的载体上完成一次请求-响应交换：
+    /// 单次事务（可覆盖自动重绑策略）：`None` 遵循通道默认策略，`Some(true)` 强制开启，
+    /// `Some(false)` 强制关闭。
+    pub fn transact_with_auto_rebind_mode(
+        &self,
+        target: &str,
+        input: &[u8],
+        max_ms: u64,
+        auto_rebind: Option<bool>,
+    ) -> Result<Vec<u8>, String> {
+        self.run_with_auto_rebind(auto_rebind, |client| {
+            client.transact_once(target, input, max_ms)
+        })
+    }
+
+    /// 在已建立的载体上完成一次请求-响应交换（遵循通道级默认自动重绑策略）：
     /// `OPEN(host:port)` → `OPEN_OK` → 发送 `input` + `HALF_CLOSE` → 读取目标响应直到
     /// 目标 `HALF_CLOSE` / 连接关闭。返回目标写回的全部字节。
     ///
     /// 这一路径把真实 `MuxEngine`（客户端）接到 PHP 端多路复用器上，可作为后续
     /// 本地 SOCKS5 入口的单流转发内核。
     pub fn transact(&self, target: &str, input: &[u8], max_ms: u64) -> Result<Vec<u8>, String> {
+        self.transact_with_auto_rebind_mode(target, input, max_ms, None)
+    }
+
+    fn transact_once(&self, target: &str, input: &[u8], max_ms: u64) -> Result<Vec<u8>, String> {
         let max_ms = max_ms.clamp(300, MAX_PULL_WINDOW_MS);
         let mut engine = MuxEngine::new(
             super::wire_id(&self.token),
@@ -2985,6 +3069,89 @@ while True:
             Some("pod-2")
         );
         deployed.client.destroy();
+        drop(proxy);
+        drop(php);
+    }
+
+    #[test]
+    fn client_auto_rebind_policy_recovers_c2_mailbox_and_allows_override() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-mailbox-rebind-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let php = PhpServer::start(dir.clone());
+        let proxy = DriftProxy::start(php.port);
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", proxy.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("经漂移反代部署 PHP 载体");
+        assert!(deployed.persistent);
+        let client = &deployed.client;
+        assert!(!client.auto_rebind_enabled());
+        proxy.switch_to_b();
+        let _ = client.ping().expect_err("节点切换应触发 INSTANCE_LOST");
+        client.destroy();
+        assert!(client.instance_lost().is_some());
+        client.set_auto_rebind_enabled(true);
+        let health = client.health_check();
+        assert!(
+            health.auto_rebind,
+            "健康检查应反映默认自动重绑策略：{health:?}"
+        );
+
+        let error = client
+            .c2_mailbox_put_with_policy(b"override-off", Some(false))
+            .expect_err("显式关闭自动重绑应返回 INSTANCE_LOST");
+        assert!(error.contains("INSTANCE_LOST"), "{error}");
+        assert_eq!(
+            client.carrier_metrics().rebinds,
+            0,
+            "显式关闭时不得触发重绑"
+        );
+
+        let id = client
+            .c2_mailbox_put(b"policy-mailbox")
+            .expect("通道默认自动重绑策略应重绑并投递成功");
+        assert!(id >= 1);
+        let health = client.health_check();
+        assert!(health.healthy && health.ok, "{health:?}");
+        assert!(health.instance_lost.is_none());
+        assert!(health.metrics.rebinds >= 1);
+        assert_eq!(
+            health
+                .affinity
+                .route_headers
+                .get("x-lb-route")
+                .map(String::as_str),
+            Some("pod-2")
+        );
+        let batch = client.c2_mailbox_get(0, 10).expect("拉取邮箱");
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].data, b"policy-mailbox");
+        assert_eq!(batch.next_id, id);
+        client.c2_mailbox_clear().expect("清空邮箱");
+        assert!(
+            client
+                .c2_mailbox_get(0, 10)
+                .expect("清空后拉取")
+                .messages
+                .is_empty()
+        );
+        client.destroy();
         drop(proxy);
         drop(php);
     }

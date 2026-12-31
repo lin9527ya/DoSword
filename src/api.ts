@@ -215,6 +215,7 @@ export type TunnelOpenRequest = {
   remoteDir?: string | null;
   carrierRolloverMs?: number | null;
   meshRelay?: boolean | null;
+  autoRebind?: boolean | null;
 };
 
 export type TunnelSocksAuthLock = {
@@ -284,6 +285,7 @@ export type CarrierHealth = {
     lastLatencyMs: number;
   };
   rolloverIntervalMs: number;
+  autoRebind: boolean;
   instanceLost: {
     marker: string;
     previous: string;
@@ -784,23 +786,33 @@ export const api = {
     }),
   tunnelC2RelayStop: (id: string) => invoke<void>("tunnel_c2_relay_stop", { id }),
   tunnelC2RelayList: () => invoke<C2RelayInfo[]>("tunnel_c2_relay_list"),
-  tunnelC2MailboxPut: (tunnelId: string, payloadB64: string) =>
+  tunnelC2MailboxPut: (
+    tunnelId: string,
+    payloadB64: string,
+    autoRebind?: boolean | null,
+  ) =>
     invoke<{ tunnelId: string; id: number; bytes: number }>("tunnel_c2_mailbox_put", {
       tunnelId,
       payloadB64,
+      autoRebind: autoRebind ?? null,
     }),
   tunnelC2MailboxGet: (
     tunnelId: string,
     afterId?: number | null,
     limit?: number | null,
+    autoRebind?: boolean | null,
   ) =>
     invoke<C2MailboxBatch>("tunnel_c2_mailbox_get", {
       tunnelId,
       afterId: afterId ?? null,
       limit: limit ?? null,
+      autoRebind: autoRebind ?? null,
     }),
-  tunnelC2MailboxClear: (tunnelId: string) =>
-    invoke<{ tunnelId: string; ok: boolean }>("tunnel_c2_mailbox_clear", { tunnelId }),
+  tunnelC2MailboxClear: (tunnelId: string, autoRebind?: boolean | null) =>
+    invoke<{ tunnelId: string; ok: boolean }>("tunnel_c2_mailbox_clear", {
+      tunnelId,
+      autoRebind: autoRebind ?? null,
+    }),
 
   // --- P7 目标知识图谱 ---
   kgQuery: (query: KgQuery) => invoke<KgGraph>("kg_query", { query }),

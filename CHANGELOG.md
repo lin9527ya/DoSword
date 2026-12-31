@@ -7,6 +7,35 @@
 
 ## [未发布]
 
+### 新增（P5 统一一次性操作自动重绑策略，2026-12-31）
+
+- **通道级默认自动重绑 + 单次覆盖**（`src-tauri/src/tunnel/webshell.rs`、`src-tauri/src/tunnel/mod.rs`、
+  `src-tauri/src/commands.rs`、`src/api.ts`）：
+  - `PhpCarrierClient` 新增 `auto_rebind` 开关与 `run_with_auto_rebind` 统一执行器：
+    单次事务、C2 邮箱投递/拉取/清空、`resolve_host` 在 `INSTANCE_LOST` 时按策略
+    重绑一次并重试；
+  - `TunnelOpenRequest` 新增 `auto_rebind: Option<bool>`（TS `autoRebind`，默认 false），
+    `open_tunnel_with_carrier_sync` 部署后写入客户端默认策略；`CarrierHealth`/TS 新增
+    `auto_rebind`/`autoRebind` 可观测字段；
+  - 单次覆盖：`tunnel_c2_mailbox_put/get/clear` 新增可选 `auto_rebind`（`None` 跟随
+    通道默认、`true` 强制开启、`false` 强制关闭，TS `autoRebind` 已接线）；
+    `tunnel::forward_once_with_policy` 与 `tunnel_forward_once` 的 `autoRebind` 改为
+    `Option<bool>` 语义（`Some(false)` 可关闭通道默认），`tunnel_forward_once` 保持
+    兼容并且 `transact_with_auto_rebind` 仍强制开启；
+  - 策略网关参数与审计补充 `auto_rebind` / `autoRebind`；`pull_loop` 驱动的
+    SOCKS5 / C2 中继继续使用各自 `autoRebind` 选项（旧逻辑流不跨实例恢复）。
+- **测试**：
+  - 新增 `tunnel::webshell::tests::client_auto_rebind_policy_recovers_c2_mailbox_and_allows_override`：
+    DriftProxy 切节点并销毁旧 daemon 触发 `INSTANCE_LOST`；单次 `Some(false)` 覆盖强制
+    关闭自动重绑并返回 `INSTANCE_LOST`（`rebinds=0`）；通道默认策略开启后
+    `c2_mailbox_put` 自动重绑到 pod-2 并投递成功，`get/clear` 正常，健康检查
+    `autoRebind=true/healthy=true/instanceLost=None/rebinds>=1`；
+  - 后端 `dosword` 单测 363 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：自动重绑会重试整个一次性操作，对非幂等操作可能重复投递；仅对
+  `INSTANCE_LOST` 或已记录失联诊断触发一次，不无限重试；旧逻辑流仍不可跨实例恢复；
+  `ping` / `probe` / `push_frames` / `pull_stream` 不隐式重绑。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 WSS 严格 TLS 校验与自定义 CA 信任，2026-12-31）
 
 - **自定义 CA 信任链**（`crates/dosword-sdk/src/domain.rs`、`src-tauri/src/protocol/transport.rs`、

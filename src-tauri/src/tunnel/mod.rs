@@ -117,6 +117,11 @@ pub struct TunnelOpenRequest {
     /// 开启需策略网关 `tunnel.mesh_relay` 放行，且目标侧仍需 Mesh 配置）。
     #[serde(default)]
     pub mesh_relay: Option<bool>,
+    /// 通道级默认自动重绑策略（默认 false）：开启后本隧道的一次性操作（单次转发、
+    /// C2 邮箱、目标侧域名解析）在 `INSTANCE_LOST` 时自动重绑一次并重试；单次调用
+    /// 的 `autoRebind` 参数可显式覆盖。
+    #[serde(default)]
+    pub auto_rebind: Option<bool>,
 }
 
 /// 令牌桶带宽限速（每次 `try_take` 传入当前时刻，便于测试确定性）。
@@ -501,6 +506,26 @@ pub fn forward_once_with_options(
     max_ms: u64,
     auto_rebind: bool,
 ) -> Result<Vec<u8>, String> {
+    forward_once_with_policy(
+        state,
+        tunnel_id,
+        target,
+        input,
+        max_ms,
+        if auto_rebind { Some(true) } else { None },
+    )
+}
+
+/// 单次转发（可覆盖通道级自动重绑策略）：`auto_rebind` 为 `None` 遵循隧道打开时的
+/// 默认策略，`Some(true)` 强制重绑重试一次，`Some(false)` 强制关闭。
+pub fn forward_once_with_policy(
+    state: &AppState,
+    tunnel_id: &str,
+    target: &str,
+    input: &[u8],
+    max_ms: u64,
+    auto_rebind: Option<bool>,
+) -> Result<Vec<u8>, String> {
     if state
         .tunnel_socks
         .lock()
@@ -538,11 +563,7 @@ pub fn forward_once_with_options(
     )
     .target(&host);
     policy::run(state, gate, || {
-        if auto_rebind {
-            client.transact_with_auto_rebind(target, input, max_ms)
-        } else {
-            client.transact(target, input, max_ms)
-        }
+        client.transact_with_auto_rebind_mode(target, input, max_ms, auto_rebind)
     })
 }
 
@@ -625,6 +646,7 @@ pub fn open_tunnel(state: &AppState, request: &TunnelOpenRequest) -> Result<Tunn
             "ttlSecs": limits.ttl_secs,
             "maxStreams": limits.max_streams,
             "maxBandwidthBytesPerSec": limits.max_bandwidth_bytes_per_sec,
+            "autoRebind": request.auto_rebind.unwrap_or(false),
         }),
     )
     .target(&host);
@@ -682,6 +704,7 @@ mod tests {
                 remote_dir: None,
                 carrier_rollover_ms: None,
                 mesh_relay: None,
+                auto_rebind: None,
             },
         )
         .err()
@@ -702,6 +725,7 @@ mod tests {
             remote_dir: None,
             carrier_rollover_ms: None,
             mesh_relay: None,
+            auto_rebind: None,
         };
         let mut session = open_tunnel(&state, &request).expect("打开隧道");
         assert_eq!(session.limits.ttl_secs, 60);
@@ -810,6 +834,7 @@ mod tests {
                 remote_dir: None,
                 carrier_rollover_ms: None,
                 mesh_relay: None,
+                auto_rebind: None,
             },
         )
         .unwrap();
@@ -894,6 +919,7 @@ mod tests {
             remote_dir: None,
             carrier_rollover_ms: None,
             mesh_relay: None,
+            auto_rebind: None,
         };
         let opened = registry_open(&state, &request).expect("登记隧道");
         let listed = registry_list(&state).unwrap();

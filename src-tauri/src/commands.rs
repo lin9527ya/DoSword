@@ -4508,6 +4508,9 @@ fn open_tunnel_with_carrier_sync(
                     carrier
                         .client
                         .set_mesh_relay_enabled(request.mesh_relay.unwrap_or(false));
+                    carrier
+                        .client
+                        .set_auto_rebind_enabled(request.auto_rebind.unwrap_or(false));
                     Some(carrier)
                 }
                 Err(error) => {
@@ -5092,6 +5095,7 @@ pub async fn tunnel_c2_relay_list(app: AppHandle) -> Result<Vec<serde_json::Valu
 pub async fn tunnel_c2_mailbox_put(
     tunnel_id: String,
     payload_b64: String,
+    auto_rebind: Option<bool>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let input = base64::engine::general_purpose::STANDARD
@@ -5105,12 +5109,13 @@ pub async fn tunnel_c2_mailbox_put(
             serde_json::json!({
                 "tunnel_id": tunnel_id,
                 "bytes": size,
+                "auto_rebind": auto_rebind,
             }),
         );
         policy::run(state, gate, || {
             let client = crate::tunnel::carrier_client(state, &tunnel_id)?
                 .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
-            let id = client.c2_mailbox_put(&input)?;
+            let id = client.c2_mailbox_put_with_policy(&input, auto_rebind)?;
             Ok(serde_json::json!({
                 "tunnelId": tunnel_id,
                 "id": id,
@@ -5127,6 +5132,7 @@ pub async fn tunnel_c2_mailbox_get(
     tunnel_id: String,
     after_id: Option<u64>,
     limit: Option<u32>,
+    auto_rebind: Option<bool>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     let after = after_id.unwrap_or(0);
@@ -5138,14 +5144,16 @@ pub async fn tunnel_c2_mailbox_get(
                 "tunnel_id": tunnel_id,
                 "after_id": after,
                 "limit": limit,
+                "auto_rebind": auto_rebind,
             }),
         );
         policy::run(state, gate, || {
             let client = crate::tunnel::carrier_client(state, &tunnel_id)?
                 .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
-            let batch = client.c2_mailbox_get(
+            let batch = client.c2_mailbox_get_with_policy(
                 after,
                 limit.unwrap_or(crate::tunnel::c2::DEFAULT_C2_POLL_LIMIT),
+                auto_rebind,
             )?;
             let messages: Vec<serde_json::Value> = batch
                 .messages
@@ -5171,18 +5179,19 @@ pub async fn tunnel_c2_mailbox_get(
 #[tauri::command]
 pub async fn tunnel_c2_mailbox_clear(
     tunnel_id: String,
+    auto_rebind: Option<bool>,
     app: AppHandle,
 ) -> Result<serde_json::Value, String> {
     blocking(app, move |state| {
         let gate = policy::GateRequest::new(
             "tunnel.c2_mailbox_clear",
             policy::Caller::Human,
-            serde_json::json!({ "tunnel_id": tunnel_id }),
+            serde_json::json!({ "tunnel_id": tunnel_id, "auto_rebind": auto_rebind }),
         );
         policy::run(state, gate, || {
             let client = crate::tunnel::carrier_client(state, &tunnel_id)?
                 .ok_or_else(|| format!("隧道 {tunnel_id} 未部署 WebShell 载体"))?;
-            client.c2_mailbox_clear()?;
+            client.c2_mailbox_clear_with_policy(auto_rebind)?;
             Ok(serde_json::json!({
                 "tunnelId": tunnel_id,
                 "ok": true,
@@ -5207,13 +5216,13 @@ pub async fn tunnel_forward_once(
         .decode(payload_b64.trim())
         .map_err(|error| format!("请求载荷 Base64 解码失败：{error}"))?;
     blocking(app, move |state| {
-        let output = crate::tunnel::forward_once_with_options(
+        let output = crate::tunnel::forward_once_with_policy(
             state,
             &tunnel_id,
             &target,
             &input,
             max_ms.unwrap_or(crate::tunnel::webshell::DEFAULT_PULL_WINDOW_MS),
-            auto_rebind.unwrap_or(false),
+            auto_rebind,
         )?;
         Ok(base64::engine::general_purpose::STANDARD.encode(output))
     })
