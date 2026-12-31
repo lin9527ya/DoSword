@@ -1243,7 +1243,7 @@ void DswProcess() {
 </script><% DswProcess(); %>"###;
 
 const PYTHON_TUNNEL_TEMPLATE: &str = r###"#!/usr/bin/env python3
-import sys, os, json, time, socket, select, struct, hashlib, hmac, tempfile, ipaddress, fcntl, base64
+import sys, os, json, time, socket, select, struct, hashlib, hmac, tempfile, ipaddress, fcntl, base64, subprocess
 from urllib.parse import parse_qs
 
 HASH = "__TOKEN_HASH__"
@@ -1254,6 +1254,10 @@ STOP = QUEUE + ".stop"
 MBOX = QUEUE + ".mailbox"
 MBOX_TMP = MBOX + ".tmp"
 MBOX_LOCK = MBOX + ".lock"
+DAEMON = QUEUE + ".daemon"
+DAEMON_TMP = DAEMON + ".tmp"
+DAEMON_LOCK = DAEMON + ".lock"
+DAEMON_STOP = QUEUE + ".daemon.stop"
 MBOX_MAX_MESSAGES = 64
 MBOX_MAX_BYTES = 1048576
 MBOX_MAX_MESSAGE = 262144
@@ -1443,7 +1447,522 @@ def read_body():
         return b""
     return sys.stdin.buffer.read(length)
 
+def daemon_info():
+    try:
+        with open(DAEMON, "r", encoding="utf-8") as f:
+            info = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    try:
+        port = int(info.get("port", 0))
+        token = str(info.get("token", ""))
+    except Exception:
+        return None
+    if port <= 0 or port > 65535 or not token:
+        return None
+    return {"port": port, "token": token, "pid": info.get("pid")}
+
+def daemon_probe(info):
+    sock = None
+    try:
+        sock = socket.create_connection(("127.0.0.1", int(info["port"])), timeout=0.3)
+        sock.settimeout(1.0)
+        sock.sendall(("PING " + info["token"] + "\n").encode("utf-8"))
+        line = b""
+        while len(line) < 128 and not line.endswith(b"\n"):
+            chunk = sock.recv(1)
+            if not chunk:
+                break
+            line += chunk
+        return line.strip() == b"PONG"
+    except Exception:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+def daemon_ensure():
+    lock_file = None
+    try:
+        lock_file = open(DAEMON_LOCK, "a+b")
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        info = daemon_info()
+        if info is not None and daemon_probe(info):
+            return {"ok": True, "persistent": True, "fresh": False}
+        try:
+            os.unlink(DAEMON)
+        except OSError:
+            pass
+        try:
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "daemon", QUEUE],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception:
+            return {"ok": False, "error": "daemon spawn failed"}
+        for _ in range(60):
+            time.sleep(0.05)
+            info = daemon_info()
+            if info is not None and daemon_probe(info):
+                return {"ok": True, "persistent": True, "fresh": True}
+        return {"ok": False, "error": "daemon start timeout"}
+    except OSError:
+        return {"ok": False, "error": "lock failed"}
+    finally:
+        if lock_file is not None:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_file.close()
+            except OSError:
+                pass
+
+def do_pull_daemon(info, cursor, max_ms):
+    dsock = None
+    try:
+        dsock = socket.create_connection(("127.0.0.1", int(info["port"])), timeout=2.0)
+        dsock.settimeout(2.0)
+        dsock.sendall(("PULL " + info["token"] + " " + str(cursor) + "\n").encode("utf-8"))
+        line = b""
+        while len(line) < 128 and not line.endswith(b"\n"):
+            chunk = dsock.recv(1)
+            if not chunk:
+                break
+            line += chunk
+        reply = line.strip()
+        if reply in (b"ERR_STALE", b"ERR_AHEAD"):
+            headers("text/plain", "409 Conflict")
+            sys.stdout.buffer.write(b"DAEMON_CURSOR_ERR")
+            sys.stdout.buffer.flush()
+            return
+        if reply != b"OK":
+            headers("text/plain", "503 Service Unavailable")
+            sys.stdout.buffer.write(b"DAEMON_UNAVAILABLE")
+            sys.stdout.buffer.flush()
+            return
+    except OSError:
+        if dsock is not None:
+            try:
+                dsock.close()
+            except OSError:
+                pass
+        headers("text/plain", "503 Service Unavailable")
+        sys.stdout.buffer.write(b"DAEMON_UNAVAILABLE")
+        sys.stdout.buffer.flush()
+        return
+    try:
+        headers("application/octet-stream")
+        dsock.setblocking(False)
+        deadline = time.monotonic() + max_ms / 1000.0
+        out = sys.stdout.buffer
+        while time.monotonic() < deadline:
+            if os.path.exists(STOP):
+                break
+            try:
+                readable, _, _ = select.select([dsock], [], [], 0.05)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                continue
+            try:
+                chunk = dsock.recv(65536)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            try:
+                out.write(chunk)
+                out.flush()
+            except (BrokenPipeError, OSError):
+                break
+    finally:
+        try:
+            dsock.close()
+        except OSError:
+            pass
+
 def do_pull(params):
+    try:
+        os.unlink(STOP)
+    except OSError:
+        pass
+    try:
+        max_ms = int(params.get("max_ms", ["15000"])[0])
+    except ValueError:
+        max_ms = 15000
+    max_ms = max(200, min(30000, max_ms))
+    try:
+        cursor = int(params.get("cursor", ["0"])[0])
+    except ValueError:
+        cursor = 0
+    cursor = max(0, cursor)
+    info = daemon_info()
+    if info is not None:
+        do_pull_daemon(info, cursor, max_ms)
+        return
+    do_pull_stateless(params)
+
+def daemon_main(base):
+    server = None
+    pending = {}
+    streams = {}
+    puller = None
+    pull_need_ok = False
+    pull_ok_sent = 0
+    pull_sent = 0
+    outbox = bytearray()
+    out_base = 0
+    inbuf = b""
+    try:
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(8)
+        server.setblocking(False)
+        port = server.getsockname()[1]
+        token = os.urandom(16).hex()
+        with open(DAEMON_TMP, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "port": port, "token": token, "started": int(time.time())}, f, separators=(",", ":"))
+        os.chmod(DAEMON_TMP, 0o600)
+        os.replace(DAEMON_TMP, DAEMON)
+        last_activity = time.monotonic()
+
+        def emit(tid, typ, sid, seq, payload=b""):
+            outbox.extend(enc(tid, typ, sid, seq, payload))
+
+        def close_puller():
+            nonlocal puller, pull_need_ok, pull_ok_sent, pull_sent
+            if puller is not None:
+                try:
+                    puller.close()
+                except OSError:
+                    pass
+            puller = None
+            pull_need_ok = False
+            pull_ok_sent = 0
+            pull_sent = 0
+
+        while True:
+            if os.path.exists(DAEMON_STOP):
+                break
+            now = time.monotonic()
+            if now - last_activity > 300 and puller is None and not streams:
+                break
+            try:
+                while True:
+                    conn, _ = server.accept()
+                    conn.setblocking(False)
+                    pending[conn] = bytearray()
+                    last_activity = now
+            except (BlockingIOError, InterruptedError):
+                pass
+            except OSError:
+                pass
+            for conn in list(pending.keys()):
+                try:
+                    chunk = conn.recv(1024)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    pending.pop(conn, None)
+                    continue
+                pending[conn].extend(chunk)
+                buf = pending[conn]
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    if len(buf) > 256:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        pending.pop(conn, None)
+                    continue
+                line = bytes(buf[:nl]).decode("utf-8", "replace").strip()
+                parts = line.split(" ")
+                last_activity = now
+                if len(parts) >= 2 and parts[0] == "PING":
+                    if hmac.compare_digest(token, parts[1]):
+                        try:
+                            conn.sendall(b"PONG\n")
+                        except OSError:
+                            pass
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    pending.pop(conn, None)
+                    continue
+                if len(parts) >= 3 and parts[0] == "PULL" and parts[2].isdigit():
+                    if not hmac.compare_digest(token, parts[1]):
+                        try:
+                            conn.sendall(b"ERR_AUTH\n")
+                        except OSError:
+                            pass
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        pending.pop(conn, None)
+                        continue
+                    cursor = int(parts[2])
+                    end = out_base + len(outbox)
+                    if cursor < out_base or cursor > end:
+                        try:
+                            conn.sendall(b"ERR_STALE\n" if cursor < out_base else b"ERR_AHEAD\n")
+                        except OSError:
+                            pass
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        pending.pop(conn, None)
+                        continue
+                    cut = cursor - out_base
+                    if cut > 0:
+                        del outbox[:cut]
+                        out_base = cursor
+                    close_puller()
+                    puller = conn
+                    pending.pop(conn, None)
+                    conn.setblocking(False)
+                    pull_need_ok = True
+                    pull_ok_sent = 0
+                    pull_sent = 0
+                    continue
+                try:
+                    conn.sendall(b"ERR_BAD\n")
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                pending.pop(conn, None)
+            try:
+                data = q_take()
+            except Exception:
+                data = b""
+            if data:
+                last_activity = now
+                if inbuf:
+                    data = inbuf + data
+                    inbuf = b""
+                off = 0
+                total = len(data)
+                while total - off >= 24:
+                    if data[off] != 1:
+                        off = total
+                        break
+                    typ = data[off + 1]
+                    tid = data[off + 4:off + 12]
+                    sid, seq, plen = struct.unpack(">III", data[off + 12:off + 24])
+                    if plen > 65536 or off + 24 + plen > total:
+                        break
+                    payload = data[off + 24:off + 24 + plen]
+                    off += 24 + plen
+                    if typ == 7:
+                        emit(tid, 7, 0, 0)
+                        continue
+                    if typ == 1:
+                        if sid in streams or plen < 4:
+                            emit(tid, 6, sid, 0)
+                            continue
+                        pw = struct.unpack(">I", payload[:4])[0]
+                        target = payload[4:].decode("utf-8", "replace").strip()
+                        if not target or any(c.isspace() or ord(c) < 32 for c in target):
+                            emit(tid, 6, sid, 0)
+                            continue
+                        try:
+                            if target.startswith("["):
+                                end = target.index("]")
+                                host = target[1:end]
+                                port = int(target[end + 2:])
+                            else:
+                                host, port_text = target.rsplit(":", 1)
+                                port = int(port_text)
+                            if not host or port <= 0 or port > 65535:
+                                raise ValueError()
+                            sock = socket.create_connection((host, port), timeout=5.0)
+                            sock.setblocking(False)
+                        except (OSError, ValueError):
+                            emit(tid, 6, sid, 0)
+                            continue
+                        streams[sid] = {
+                            "sock": sock, "tid": tid, "seq": 0, "send_window": pw,
+                            "recv_window": INIT_WIN, "acked": 0, "out": bytearray(),
+                            "client_fin": False, "target_fin": False, "shut": False,
+                        }
+                        emit(tid, 2, sid, 0, struct.pack(">I", INIT_WIN))
+                        continue
+                    st = streams.get(sid)
+                    if st is None:
+                        continue
+                    if typ == 3:
+                        st["recv_window"] -= plen
+                        st["out"].extend(payload)
+                    elif typ == 4 and plen == 4:
+                        st["send_window"] += struct.unpack(">I", payload)[0]
+                    elif typ == 5:
+                        st["client_fin"] = True
+                    elif typ == 6:
+                        try:
+                            st["sock"].close()
+                        except OSError:
+                            pass
+                        del streams[sid]
+                if off < total:
+                    inbuf = data[off:]
+                else:
+                    inbuf = b""
+            read_list = []
+            for sid in list(streams.keys()):
+                st = streams.get(sid)
+                if st is None:
+                    continue
+                if st["out"]:
+                    try:
+                        sent = st["sock"].send(st["out"])
+                        if sent > 0:
+                            last_activity = now
+                            del st["out"][:sent]
+                            st["acked"] += sent
+                            if st["acked"] >= INIT_WIN // 2:
+                                delta = st["acked"]
+                                st["acked"] = 0
+                                st["recv_window"] += delta
+                                emit(st["tid"], 4, sid, 0, struct.pack(">I", delta))
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        emit(st["tid"], 6, sid, 0)
+                        try:
+                            st["sock"].close()
+                        except OSError:
+                            pass
+                        del streams[sid]
+                        continue
+                if st["client_fin"] and not st["out"] and not st["shut"]:
+                    try:
+                        st["sock"].shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    st["shut"] = True
+                if not st["target_fin"] and st["send_window"] > 0:
+                    read_list.append(sid)
+            if read_list:
+                socks = [streams[sid]["sock"] for sid in read_list]
+                try:
+                    readable, _, _ = select.select(socks, [], [], 0.01)
+                except (OSError, ValueError):
+                    readable = []
+                for sid in read_list:
+                    if sid not in streams:
+                        continue
+                    st = streams[sid]
+                    if st["sock"] not in readable:
+                        continue
+                    try:
+                        want = int(min(MAX_FRAME, st["send_window"]))
+                        chunk = st["sock"].recv(want)
+                    except (BlockingIOError, InterruptedError):
+                        continue
+                    except OSError:
+                        emit(st["tid"], 6, sid, 0)
+                        try:
+                            st["sock"].close()
+                        except OSError:
+                            pass
+                        del streams[sid]
+                        continue
+                    if chunk == b"":
+                        emit(st["tid"], 5, sid, st["seq"])
+                        st["seq"] += 1
+                        st["target_fin"] = True
+                    elif chunk:
+                        last_activity = now
+                        st["send_window"] -= len(chunk)
+                        emit(st["tid"], 3, sid, st["seq"], chunk)
+                        st["seq"] += 1
+            else:
+                time.sleep(0.01)
+            for sid in [k for k, v in streams.items() if v["target_fin"] and v["client_fin"] and not v["out"]]:
+                try:
+                    streams[sid]["sock"].close()
+                except OSError:
+                    pass
+                del streams[sid]
+            if puller is not None:
+                try:
+                    readable, _, _ = select.select([puller], [], [], 0)
+                    if readable:
+                        probe = puller.recv(1024)
+                        if probe == b"":
+                            close_puller()
+                except (BlockingIOError, InterruptedError, ValueError):
+                    pass
+                except OSError:
+                    close_puller()
+                if puller is not None:
+                    try:
+                        if pull_need_ok:
+                            sent = puller.send(b"OK\n"[pull_ok_sent:])
+                            if sent > 0:
+                                pull_ok_sent += sent
+                                if pull_ok_sent >= 3:
+                                    pull_need_ok = False
+                                    pull_ok_sent = 0
+                        if not pull_need_ok and pull_sent < len(outbox):
+                            sent = puller.send(outbox[pull_sent:])
+                            if sent > 0:
+                                last_activity = now
+                                pull_sent += sent
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        close_puller()
+    finally:
+        close_puller()
+        for conn in list(pending.keys()):
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for st in streams.values():
+            try:
+                st["sock"].close()
+            except OSError:
+                pass
+        if server is not None:
+            try:
+                server.close()
+            except OSError:
+                pass
+        for path in (DAEMON, DAEMON_STOP):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+def do_pull_stateless(params):
     try:
         os.unlink(STOP)
     except OSError:
@@ -1630,7 +2149,7 @@ def main():
     if op == "ping":
         send_json({"ok": True, "runtime": "python", "version": sys.version.split()[0]})
     elif op == "start":
-        send_json({"ok": False, "error": "persistent daemon unavailable"})
+        send_json(daemon_ensure())
     elif op == "resolve":
         host = params.get("host", [""])[0].strip()
         if not host or len(host) > 253 or any(c.isspace() or ord(c) < 32 for c in host):
@@ -1674,7 +2193,16 @@ def main():
             pass
         send_json({"ok": True})
     elif op == "destroy":
-        for path in (QUEUE, STOP, MBOX, MBOX_TMP, MBOX_LOCK):
+        try:
+            with open(DAEMON_STOP, "wb") as f:
+                f.write(b"1")
+        except OSError:
+            pass
+        for _ in range(25):
+            if not os.path.exists(DAEMON):
+                break
+            time.sleep(0.02)
+        for path in (DAEMON, DAEMON_TMP, DAEMON_LOCK, DAEMON_STOP, QUEUE, STOP, MBOX, MBOX_TMP, MBOX_LOCK):
             try:
                 os.unlink(path)
             except OSError:
@@ -1696,10 +2224,16 @@ def main():
         sys.stdout.buffer.write(b"BAD_OP")
         sys.stdout.buffer.flush()
 
-try:
-    main()
-except Exception:
-    pass
+if len(sys.argv) >= 3 and sys.argv[1] == "daemon":
+    try:
+        daemon_main(sys.argv[2])
+    except Exception:
+        pass
+else:
+    try:
+        main()
+    except Exception:
+        pass
 "###;
 
 const NODE_TUNNEL_TEMPLATE: &str = r###"#!/usr/bin/env node
@@ -2662,7 +3196,13 @@ mod tests {
             assert!(!payload.contains("__TOKEN_HASH__"));
             assert!(payload.contains("probe_stream"));
             assert!(payload.contains("DSW_PROBE:0"));
-            assert!(payload.contains("persistent daemon unavailable"));
+            if runtime == TunnelRuntime::Python {
+                assert!(payload.contains("daemon_ensure"));
+                assert!(payload.contains("daemon start timeout"));
+                assert!(!payload.contains("persistent daemon unavailable"));
+            } else {
+                assert!(payload.contains("persistent daemon unavailable"));
+            }
             assert!(payload.contains("c2_put"));
             assert!(payload.contains("c2_get"));
             assert!(payload.contains("c2_clear"));
