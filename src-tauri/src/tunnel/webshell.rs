@@ -2225,10 +2225,11 @@ pub fn deploy_runtime_carrier(
     }
     let mut persistent = false;
     if decision.mode == CarrierMode::ShortPoll {
-        // ShortPoll 依赖常驻端点跨短轮询请求保持目标流状态；目前 PHP / Python / Node daemon 提供。
+        // ShortPoll 依赖常驻端点跨短轮询请求保持目标流状态；目前 PHP / Python / Node
+        // daemon 与 JSP JVM 静态状态提供。
         if matches!(
             runtime,
-            TunnelRuntime::Php | TunnelRuntime::Python | TunnelRuntime::Node
+            TunnelRuntime::Php | TunnelRuntime::Jsp | TunnelRuntime::Python | TunnelRuntime::Node
         ) {
             let _ = client.ensure_persistent();
             persistent = client.is_persistent();
@@ -2247,9 +2248,10 @@ pub fn deploy_runtime_carrier(
         CarrierMode::FullDuplex | CarrierMode::HalfDuplexChunked
     ) && matches!(
         runtime,
-        TunnelRuntime::Php | TunnelRuntime::Python | TunnelRuntime::Node
+        TunnelRuntime::Php | TunnelRuntime::Jsp | TunnelRuntime::Python | TunnelRuntime::Node
     ) {
-        // PHP / Python / Node 端点支持常驻 CLI daemon；JSP/ASPX 保持非持久每 pull 窗口模式。
+        // PHP / Python / Node 常驻 CLI daemon；JSP 使用 JVM 静态状态跨 pull 窗口保留流；
+        // ASPX 保持非持久每 pull 窗口模式。
         let _ = client.ensure_persistent();
         persistent = client.is_persistent();
     }

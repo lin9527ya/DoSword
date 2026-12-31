@@ -7,6 +7,32 @@
 
 ## [未发布]
 
+### 新增（P5 JSP 端点 JVM 静态持久状态，2026-12-31）
+
+- **JSP 跨 pull 窗口持久化**（`src-tauri/src/tunnel/endpoints.rs`、`src-tauri/src/tunnel/webshell.rs`）：
+  - JSP 模板新增 `DswPersistState` / `PERSIST_LOCK` / `PERSIST_GEN` 静态状态：
+    跨 HTTP 请求保留 `streams`、`outbox`、`outBase`、`inbuf` 与目标 `SocketChannel`；
+  - `?op=start` 重置静态状态并返回 `{ok:true,persistent:true,fresh:true}`；
+    `?op=pull&cursor=N` 校验游标（越界回 409 `DAEMON_CURSOR_ERR`）、裁剪已确认
+    outbox，并在窗口结束/网络断开时保留流与未确认帧供下次续传；
+  - `?op=destroy` 关闭静态流并清理 outbox/队列/邮箱；JVM 重启状态丢失时由游标
+    错误触发客户端 `INSTANCE_LOST`；
+  - 修复 JSP `openTarget` 使用 `new Socket().getChannel()` 恒为 null 的缺陷，改为
+    `SocketChannel.open()` + 阻塞 connect + 非阻塞读写；
+  - `deploy_runtime_carrier` 将 JSP 纳入可常驻运行时（DualChannel 与 ShortPoll 分支
+    均尝试 `ensure_persistent`），ASPX 保持非持久每 pull 窗口模式。
+- **测试**：
+  - 新增 `endpoints::tests::jsp_template_persistent_state_resumes_stream_across_pull_windows`：
+    JSP 夹具 `ensure_persistent` 后第一窗口收 OPEN_OK，第二窗口送 DATA 收 `one`，
+    第三窗口送 DATA 收 `two` 与 HALF_CLOSE，验证静态流/outbox/游标跨请求续传；
+  - `payloads_embed_hash_and_not_placeholder` 增加 JSP 模板 `dswPersistentLoop`
+    与 `persistent:true` 断言；
+  - 后端 `dosword` 单测 372 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：JSP 状态仅在同一 JVM 的 JSP Servlet 类静态字段内有效（容器重启即丢失）；
+  多实例部署需依赖 LB 亲和或 Mesh；ASPX 仍未实现常驻状态；JSP 真实 Tomcat/Jetty
+  容器与 ASPX IIS 容器仍未验证。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 JSP 模板 Java Servlet 语义夹具执行验证，2026-12-31）
 
 - **JSP 可执行夹具**（新增 `scripts/jsp-harness/DswJspHarness.java`）：
