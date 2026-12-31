@@ -7,6 +7,30 @@
 
 ## [未发布]
 
+### 新增（P5 Mesh Relay 控制面策略门禁，2026-12-31）
+
+- **客户端默认关闭 + 策略网关**（`tunnel/lb.rs`、`tunnel/webshell.rs`、`tunnel/mod.rs`、`commands.rs`、`policy/mod.rs`、`src/api.ts`）：
+  - `LbAffinity` 新增 `mesh_enabled` 原子开关（默认 false）：未开启时完全忽略响应头
+    `X-DSW-Mesh-Node`（不捕获、不参与身份 pin、不回带）；开启后恢复正常捕获/回带，
+    关闭后 `header_pairs` 不再输出该头；
+  - `PhpCarrierClient` 新增 `set_mesh_relay_enabled` / `mesh_relay_enabled`；
+  - `TunnelOpenRequest` 新增 `mesh_relay: Option<bool>`（TS `meshRelay`，默认 false）：
+    `meshRelay=true` 时 `open_tunnel_with_carrier_sync` 先经 `policy::run` 执行
+    `tunnel.mesh_relay`（L2，NetworkEgress，记账/审计），放行后部署载体并设置客户端
+    Mesh 开关；`policy::KNOWN_OPS` 新增 `tunnel.mesh_relay`；
+  - 仍为双重 opt-in：控制面策略放行 + 目标侧 `DSW_MESH_NODE`/`DSW_MESH_CONFIG`
+    配置；Mesh Relay 端到端测试显式断言客户端默认关闭并启用开关后运行。
+- **测试**：
+  - 新增 `lb::tests::mesh_owner_header_is_gated_by_policy_switch`：默认关闭时忽略
+    `X-DSW-Mesh-Node` 且不回带；开启后捕获并回带 `pod-a`；再次关闭后停止回带；
+  - 既有 PHP/Python/Node Mesh 端到端测试增加默认关闭断言与显式开启；
+  - 稳定既有 `socks5_progressive_backoff_and_global_threshold_lockout` 测试的
+    客户端先返回竞态（等待服务端记录失败计数/审计后关闭连接再解锁校验）；
+  - 后端 `dosword` 单测 358 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：策略门禁控制的是 DoSword 客户端是否启用 Mesh owner 头捕获/回带；目标侧
+  端点仍由 `DSW_MESH_*` 环境配置独立启用；JSP/ASPX 仍仅模板与静态校验。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 Mesh Relay 扩展至 JSP / ASPX 端点，2026-12-31）
 
 - **JSP / ASPX 端点 Mesh Relay**（`src-tauri/src/tunnel/endpoints.rs`）：

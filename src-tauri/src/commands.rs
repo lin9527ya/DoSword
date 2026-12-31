@@ -4451,6 +4451,18 @@ fn open_tunnel_with_carrier_sync(
     state: &AppState,
     request: &crate::tunnel::TunnelOpenRequest,
 ) -> Result<crate::tunnel::TunnelSummary, String> {
+    if request.mesh_relay.unwrap_or(false) {
+        let gate = policy::GateRequest::new(
+            "tunnel.mesh_relay",
+            policy::Caller::Human,
+            serde_json::json!({
+                "peer": request.peer,
+                "session_id": request.session_id,
+                "mesh_relay": true,
+            }),
+        );
+        policy::run(state, gate, || Ok::<(), String>(()))?;
+    }
     let _ = crate::tunnel::purge_expired_tunnels(state, std::time::Instant::now())?;
     let session = crate::tunnel::open_tunnel(state, request)?;
     let carrier = match request
@@ -4485,6 +4497,9 @@ fn open_tunnel_with_carrier_sync(
                     if let Some(ms) = request.carrier_rollover_ms {
                         carrier.client.set_rollover_interval_ms(ms);
                     }
+                    carrier
+                        .client
+                        .set_mesh_relay_enabled(request.mesh_relay.unwrap_or(false));
                     Some(carrier)
                 }
                 Err(error) => {

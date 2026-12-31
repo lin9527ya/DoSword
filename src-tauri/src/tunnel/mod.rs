@@ -113,6 +113,10 @@ pub struct TunnelOpenRequest {
     /// 常驻 HTTP 载体主动 Connection Rollover 间隔（毫秒；0 关闭；省略用默认 5000ms）。
     #[serde(default)]
     pub carrier_rollover_ms: Option<u64>,
+    /// 是否启用跨 Pod Mesh Relay owner 头（`X-DSW-Mesh-Node`）捕获/回带（默认 false；
+    /// 开启需策略网关 `tunnel.mesh_relay` 放行，且目标侧仍需 Mesh 配置）。
+    #[serde(default)]
+    pub mesh_relay: Option<bool>,
 }
 
 /// 令牌桶带宽限速（每次 `try_take` 传入当前时刻，便于测试确定性）。
@@ -658,6 +662,7 @@ mod tests {
                 session_id: None,
                 remote_dir: None,
                 carrier_rollover_ms: None,
+                mesh_relay: None,
             },
         )
         .err()
@@ -677,6 +682,7 @@ mod tests {
             session_id: None,
             remote_dir: None,
             carrier_rollover_ms: None,
+            mesh_relay: None,
         };
         let mut session = open_tunnel(&state, &request).expect("打开隧道");
         assert_eq!(session.limits.ttl_secs, 60);
@@ -784,6 +790,7 @@ mod tests {
                 session_id: None,
                 remote_dir: None,
                 carrier_rollover_ms: None,
+                mesh_relay: None,
             },
         )
         .unwrap();
@@ -867,6 +874,7 @@ mod tests {
             session_id: None,
             remote_dir: None,
             carrier_rollover_ms: None,
+            mesh_relay: None,
         };
         let opened = registry_open(&state, &request).expect("登记隧道");
         let listed = registry_list(&state).unwrap();

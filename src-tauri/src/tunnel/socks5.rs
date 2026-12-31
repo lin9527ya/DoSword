@@ -5661,6 +5661,9 @@ mod tests {
                 error.contains("密码") || error.contains("认证"),
                 "{label}: {error}"
             );
+            // 等待服务端完成失败计数/审计后关闭连接，避免客户端先返回造成竞态。
+            let mut closed = [0u8; 1];
+            let _ = stream.read(&mut closed);
             started.elapsed()
         };
         let _first = attempt("第一次失败无退避");

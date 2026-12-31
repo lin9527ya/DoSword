@@ -954,6 +954,15 @@ impl PhpCarrierClient {
         }
     }
 
+    /// 是否启用跨 Pod Mesh Relay owner 头（`X-DSW-Mesh-Node`）捕获与回带（默认关闭）。
+    pub fn set_mesh_relay_enabled(&self, enabled: bool) {
+        self.affinity.set_mesh_relay_enabled(enabled);
+    }
+
+    pub fn mesh_relay_enabled(&self) -> bool {
+        self.affinity.mesh_relay_enabled()
+    }
+
     /// 当前 LB 实例失联诊断（供上层/命令层查询）。
     pub fn instance_lost(&self) -> Option<super::lb::LbInstanceLost> {
         self.affinity.instance_lost()
@@ -3044,6 +3053,8 @@ while True:
             deployed.token.clone(),
             &settings,
         );
+        assert!(!client.mesh_relay_enabled(), "Mesh Relay 客户端默认关闭");
+        client.set_mesh_relay_enabled(true);
         // 第一个请求（ping）落到 Pod A，客户端捕获并固定 X-DSW-Mesh-Node: pod-a。
         client.ping().expect("经轮询 LB ping Pod A");
         assert_eq!(
@@ -3191,6 +3202,8 @@ while True:
                 deployed.token.clone(),
                 &settings,
             );
+            assert!(!client.mesh_relay_enabled(), "Mesh Relay 客户端默认关闭");
+            client.set_mesh_relay_enabled(true);
             client.ping().expect("经轮询 LB ping Pod A");
             assert_eq!(
                 client

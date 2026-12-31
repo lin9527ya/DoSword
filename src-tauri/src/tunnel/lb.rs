@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 
@@ -135,11 +136,22 @@ pub struct LbAffinitySnapshot {
 #[derive(Debug, Default)]
 pub struct LbAffinity {
     inner: Mutex<Inner>,
+    /// 是否启用跨 Pod Mesh Relay owner 头（`X-DSW-Mesh-Node`）的捕获/回带（默认关闭）。
+    mesh_enabled: AtomicBool,
 }
 
 impl LbAffinity {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 开启/关闭 Mesh Relay owner 头捕获与回带（需控制面策略 `tunnel.mesh_relay` 放行）。
+    pub fn set_mesh_relay_enabled(&self, enabled: bool) {
+        self.mesh_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn mesh_relay_enabled(&self) -> bool {
+        self.mesh_enabled.load(Ordering::SeqCst)
     }
 
     /// 捕获粘性 Cookie 与路由头，并返回已观测到的节点失联诊断（若有）。
@@ -190,6 +202,7 @@ impl LbAffinity {
                 }
             } else if ROUTE_RESPONSE_HEADERS.contains(&lower.as_str())
                 && value.len() <= MAX_VALUE_BYTES
+                && !(lower == "x-dsw-mesh-node" && !self.mesh_enabled.load(Ordering::SeqCst))
             {
                 observe_identity_pin(&mut inner, format!("header:{lower}"), value);
                 if inner.route_headers.get(&lower).map(String::as_str) != Some(value) {
@@ -289,7 +302,11 @@ impl LbAffinity {
                 out.push(("Cookie".to_string(), cookie));
             }
         }
+        let mesh_enabled = self.mesh_enabled.load(Ordering::SeqCst);
         for (name, value) in &inner.route_headers {
+            if name == "x-dsw-mesh-node" && !mesh_enabled {
+                continue;
+            }
             if safe(name) && safe(value) {
                 out.push((name.clone(), value.clone()));
             }
@@ -440,6 +457,44 @@ mod tests {
             .expect("应记录 daemon 失联");
         assert_eq!(reported.current, "DAEMON_UNAVAILABLE");
         assert!(reported.as_error().starts_with("INSTANCE_LOST"));
+    }
+
+    #[test]
+    fn mesh_owner_header_is_gated_by_policy_switch() {
+        let affinity = LbAffinity::new();
+        assert!(!affinity.mesh_relay_enabled());
+        let _ = affinity.capture_pairs_checked(&[("X-DSW-Mesh-Node", "pod-a")]);
+        assert!(affinity.snapshot().route_headers.is_empty());
+        assert!(
+            !affinity
+                .header_pairs()
+                .iter()
+                .any(|(name, _)| name == "x-dsw-mesh-node")
+        );
+
+        affinity.set_mesh_relay_enabled(true);
+        let _ = affinity.capture_pairs_checked(&[("X-DSW-Mesh-Node", "pod-a")]);
+        assert_eq!(
+            affinity
+                .snapshot()
+                .route_headers
+                .get("x-dsw-mesh-node")
+                .map(String::as_str),
+            Some("pod-a")
+        );
+        assert!(
+            affinity
+                .header_pairs()
+                .iter()
+                .any(|(name, value)| name == "x-dsw-mesh-node" && value == "pod-a")
+        );
+        affinity.set_mesh_relay_enabled(false);
+        assert!(
+            !affinity
+                .header_pairs()
+                .iter()
+                .any(|(name, _)| name == "x-dsw-mesh-node")
+        );
     }
 
     #[test]

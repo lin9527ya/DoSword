@@ -214,6 +214,7 @@ export type TunnelOpenRequest = {
   sessionId?: string | null;
   remoteDir?: string | null;
   carrierRolloverMs?: number | null;
+  meshRelay?: boolean | null;
 };
 
 export type TunnelSocksAuthLock = {
