@@ -3102,6 +3102,163 @@ while True:
     }
 
     #[test]
+    fn mesh_relay_forwards_for_python_and_node_endpoints() {
+        for runtime in [TunnelRuntime::Python, TunnelRuntime::Node] {
+            let need_node = runtime == TunnelRuntime::Node;
+            let bin = if need_node { "node" } else { "python3" };
+            if cfg!(windows) || !tool_available("python3") || (need_node && !tool_available(bin)) {
+                eprintln!("跳过：需要 python3 / node");
+                continue;
+            }
+            let root_a = std::env::temp_dir().join(format!(
+                "dsw-mesh-{}-a-{}",
+                runtime.label().to_ascii_lowercase(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let root_b = std::env::temp_dir().join(format!(
+                "dsw-mesh-{}-b-{}",
+                runtime.label().to_ascii_lowercase(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let cgi_a = root_a.join("cgi-bin");
+            let cgi_b = root_b.join("cgi-bin");
+            let tmp_a = root_a.join("tmp");
+            let tmp_b = root_b.join("tmp");
+            for dir in [&cgi_a, &cgi_b, &tmp_a, &tmp_b] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let cfg_a = root_a.join("mesh.json");
+            let cfg_b = root_b.join("mesh.json");
+            let server_a = CgiServer::start_with_env(
+                root_a.clone(),
+                &[
+                    ("TMPDIR", tmp_a.to_str().unwrap()),
+                    ("DSW_MESH_NODE", "pod-a"),
+                    ("DSW_MESH_CONFIG", cfg_a.to_str().unwrap()),
+                ],
+            );
+            let server_b = CgiServer::start_with_env(
+                root_b.clone(),
+                &[
+                    ("TMPDIR", tmp_b.to_str().unwrap()),
+                    ("DSW_MESH_NODE", "pod-b"),
+                    ("DSW_MESH_CONFIG", cfg_b.to_str().unwrap()),
+                ],
+            );
+            let settings = AppSettings::default();
+            let ext = runtime.extension();
+            let shell_a = format!("http://127.0.0.1:{}/cgi-bin/shell.{ext}", server_a.port);
+            let deployed = deploy_tunnel_carrier(
+                &FileOnlyProtocol,
+                &DummySession,
+                &settings,
+                &shell_a,
+                Some(cgi_a.to_str().unwrap()),
+                None,
+                None,
+            )
+            .expect("部署 owner Pod A CGI 端点");
+            assert_eq!(deployed.runtime, runtime);
+            assert!(deployed.persistent, "{} daemon 应启用", runtime.label());
+            let filename = std::path::Path::new(&deployed.remote_path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let copy_b = cgi_b.join(&filename);
+            std::fs::copy(&deployed.remote_path, &copy_b).expect("复制端点到 Pod B");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&copy_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let url_a = format!("http://127.0.0.1:{}/cgi-bin/{filename}", server_a.port);
+            let url_b = format!("http://127.0.0.1:{}/cgi-bin/{filename}", server_b.port);
+            let secret = "mesh-test-secret-cgi";
+            std::fs::write(
+                &cfg_a,
+                serde_json::json!({"secret": secret, "peers": {"pod-b": url_b}}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                &cfg_b,
+                serde_json::json!({"secret": secret, "peers": {"pod-a": url_a}}).to_string(),
+            )
+            .unwrap();
+            let proxy = RoundRobinProxy::start(server_a.port, server_b.port);
+            let client = PhpCarrierClient::new(
+                format!("http://127.0.0.1:{}/cgi-bin/{filename}", proxy.port),
+                deployed.token.clone(),
+                &settings,
+            );
+            client.ping().expect("经轮询 LB ping Pod A");
+            assert_eq!(
+                client
+                    .lb_affinity()
+                    .route_headers
+                    .get("x-dsw-mesh-node")
+                    .map(String::as_str),
+                Some("pod-a"),
+                "{} 应捕获 Mesh owner",
+                runtime.label()
+            );
+            assert!(
+                client.probe_stream(),
+                "{} 经 Pod B 转发的 probe_stream 应保持流式",
+                runtime.label()
+            );
+            assert!(
+                client.ensure_persistent(),
+                "{} 常驻 start 应转发到 owner",
+                runtime.label()
+            );
+            proxy.force_next_to_b();
+            client
+                .pull_stream(600, |_| true)
+                .expect("经 Pod B 转发的 pull 流应正常结束");
+            let target = EchoTarget::start(b"MESHCGI:");
+            let reply = client
+                .transact(&target.addr(), b"cgi-mesh-relay", 5000)
+                .expect("经 CGI Mesh Relay 往返");
+            assert_eq!(reply, b"MESHCGI:cgi-mesh-relay");
+            let health = client.health_check();
+            assert!(health.healthy && health.ok, "{health:?}");
+            assert_eq!(
+                health
+                    .affinity
+                    .route_headers
+                    .get("x-dsw-mesh-node")
+                    .map(String::as_str),
+                Some("pod-a")
+            );
+            let stats: Value = serde_json::from_str(&proxy.stats()).expect("代理统计");
+            assert!(
+                stats["hits"][0].as_u64().unwrap_or(0) >= 1
+                    && stats["hits"][1].as_u64().unwrap_or(0) >= 1,
+                "轮询代理应同时命中两个 Pod：{stats}"
+            );
+            let hash = crate::policy::sha256_hex(&deployed.token);
+            let daemon_a = tmp_a.join(format!("dsw_t_{}.daemon", &hash[..24]));
+            let daemon_b = tmp_b.join(format!("dsw_t_{}.daemon", &hash[..24]));
+            assert!(
+                daemon_a.exists(),
+                "{} owner Pod A 应持有 daemon 状态",
+                runtime.label()
+            );
+            assert!(
+                !daemon_b.exists(),
+                "{} Pod B 不应本地启动 daemon",
+                runtime.label()
+            );
+            client.destroy();
+            deployed.client.destroy();
+            drop(proxy);
+            drop(server_b);
+            drop(server_a);
+        }
+    }
+
+    #[test]
     fn php_buffered_proxy_falls_back_to_short_poll_with_persistent_daemon() {
         if !php_available() || cfg!(windows) {
             eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");

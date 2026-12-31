@@ -7,6 +7,33 @@
 
 ## [未发布]
 
+### 新增（P5 Mesh Relay 扩展至 Python / Node 端点，2026-12-31）
+
+- **Python / Node 端点 Mesh Relay**（`src-tauri/src/tunnel/endpoints.rs`）：
+  - 两个模板均支持 `DSW_MESH_NODE` + `DSW_MESH_CONFIG`（`{secret, peers}`）配置，
+    响应头带 `X-DSW-Mesh-Node`；当请求携带 `X-DSW-Mesh-Node` 且与自身不一致时，以
+    `X-DSW-Mesh-From`/`Ts`/`Sig`（`HMAC-SHA256(secret, method\npath?query\nts\nfrom)`）
+    转发到 `peers[owner]` 内部 URL；peer 校验签名与 ±300s 时间窗（失败 403
+    `MESH_AUTH_FAIL`）；
+  - Python：原始 socket（支持 http/https）读取上游响应，过滤 hop-by-hop 头，支持
+    chunked 解码与流式 stdout 回写；peer 不可达 502 `MESH_PEER_UNAVAILABLE` 并带自身
+    `X-DSW-Mesh-Node`；
+  - Node：`net`/`tls` 原始连接转发，`cgiOut`/`httpOut` 新增 `rawStart` 输出转发头，
+    `handle` 增加 `requestUri`/`reqHeaders` 参数以支持 HMAC 校验与转发（兼容 CGI 与
+    独立 HTTP 服务）；本地响应由 `out.meshNode` 自动附加 `X-DSW-Mesh-Node`；
+  - PHP 既有实现保持不变，JSP/ASPX 仍未接入 Mesh Relay。
+- **测试**：
+  - 新增 `webshell::tests::mesh_relay_forwards_for_python_and_node_endpoints`：
+    Python 与 Node 真实 CGI 端点各自建立两个独立 `TMPDIR`/Mesh 配置 Pod +
+    `RoundRobinProxy`，验证 owner 固定、probe_stream 经 Pod B 转发保持流式、常驻
+    start、强制 pull 转发、transact 往返、daemon 仅在 owner Pod A 且双 Pod 均命中；
+  - 测试夹具 `CgiServer::start_with_env` 支持注入 TMPDIR / Mesh 环境变量；
+  - 后端 `dosword` 单测 356 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：Mesh Relay 目前覆盖 PHP / Python / Node 端点，JSP / ASPX 尚未接入；默认
+  关闭，依赖目标侧配置；无控制面策略网关开关；转发链路为 HTTP + HMAC 请求签名，
+  未提供 mTLS/隧道加密。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 跨 Pod Mesh Relay（PHP 端点），2026-12-31）
 
 - **PHP 端点 Mesh Relay 转发**（`src-tauri/src/tunnel/webshell.rs` + `tunnel/lb.rs`）：

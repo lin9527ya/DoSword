@@ -94,6 +94,10 @@ pub(crate) struct CgiServer {
 
 impl CgiServer {
     pub(crate) fn start(dir: PathBuf) -> Self {
+        Self::start_with_env(dir, &[])
+    }
+
+    pub(crate) fn start_with_env(dir: PathBuf, envs: &[(&str, &str)]) -> Self {
         let port = free_port();
         let script = r#"
 import http.server, os, subprocess, sys, urllib.parse
@@ -187,15 +191,18 @@ srv = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)
 srv.daemon_threads = True
 srv.serve_forever()
 "#;
-        let child = Command::new("python3")
+        let mut command = Command::new("python3");
+        command
             .arg("-c")
             .arg(script)
             .arg(port.to_string())
             .arg(&dir)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("启动 Python CGI 测试服务器");
+            .stderr(Stdio::null());
+        for (name, value) in envs {
+            command.env(name, value);
+        }
+        let child = command.spawn().expect("启动 Python CGI 测试服务器");
         let server = Self { child, port, dir };
         if !crate::protocol::wait_http_ready(port, 10_000) {
             panic!("Python CGI 测试服务器未在预期时间内就绪");
