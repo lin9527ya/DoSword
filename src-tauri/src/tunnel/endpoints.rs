@@ -2245,6 +2245,7 @@ const path = require('path');
 const net = require('net');
 const dns = require('dns');
 const crypto = require('crypto');
+const cp = require('child_process');
 
 const HASH = "__TOKEN_HASH__";
 const MAX_FRAME = 16384;
@@ -2255,6 +2256,10 @@ const STOP = QUEUE + ".stop";
 const LOCK = QUEUE + ".lock";
 const MBOX = QUEUE + ".mailbox";
 const MBOX_TMP = QUEUE + ".mailbox.tmp";
+const DAEMON = QUEUE + ".daemon";
+const DAEMON_TMP = QUEUE + ".daemon.tmp";
+const DAEMON_LOCK = QUEUE + ".daemon.lock";
+const DAEMON_STOP = QUEUE + ".daemon.stop";
 const MBOX_MAX_MESSAGES = 64;
 const MBOX_MAX_BYTES = 1048576;
 const MBOX_MAX_MESSAGE = 262144;
@@ -2457,7 +2462,479 @@ function sendJson(out, obj, status) {
   out.end();
 }
 
+function tokenEquals(a, b) {
+  const ba = Buffer.from(String(a), "utf8");
+  const bb = Buffer.from(String(b), "utf8");
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+function daemonInfo() {
+  let raw = "";
+  try { raw = fs.readFileSync(DAEMON, "utf8"); } catch (e) { return null; }
+  try {
+    const info = JSON.parse(raw);
+    if (!info || typeof info !== "object") return null;
+    const port = parseInt(info.port, 10);
+    const token = typeof info.token === "string" ? info.token : "";
+    if (!Number.isInteger(port) || port <= 0 || port > 65535 || !token) return null;
+    return { port, token, pid: info.pid };
+  } catch (e) { return null; }
+}
+function daemonProbe(info) {
+  return new Promise((resolve) => {
+    let done = false;
+    const sock = net.createConnection({ host: "127.0.0.1", port: info.port });
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch (e) {}
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(false), 800);
+    sock.setNoDelay(true);
+    sock.on("connect", () => {
+      try { sock.write("PING " + info.token + "\n"); } catch (e) { finish(false); }
+    });
+    sock.on("data", (chunk) => {
+      if (String(chunk).indexOf("PONG") >= 0) finish(true);
+    });
+    sock.on("error", () => finish(false));
+    sock.on("timeout", () => finish(false));
+    sock.on("close", () => finish(false));
+  });
+}
+async function withDaemonLock(fn) {
+  const deadline = Date.now() + 2500;
+  for (;;) {
+    try { fs.mkdirSync(DAEMON_LOCK); break; }
+    catch (e) {
+      if (e.code !== "EEXIST") return { ok: false, error: "lock failed" };
+      if (Date.now() > deadline) { try { fs.rmdirSync(DAEMON_LOCK); } catch (_) {} }
+      await sleep(5);
+    }
+  }
+  try { return await fn(); }
+  finally { try { fs.rmdirSync(DAEMON_LOCK); } catch (e) {} }
+}
+async function daemonEnsure() {
+  try {
+    return await withDaemonLock(async () => {
+      let info = daemonInfo();
+      if (info && await daemonProbe(info)) {
+        return { ok: true, persistent: true, fresh: false };
+      }
+      try { fs.unlinkSync(DAEMON); } catch (e) {}
+      try { fs.unlinkSync(DAEMON_STOP); } catch (e) {}
+      try {
+        const child = cp.spawn(process.execPath, [__filename, "daemon", QUEUE], {
+          detached: true,
+          stdio: "ignore",
+        });
+        child.unref();
+      } catch (e) {
+        return { ok: false, error: "daemon spawn failed" };
+      }
+      for (let i = 0; i < 60; i++) {
+        await sleep(50);
+        info = daemonInfo();
+        if (info && await daemonProbe(info)) {
+          return { ok: true, persistent: true, fresh: true };
+        }
+      }
+      return { ok: false, error: "daemon start timeout" };
+    });
+  } catch (e) { return { ok: false, error: "lock failed" }; }
+}
+function doPullDaemon(info, cursor, maxMs, out) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let okSent = false;
+    let buf = Buffer.alloc(0);
+    let timer = null;
+    let stopTimer = null;
+    const sock = net.createConnection({ host: "127.0.0.1", port: info.port });
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (stopTimer) clearInterval(stopTimer);
+      try { sock.destroy(); } catch (e) {}
+    };
+    const finishError = (status, body) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { out.start("text/plain", status); out.write(Buffer.from(body)); out.end(); } catch (e) {}
+      resolve();
+    };
+    const finishWindow = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { out.end(); } catch (e) {}
+      resolve();
+    };
+    timer = setTimeout(() => {
+      if (okSent) finishWindow();
+      else finishError("503 Service Unavailable", "DAEMON_UNAVAILABLE");
+    }, maxMs);
+    stopTimer = setInterval(() => {
+      if (okSent && fs.existsSync(STOP)) finishWindow();
+    }, 50);
+    sock.setNoDelay(true);
+    sock.on("connect", () => {
+      try { sock.write("PULL " + info.token + " " + cursor + "\n"); }
+      catch (e) { finishError("503 Service Unavailable", "DAEMON_UNAVAILABLE"); }
+    });
+    sock.on("data", (chunk) => {
+      if (settled) return;
+      if (!okSent) {
+        buf = Buffer.concat([buf, chunk]);
+        const nl = buf.indexOf(10);
+        if (nl < 0) {
+          if (buf.length > 128) finishError("503 Service Unavailable", "DAEMON_UNAVAILABLE");
+          return;
+        }
+        const line = buf.subarray(0, nl).toString("utf8").trim();
+        const rest = buf.subarray(nl + 1);
+        if (line === "ERR_STALE" || line === "ERR_AHEAD") {
+          finishError("409 Conflict", "DAEMON_CURSOR_ERR");
+          return;
+        }
+        if (line !== "OK") {
+          finishError("503 Service Unavailable", "DAEMON_UNAVAILABLE");
+          return;
+        }
+        okSent = true;
+        out.start("application/octet-stream");
+        if (rest.length > 0) out.write(rest);
+        buf = Buffer.alloc(0);
+      } else {
+        out.write(chunk);
+      }
+    });
+    sock.on("error", () => {
+      if (okSent) finishWindow();
+      else finishError("503 Service Unavailable", "DAEMON_UNAVAILABLE");
+    });
+    sock.on("close", () => {
+      if (okSent) finishWindow();
+      else finishError("503 Service Unavailable", "DAEMON_UNAVAILABLE");
+    });
+  });
+}
 async function doPull(params, out) {
+  try { fs.unlinkSync(STOP); } catch (e) {}
+  let maxMs = parseInt(params.get("max_ms") || "15000", 10);
+  if (!Number.isFinite(maxMs)) maxMs = 15000;
+  maxMs = Math.max(200, Math.min(30000, maxMs));
+  let cursor = parseInt(params.get("cursor") || "0", 10);
+  if (!Number.isFinite(cursor) || cursor < 0) cursor = 0;
+  const info = daemonInfo();
+  if (info) {
+    await doPullDaemon(info, cursor, maxMs, out);
+    return;
+  }
+  await doPullStateless(params, out);
+}
+function daemonMain(base) {
+  const streams = new Map();
+  let inbuf = Buffer.alloc(0);
+  let outbox = Buffer.alloc(0);
+  let outBase = 0;
+  let puller = null;
+  let pullNeedOk = false;
+  let pullSent = 0;
+  let lastActivity = Date.now();
+  let stopping = false;
+  let tickTimer = null;
+  let server = null;
+  const controlSocks = new Set();
+  const token = crypto.randomBytes(16).toString("hex");
+  function emit(tid, typ, sid, seq, payload) {
+    outbox = Buffer.concat([outbox, enc(tid, typ, sid, seq, payload)]);
+    flushPuller();
+  }
+  function clearPuller(sock, destroyIt) {
+    if (sock && puller !== sock) return;
+    const old = puller;
+    puller = null;
+    pullNeedOk = false;
+    pullSent = 0;
+    if (old) { try { if (destroyIt !== false) old.destroy(); } catch (e) {} }
+  }
+  function flushPuller() {
+    if (!puller) return;
+    const sock = puller;
+    try {
+      if (pullNeedOk) {
+        pullNeedOk = false;
+        sock.write("OK\n");
+      }
+      if (pullSent < outbox.length) {
+        const chunk = outbox.subarray(pullSent);
+        pullSent = outbox.length;
+        sock.write(chunk);
+      }
+    } catch (e) { clearPuller(sock); }
+  }
+  function streamFail(st) {
+    if (st.failed) return;
+    st.failed = true;
+    lastActivity = Date.now();
+    try { st.sock.destroy(); } catch (e) {}
+    if (streams.get(st.sid) === st) streams.delete(st.sid);
+    emit(st.tid, 6, st.sid, 0);
+  }
+  function streamFlush(st) {
+    if (st.failed || !st.connected) return;
+    if (st.outQueue.length > 0) {
+      const chunk = st.outQueue;
+      st.outQueue = Buffer.alloc(0);
+      try {
+        st.sock.write(chunk, () => {
+          if (st.failed) return;
+          lastActivity = Date.now();
+          st.acked += chunk.length;
+          if (st.acked >= INIT_WIN / 2) {
+            const delta = st.acked;
+            st.acked = 0;
+            emit(st.tid, 4, st.sid, 0, u32(delta));
+          }
+        });
+      } catch (e) { streamFail(st); return; }
+    }
+    if (st.clientFin && !st.shut && st.outQueue.length === 0) {
+      st.shut = true;
+      try { st.sock.end(); } catch (e) {}
+    }
+  }
+  function streamPump(st) {
+    if (st.failed) return;
+    while (st.pending.length > 0 && st.sendWindow > 0) {
+      const head = st.pending[0];
+      const take = Math.min(head.length, MAX_FRAME, st.sendWindow);
+      const piece = head.subarray(0, take);
+      st.sendWindow -= take;
+      emit(st.tid, 3, st.sid, st.seq++, piece);
+      if (take === head.length) st.pending.shift();
+      else st.pending[0] = head.subarray(take);
+    }
+    if (st.pending.length > 0 || st.sendWindow <= 0) {
+      if (!st.paused) { st.paused = true; try { st.sock.pause(); } catch (e) {} }
+    } else if (st.paused) {
+      st.paused = false;
+      try { st.sock.resume(); } catch (e) {}
+    }
+  }
+  function processFrame(f) {
+    if (f.typ === 7) { emit(f.tid, 7, 0, 0); return; }
+    if (f.typ === 1) {
+      if (streams.has(f.sid) || f.payload.length < 4) {
+        emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      const pw = f.payload.readUInt32BE(0);
+      const target = f.payload.subarray(4).toString("utf8").trim();
+      if (!target || /[\s\x00-\x1f]/.test(target)) {
+        emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      let host = "";
+      let port = 0;
+      if (target.startsWith("[")) {
+        const end = target.indexOf("]");
+        if (end > 0) {
+          host = target.slice(1, end);
+          port = parseInt(target.slice(end + 2), 10);
+        }
+      } else {
+        const idx = target.lastIndexOf(":");
+        if (idx > 0) {
+          host = target.slice(0, idx);
+          port = parseInt(target.slice(idx + 1), 10);
+        }
+      }
+      if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+        emit(f.tid, 6, f.sid, 0);
+        return;
+      }
+      const sock = net.connect({ host, port });
+      sock.setNoDelay(true);
+      const st = {
+        sock, tid: f.tid, sid: f.sid, seq: 0, sendWindow: pw,
+        outQueue: Buffer.alloc(0), pending: [], clientFin: false,
+        targetFin: false, shut: false, connected: false, failed: false,
+        paused: false, acked: 0,
+      };
+      sock.on("connect", () => {
+        if (st.failed) return;
+        lastActivity = Date.now();
+        st.connected = true;
+        emit(st.tid, 2, st.sid, 0, u32(INIT_WIN));
+        streamFlush(st);
+      });
+      sock.on("data", (chunk) => {
+        if (st.failed) return;
+        lastActivity = Date.now();
+        st.pending.push(Buffer.from(chunk));
+        streamPump(st);
+      });
+      sock.on("end", () => {
+        if (st.failed || st.targetFin) return;
+        lastActivity = Date.now();
+        st.targetFin = true;
+        emit(st.tid, 5, st.sid, st.seq++);
+      });
+      sock.on("close", () => {
+        if (st.failed) return;
+        lastActivity = Date.now();
+        if (!st.targetFin) {
+          st.targetFin = true;
+          emit(st.tid, 5, st.sid, st.seq++);
+        }
+        st.failed = true;
+        if (streams.get(st.sid) === st) streams.delete(st.sid);
+      });
+      sock.on("error", () => streamFail(st));
+      streams.set(f.sid, st);
+      return;
+    }
+    const st = streams.get(f.sid);
+    if (!st || st.failed) return;
+    if (f.typ === 3) {
+      st.outQueue = Buffer.concat([st.outQueue, f.payload]);
+      streamFlush(st);
+    } else if (f.typ === 4 && f.payload.length === 4) {
+      st.sendWindow += f.payload.readUInt32BE(0);
+      streamPump(st);
+    } else if (f.typ === 5) {
+      st.clientFin = true;
+      if (st.connected && st.outQueue.length === 0 && !st.shut) {
+        st.shut = true;
+        try { st.sock.end(); } catch (e) {}
+      }
+    } else if (f.typ === 6) {
+      st.failed = true;
+      try { st.sock.destroy(); } catch (e) {}
+      streams.delete(f.sid);
+    }
+  }
+  function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    if (tickTimer) clearTimeout(tickTimer);
+    clearPuller(null, true);
+    for (const sock of Array.from(controlSocks)) { try { sock.destroy(); } catch (e) {} }
+    controlSocks.clear();
+    for (const st of streams.values()) { st.failed = true; try { st.sock.destroy(); } catch (e) {} }
+    streams.clear();
+    if (server) { try { server.close(); } catch (e) {} }
+    for (const p of [DAEMON, DAEMON_STOP]) { try { fs.unlinkSync(p); } catch (e) {} }
+    process.exit(0);
+  }
+  function handleControlLine(sock, line) {
+    const parts = line.trim().split(" ");
+    if (parts.length >= 2 && parts[0] === "PING") {
+      if (tokenEquals(token, parts[1])) { try { sock.write("PONG\n"); } catch (e) {} }
+      controlSocks.delete(sock);
+      try { sock.end(); } catch (e) {}
+      return;
+    }
+    if (parts.length >= 3 && parts[0] === "PULL" && /^\d+$/.test(parts[2])) {
+      if (!tokenEquals(token, parts[1])) {
+        try { sock.write("ERR_AUTH\n"); } catch (e) {}
+        controlSocks.delete(sock);
+        try { sock.end(); } catch (e) {}
+        return;
+      }
+      const cursor = parseInt(parts[2], 10);
+      const end = outBase + outbox.length;
+      if (!Number.isSafeInteger(cursor) || cursor < outBase || cursor > end) {
+        try { sock.write(cursor < outBase ? "ERR_STALE\n" : "ERR_AHEAD\n"); } catch (e) {}
+        controlSocks.delete(sock);
+        try { sock.end(); } catch (e) {}
+        return;
+      }
+      const cut = cursor - outBase;
+      if (cut > 0) {
+        outbox = Buffer.from(outbox.subarray(cut));
+        outBase = cursor;
+      }
+      clearPuller(null, true);
+      controlSocks.delete(sock);
+      sock.removeAllListeners("data");
+      sock.on("data", () => {});
+      sock.on("close", () => { if (puller === sock) { puller = null; pullNeedOk = false; pullSent = 0; } });
+      sock.on("error", () => { if (puller === sock) { puller = null; pullNeedOk = false; pullSent = 0; } });
+      puller = sock;
+      pullNeedOk = true;
+      pullSent = 0;
+      lastActivity = Date.now();
+      flushPuller();
+      return;
+    }
+    try { sock.write("ERR_BAD\n"); } catch (e) {}
+    controlSocks.delete(sock);
+    try { sock.end(); } catch (e) {}
+  }
+  function tick() {
+    if (stopping) return;
+    if (fs.existsSync(DAEMON_STOP)) { shutdown(); return; }
+    const now = Date.now();
+    if (!puller && streams.size === 0 && now - lastActivity > 300000) { shutdown(); return; }
+    let data = Buffer.alloc(0);
+    try { data = qTake(); } catch (e) {}
+    if (data.length > 0) {
+      lastActivity = now;
+      const merged = inbuf.length > 0 ? Buffer.concat([inbuf, data]) : data;
+      const parsed = parseFrames(merged);
+      inbuf = Buffer.from(parsed.rest);
+      for (const f of parsed.frames) processFrame(f);
+    }
+    for (const [sid, st] of Array.from(streams.entries())) {
+      if (st.failed && streams.get(sid) === st) streams.delete(sid);
+    }
+    flushPuller();
+    tickTimer = setTimeout(tick, 10);
+  }
+  try {
+    try { fs.unlinkSync(DAEMON_STOP); } catch (e) {}
+    server = net.createServer((sock) => {
+      controlSocks.add(sock);
+      lastActivity = Date.now();
+      let buf = Buffer.alloc(0);
+      sock.setNoDelay(true);
+      sock.on("data", (chunk) => {
+        if (!controlSocks.has(sock)) return;
+        buf = Buffer.concat([buf, chunk]);
+        const nl = buf.indexOf(10);
+        if (nl < 0) {
+          if (buf.length > 256) {
+            controlSocks.delete(sock);
+            try { sock.destroy(); } catch (e) {}
+          }
+          return;
+        }
+        const line = buf.subarray(0, nl).toString("utf8");
+        handleControlLine(sock, line);
+      });
+      sock.on("error", () => { controlSocks.delete(sock); });
+      sock.on("close", () => { controlSocks.delete(sock); });
+    });
+    server.listen(0, "127.0.0.1", () => {
+      try {
+        const port = server.address().port;
+        fs.writeFileSync(DAEMON_TMP, JSON.stringify({ pid: process.pid, port, token, started: Math.floor(Date.now() / 1000) }), { mode: 0o600 });
+        try { fs.chmodSync(DAEMON_TMP, 0o600); } catch (e) {}
+        fs.renameSync(DAEMON_TMP, DAEMON);
+        lastActivity = Date.now();
+        tick();
+      } catch (e) { shutdown(); }
+    });
+    server.on("error", () => shutdown());
+  } catch (e) { shutdown(); }
+}
+
+async function doPullStateless(params, out) {
   try { fs.unlinkSync(STOP); } catch (e) {}
   let maxMs = parseInt(params.get("max_ms") || "15000", 10);
   if (!Number.isFinite(maxMs)) maxMs = 15000;
@@ -2966,7 +3443,7 @@ async function handle(method, params, token, readBody, out, wsAvailable) {
     return;
   }
   if (op === "start") {
-    sendJson(out, { ok: false, error: "persistent daemon unavailable" });
+    sendJson(out, await daemonEnsure());
     return;
   }
   if (op === "resolve") {
@@ -3018,7 +3495,11 @@ async function handle(method, params, token, readBody, out, wsAvailable) {
     for (const sess of Array.from(WS_SESSIONS.values())) {
       try { sess.cleanup(); } catch (e) {}
     }
-    for (const p of [QUEUE, STOP, MBOX, MBOX_TMP]) { try { fs.rmSync(p, { force: true }); } catch (e) {} }
+    try { fs.writeFileSync(DAEMON_STOP, "1"); } catch (e) {}
+    for (let i = 0; i < 25 && fs.existsSync(DAEMON); i++) await sleep(20);
+    for (const p of [DAEMON, DAEMON_TMP, DAEMON_LOCK, DAEMON_STOP, QUEUE, STOP, MBOX, MBOX_TMP]) {
+      try { fs.rmSync(p, { force: true, recursive: true }); } catch (e) {}
+    }
     try { fs.rmdirSync(LOCK); } catch (e) {}
     sendJson(out, { ok: true });
     return;
@@ -3126,7 +3607,9 @@ function runServer() {
   server.listen(port, "0.0.0.0", () => {});
 }
 
-if (process.env.REQUEST_METHOD) {
+if (process.argv[2] === "daemon") {
+  daemonMain(process.argv[3] || QUEUE);
+} else if (process.env.REQUEST_METHOD) {
   void runCgi();
 } else {
   runServer();
@@ -3198,6 +3681,10 @@ mod tests {
             assert!(payload.contains("DSW_PROBE:0"));
             if runtime == TunnelRuntime::Python {
                 assert!(payload.contains("daemon_ensure"));
+                assert!(payload.contains("daemon start timeout"));
+                assert!(!payload.contains("persistent daemon unavailable"));
+            } else if runtime == TunnelRuntime::Node {
+                assert!(payload.contains("daemonEnsure"));
                 assert!(payload.contains("daemon start timeout"));
                 assert!(!payload.contains("persistent daemon unavailable"));
             } else {

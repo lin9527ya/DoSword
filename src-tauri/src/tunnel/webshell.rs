@@ -1863,8 +1863,11 @@ pub fn deploy_runtime_carrier(
     }
     let mut persistent = false;
     if decision.mode == CarrierMode::ShortPoll {
-        // ShortPoll 依赖常驻端点跨短轮询请求保持目标流状态；目前 PHP / Python daemon 提供。
-        if matches!(runtime, TunnelRuntime::Php | TunnelRuntime::Python) {
+        // ShortPoll 依赖常驻端点跨短轮询请求保持目标流状态；目前 PHP / Python / Node daemon 提供。
+        if matches!(
+            runtime,
+            TunnelRuntime::Php | TunnelRuntime::Python | TunnelRuntime::Node
+        ) {
             let _ = client.ensure_persistent();
             persistent = client.is_persistent();
         }
@@ -1878,9 +1881,12 @@ pub fn deploy_runtime_carrier(
         }
         client.set_short_poll(true);
     } else if decision.mode != CarrierMode::FullDuplex
-        && matches!(runtime, TunnelRuntime::Php | TunnelRuntime::Python)
+        && matches!(
+            runtime,
+            TunnelRuntime::Php | TunnelRuntime::Python | TunnelRuntime::Node
+        )
     {
-        // PHP 与 Python 端点支持常驻 CLI daemon；JSP/ASPX/Node 保持非持久每 pull 窗口模式。
+        // PHP / Python / Node 端点支持常驻 CLI daemon；JSP/ASPX 保持非持久每 pull 窗口模式。
         let _ = client.ensure_persistent();
         persistent = client.is_persistent();
     }
@@ -2169,7 +2175,10 @@ mod tests {
         };
         assert_eq!(deployed.runtime, TunnelRuntime::Node);
         assert!(deployed.endpoint_url.ends_with(".js"));
-        assert!(!deployed.persistent, "Node 端点应为非持久模式");
+        assert!(
+            deployed.persistent && deployed.client.is_persistent(),
+            "Node CGI 端点在 daemon 可用时应启用常驻模式"
+        );
         assert_eq!(deployed.decision.mode, CarrierMode::DualChannel);
         let payload = std::fs::read_to_string(&deployed.remote_path).unwrap();
         assert!(!payload.contains(&deployed.token));
@@ -2187,6 +2196,70 @@ mod tests {
             .expect("经 Node 端点完成往返");
         assert_eq!(reply, b"JS:hello node endpoint");
         deployed.client.destroy();
+    }
+
+    #[test]
+    fn node_endpoint_persistent_daemon_keeps_socks_stream_across_windows() {
+        let Some((_server, deployed)) = deploy_cgi_runtime_carrier(TunnelRuntime::Node) else {
+            eprintln!("跳过：未检测到 python3 或 node");
+            return;
+        };
+        assert!(deployed.persistent, "Node daemon 应启用常驻模式");
+        assert!(deployed.client.is_persistent());
+        assert!(
+            deployed.client.ensure_persistent(),
+            "再次 start 应确认 Node daemon 可用"
+        );
+        let echo = StreamEcho::start();
+        let socks = crate::tunnel::socks5::Socks5TunnelServer::start(
+            "tun_node_persist".into(),
+            deployed.client.clone(),
+            crate::tunnel::socks5::Socks5Options {
+                bind: "127.0.0.1:0".into(),
+                window_ms: 500,
+                allowed_cidrs: vec!["127.0.0.0/8".into()],
+                ..Default::default()
+            },
+        )
+        .expect("启动 Node daemon SOCKS5");
+        let mut stream = TcpStream::connect(("127.0.0.1", socks.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        crate::proxy_chain::socks5_greet(&mut stream, None).unwrap();
+        crate::proxy_chain::socks5_connect(&mut stream, "127.0.0.1", echo.port()).unwrap();
+        stream.write_all(b"before-window").unwrap();
+        let mut echoed = [0u8; 13];
+        stream.read_exact(&mut echoed).unwrap();
+        assert_eq!(&echoed, b"before-window");
+
+        // 跨过一个 pull 窗口（500ms）后同一 SOCKS 连接仍可用：
+        // 说明 Node daemon 在独立进程中保留了目标 socket 与 outbox 游标。
+        thread::sleep(Duration::from_millis(900));
+        stream.write_all(b"after-window").unwrap();
+        let mut echoed2 = [0u8; 12];
+        stream.read_exact(&mut echoed2).unwrap();
+        assert_eq!(&echoed2, b"after-window");
+
+        let health = deployed.client.health_check();
+        assert!(health.healthy && health.ok, "{health:?}");
+        assert!(health.persistent, "{health:?}");
+        assert_eq!(health.mode, "dual_channel");
+
+        socks.stop();
+        deployed.client.destroy();
+        let base = std::env::temp_dir().join(format!(
+            "dsw_t_{}",
+            &crate::policy::sha256_hex(&deployed.token)[..24]
+        ));
+        let daemon_file = std::path::PathBuf::from(format!("{}.daemon", base.display()));
+        assert!(
+            !daemon_file.exists(),
+            "destroy 应停止 Node daemon 并清理状态文件"
+        );
     }
 
     #[test]

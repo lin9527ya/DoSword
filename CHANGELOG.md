@@ -7,6 +7,36 @@
 
 ## [未发布]
 
+### 新增（P5 Node 端点常驻 daemon，2026-12-31）
+
+- **Node 常驻 daemon**（`src-tauri/src/tunnel/endpoints.rs` + `webshell.rs`）：
+  - Node 端点 `?op=start` 通过 `child_process.spawn(process.execPath, [__filename,
+    "daemon", QUEUE], { detached: true, stdio: "ignore" })` 启动独立进程，写入
+    `.daemon` JSON（pid/port/token，0600）；控制协议 `PING <token>` /
+    `PULL <token> <cursor>` 与单活动 puller；
+  - daemon 维护常驻 `streams`（net.Socket 目标、seq、收发窗口、输出队列）与 outbox
+    Buffer 绝对字节游标，`PULL` 校验 stale/ahead 并按 cursor 裁剪剩余缓冲，pull
+    窗口结束/puller 断开不销毁目标流；`?op=pull` 在 `.daemon` 存在时转发到 daemon
+    流式回写，不可达回 503 `DAEMON_UNAVAILABLE`、游标错误回 409
+    `DAEMON_CURSOR_ERR`（映射 INSTANCE_LOST）；
+  - `destroy` 写 `.daemon.stop` 等待退出并清理 `.daemon*`、队列/停止/邮箱与锁目录；
+    daemon 空载 300s 自退；CGI 与独立 HTTP 服务共用 `handle`；
+  - `deploy_runtime_carrier` 对 Node 在 DualChannel / ShortPoll 路径尝试
+    `ensure_persistent`，Node 端点启用 daemon 后可跨 pull 窗口保持 TCP 流；仍仅支持
+    TCP 流（UDP/BIND 未支持）。
+- **测试**：
+  - `deploy_node_endpoint_round_trip_through_cgi` 更新为断言 `persistent=true`；
+  - 新增 `webshell::tests::node_endpoint_persistent_daemon_keeps_socks_stream_across_windows`
+    （真实 Node CGI + SOCKS5，window 500ms，静默 900ms 跨窗口后同一 SOCKS 连接继续
+    收发，健康检查 persistent=true，destroy 清理 `.daemon`）；
+  - `endpoints::tests::payloads_embed_hash_and_not_placeholder` 区分 Python/Node
+    daemon 启动标记与 JSP/ASPX 非持久 start 响应；
+  - 后端 `dosword` 单测 352 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：Node daemon 仅支持 TCP 流（SOCKS5 `UDP ASSOCIATE`/`BIND` 仍回
+  `rep=0x07`），依赖 `node` 可执行与子进程启动权限；JSP/ASPX 仍为非持久每 pull
+  窗口模式；daemon 状态位于目标机临时目录，多 Pod 本地状态不共享。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 Python 端点常驻 daemon，2026-12-31）
 
 - **Python 常驻 CLI daemon**（`src-tauri/src/tunnel/endpoints.rs` + `webshell.rs`）：
