@@ -5192,18 +5192,20 @@ pub async fn tunnel_forward_once(
     target: String,
     payload_b64: String,
     max_ms: Option<u64>,
+    auto_rebind: Option<bool>,
     app: AppHandle,
 ) -> Result<String, String> {
     let input = base64::engine::general_purpose::STANDARD
         .decode(payload_b64.trim())
         .map_err(|error| format!("请求载荷 Base64 解码失败：{error}"))?;
     blocking(app, move |state| {
-        let output = crate::tunnel::forward_once(
+        let output = crate::tunnel::forward_once_with_options(
             state,
             &tunnel_id,
             &target,
             &input,
             max_ms.unwrap_or(crate::tunnel::webshell::DEFAULT_PULL_WINDOW_MS),
+            auto_rebind.unwrap_or(false),
         )?;
         Ok(base64::engine::general_purpose::STANDARD.encode(output))
     })

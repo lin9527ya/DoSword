@@ -1729,6 +1729,28 @@ impl PhpCarrierClient {
         }
     }
 
+    /// 单次请求-响应事务的自动重绑版本：若事务因 `INSTANCE_LOST` 失败（或客户端已记录
+    /// 实例失联诊断），调用一次 `rebind()` 后重试事务。该操作可能对非幂等目标重复投递
+    /// 输入，仅应在调用方显式 opt-in 时使用。
+    pub fn transact_with_auto_rebind(
+        &self,
+        target: &str,
+        input: &[u8],
+        max_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        match self.transact(target, input, max_ms) {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                if super::lb::is_instance_lost_error(&error) || self.instance_lost().is_some() {
+                    self.rebind()?;
+                    self.transact(target, input, max_ms)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
     /// 在已建立的载体上完成一次请求-响应交换：
     /// `OPEN(host:port)` → `OPEN_OK` → 发送 `input` + `HALF_CLOSE` → 读取目标响应直到
     /// 目标 `HALF_CLOSE` / 连接关闭。返回目标写回的全部字节。
@@ -2904,6 +2926,64 @@ while True:
             .transact(&target2.addr(), b"after-rebind", 5000)
             .expect("重绑后经新实例往返成功");
         assert_eq!(reply, b"RB2:after-rebind");
+        deployed.client.destroy();
+        drop(proxy);
+        drop(php);
+    }
+
+    #[test]
+    fn transact_with_auto_rebind_recovers_after_instance_lost() {
+        if !php_available() || cfg!(windows) {
+            eprintln!("跳过：需要 POSIX 上的 php 与多 worker 内置服务器");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "dsw-tunnel-tx-rebind-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let webroot = dir.join("web");
+        std::fs::create_dir_all(&webroot).unwrap();
+        let php = PhpServer::start(dir.clone());
+        let proxy = DriftProxy::start(php.port);
+        let shell_endpoint = format!("http://127.0.0.1:{}/web/shell.php", proxy.port);
+        let settings = AppSettings::default();
+        let deployed = deploy_php_carrier(
+            &FileOnlyProtocol,
+            &DummySession,
+            &settings,
+            &shell_endpoint,
+            webroot.to_str(),
+            None,
+            None,
+        )
+        .expect("经漂移反代部署 PHP 载体");
+        assert!(deployed.persistent);
+        proxy.switch_to_b();
+        let _ = deployed
+            .client
+            .ping()
+            .expect_err("节点切换应触发 INSTANCE_LOST");
+        // 模拟旧实例 daemon 消失，随后 transact_with_auto_rebind 应 rebind 并重试成功。
+        deployed.client.destroy();
+        assert!(deployed.client.instance_lost().is_some());
+        let target = EchoTarget::start(b"TXAUTO:");
+        let reply = deployed
+            .client
+            .transact_with_auto_rebind(&target.addr(), b"auto-rebind-tx", 5000)
+            .expect("自动重绑后事务应成功");
+        assert_eq!(reply, b"TXAUTO:auto-rebind-tx");
+        let health = deployed.client.health_check();
+        assert!(health.healthy && health.ok, "{health:?}");
+        assert!(health.instance_lost.is_none());
+        assert!(health.metrics.rebinds >= 1);
+        assert_eq!(
+            health
+                .affinity
+                .route_headers
+                .get("x-lb-route")
+                .map(String::as_str),
+            Some("pod-2")
+        );
         deployed.client.destroy();
         drop(proxy);
         drop(php);

@@ -700,12 +700,14 @@ export const api = {
     target: string,
     payloadB64: string,
     maxMs?: number,
+    autoRebind?: boolean | null,
   ) =>
     invoke<string>("tunnel_forward_once", {
       tunnelId,
       target,
       payloadB64,
       maxMs: maxMs ?? null,
+      autoRebind: autoRebind ?? null,
     }),
   tunnelSocksStart: (
     tunnelId: string,

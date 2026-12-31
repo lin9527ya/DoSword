@@ -7,6 +7,27 @@
 
 ## [未发布]
 
+### 新增（P5 单次转发自动重绑，2026-12-31）
+
+- **单次事务自动重绑**（`tunnel/webshell.rs` + `tunnel/mod.rs` + `commands.rs` + `src/api.ts`）：
+  - `PhpCarrierClient::transact_with_auto_rebind`：`transact` 因 `INSTANCE_LOST` 失败
+    （或已记录失联诊断）时调用一次 `rebind()` 并重试整个事务；其他错误原样返回；
+  - `tunnel::forward_once_with_options(..., auto_rebind)` 在 `tunnel.forward` 策略门禁
+    内按开关选择普通/自动重绑事务；原 `forward_once` 保持默认不重绑；
+  - Tauri `tunnel_forward_once` 新增 `auto_rebind: Option<bool>`，TS
+    `tunnelForwardOnce` 第 5 参数 `autoRebind` 已接线；默认 false，显式 opt-in 时
+    可能对非幂等目标重复投递输入（已文档标注）。
+- **测试**：
+  - 新增 `webshell::tests::transact_with_auto_rebind_recovers_after_instance_lost`：
+    DriftProxy 切节点触发 INSTANCE_LOST、销毁旧 daemon 模拟状态丢失后，
+    `transact_with_auto_rebind` 重绑并成功完成 EchoTarget 往返，健康检查
+    `healthy=true`/`instanceLost=None`/`rebinds>=1`/亲和 pod-2；
+  - 后端 `dosword` 单测 359 项通过，前端 76 项通过，IPC 契约 118 前端调用 / 135 后端命令。
+- **边界**：仅 `tunnel_forward_once` 支持 opt-in 自动重绑；`transact` 默认仍返回
+  `INSTANCE_LOST`；重试会重新发送全部输入，非幂等目标需调用方确认；C2 邮箱等其余
+  一次性消费方默认不自动重试。
+- **文档**：更新 `docs/15-P5-独立隧道与载体降级.md`、`docs/13-Go重构评估与架构落地路线.md`。
+
 ### 新增（P5 Mesh Relay 控制面策略门禁，2026-12-31）
 
 - **客户端默认关闭 + 策略网关**（`tunnel/lb.rs`、`tunnel/webshell.rs`、`tunnel/mod.rs`、`commands.rs`、`policy/mod.rs`、`src/api.ts`）：

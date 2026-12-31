@@ -488,6 +488,19 @@ pub fn forward_once(
     input: &[u8],
     max_ms: u64,
 ) -> Result<Vec<u8>, String> {
+    forward_once_with_options(state, tunnel_id, target, input, max_ms, false)
+}
+
+/// 单次转发（可选自动重绑）：`auto_rebind=true` 时若事务因 `INSTANCE_LOST` 失败，
+/// 重绑一次载体并重试整个事务（可能对非幂等目标重复投递输入）。
+pub fn forward_once_with_options(
+    state: &AppState,
+    tunnel_id: &str,
+    target: &str,
+    input: &[u8],
+    max_ms: u64,
+    auto_rebind: bool,
+) -> Result<Vec<u8>, String> {
     if state
         .tunnel_socks
         .lock()
@@ -524,7 +537,13 @@ pub fn forward_once(
         }),
     )
     .target(&host);
-    policy::run(state, gate, || client.transact(target, input, max_ms))
+    policy::run(state, gate, || {
+        if auto_rebind {
+            client.transact_with_auto_rebind(target, input, max_ms)
+        } else {
+            client.transact(target, input, max_ms)
+        }
+    })
 }
 
 /// 停止绑定到指定隧道的所有本地 SOCKS5 入口（隧道关闭 / 过期回收时调用）。
